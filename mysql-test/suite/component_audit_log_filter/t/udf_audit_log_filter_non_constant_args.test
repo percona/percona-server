@@ -49,6 +49,12 @@ SELECT name, audit_log_filter_remove_filter(name) AS result FROM filters;
 SELECT name FROM mysql.audit_log_filter ORDER BY name;
 
 --echo #
+--echo # An argument computed for each row is copied before the next row is
+--echo # evaluated (BUG#36314928)
+SELECT name, audit_log_filter_remove_filter(CONCAT(name, REPEAT('x', 50))) AS result FROM filters;
+SELECT name, audit_log_filter_remove_user(CONCAT(name, '@', REPEAT('h', 50))) AS result FROM filters;
+
+--echo #
 --echo # Names, definitions and passwords with a NUL byte are rejected, names
 --echo # and passwords are stored and looked up as C strings
 SELECT audit_log_filter_set_filter('same', '{"filter": {"log": false}}');

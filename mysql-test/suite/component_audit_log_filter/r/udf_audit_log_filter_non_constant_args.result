@@ -81,6 +81,23 @@ log_null	OK
 SELECT name FROM mysql.audit_log_filter ORDER BY name;
 name
 #
+# An argument computed for each row is copied before the next row is
+# evaluated (BUG#36314928)
+SELECT name, audit_log_filter_remove_filter(CONCAT(name, REPEAT('x', 50))) AS result FROM filters;
+name	result
+log_all	OK
+log_none	OK
+NULL	ERROR: Wrong argument: empty filter name
+log_null	OK
+	OK
+SELECT name, audit_log_filter_remove_user(CONCAT(name, '@', REPEAT('h', 50))) AS result FROM filters;
+name	result
+log_all	OK
+log_none	OK
+NULL	ERROR: Wrong argument: empty user name
+log_null	OK
+	OK
+#
 # Names, definitions and passwords with a NUL byte are rejected, names
 # and passwords are stored and looked up as C strings
 SELECT audit_log_filter_set_filter('same', '{"filter": {"log": false}}');

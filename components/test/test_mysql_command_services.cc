@@ -30,6 +30,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301  USA */
 #include <mysql/service_srv_session_info.h>
 #include <stdio.h>
 #include <string>
+#include <thread>
 
 REQUIRES_SERVICE_PLACEHOLDER_AS(mysql_thd_security_context, thd_security_ctx);
 REQUIRES_SERVICE_PLACEHOLDER_AS(mysql_account_database_security_context_lookup,
@@ -38,6 +39,7 @@ REQUIRES_SERVICE_PLACEHOLDER_AS(mysql_security_context_options,
                                 security_ctx_options);
 REQUIRES_SERVICE_PLACEHOLDER_AS(udf_registration, udf_srv);
 REQUIRES_SERVICE_PLACEHOLDER_AS(mysql_command_factory, cmd_factory_srv);
+REQUIRES_SERVICE_PLACEHOLDER_AS(mysql_command_thread, cmd_thread_srv);
 REQUIRES_SERVICE_PLACEHOLDER_AS(mysql_command_options, cmd_options_srv);
 REQUIRES_SERVICE_PLACEHOLDER_AS(mysql_command_query, cmd_query_srv);
 REQUIRES_SERVICE_PLACEHOLDER_AS(mysql_command_query_result,
@@ -57,6 +59,7 @@ REQUIRES_SERVICE_AS(udf_registration, udf_srv),
                         account_db_security_ctx_lookup),
     REQUIRES_SERVICE_AS(mysql_security_context_options, security_ctx_options),
     REQUIRES_SERVICE_AS(mysql_command_factory, cmd_factory_srv),
+    REQUIRES_SERVICE_AS(mysql_command_thread, cmd_thread_srv),
     REQUIRES_SERVICE_AS(mysql_command_options, cmd_options_srv),
     REQUIRES_SERVICE_AS(mysql_command_query, cmd_query_srv),
     REQUIRES_SERVICE_AS(mysql_command_query_result, cmd_query_result_srv),
@@ -354,6 +357,57 @@ err:
   return result;
 }
 
+// Run in thread + failed connect + cleanup
+static long long test_mysql_command_services_explicit_connect_fail_cleanup_udf(
+    UDF_INIT *, UDF_ARGS *, unsigned char *is_null, unsigned char *error) {
+  *is_null = 0;
+  *error = 1;
+
+  constexpr const char *bad_user = "no_such_user";
+  constexpr const char *host = "localhost";
+
+  long long ret_err = -1;
+
+  // Spawn a thread, since the cmd thread must run off the server's main session
+  // thread
+  std::thread worker([&] {
+    MYSQL_H mysql_h = nullptr;
+
+    if (cmd_thread_srv->init() != 0) return;
+
+    do {
+      if (cmd_factory_srv->init(&mysql_h) != 0 || mysql_h == nullptr) break;
+
+      // Set the options
+      if (cmd_options_srv->set(mysql_h, MYSQL_NO_LOCK_REGISTRY,
+                               reinterpret_cast<void *>(1)) != 0 ||
+          cmd_options_srv->set(mysql_h, MYSQL_COMMAND_USER_NAME, bad_user) !=
+              0 ||
+          cmd_options_srv->set(mysql_h, MYSQL_COMMAND_HOST_NAME, host) != 0) {
+        cmd_factory_srv->close(mysql_h);
+        mysql_h = nullptr;
+        break;  // Failed setting the options, exit
+      }
+
+      // Expect failure: wrong user
+      ret_err = (cmd_factory_srv->connect(mysql_h) != 0) ? 1 : 0;
+
+      // Always close the handle even on failure
+      cmd_factory_srv->close(mysql_h);
+      mysql_h = nullptr;
+    } while (false);
+
+    cmd_thread_srv->end();
+  });
+
+  worker.join();
+
+  *error = (ret_err == -1)
+               ? 1
+               : 0;  // only mark UDF-level error if we never tried connect
+  return ret_err;
+}
+
 static mysql_service_status_t init() {
   Udf_func_string udf1 = test_mysql_command_services_udf;
   if (udf_srv->udf_register("test_mysql_command_services_udf", STRING_RESULT,
@@ -370,6 +424,19 @@ static mysql_service_status_t init() {
             "Can't register the test_mysql_command_services_apis_udf UDF\n");
     return 1;
   }
+
+  Udf_func_longlong udf3 =
+      test_mysql_command_services_explicit_connect_fail_cleanup_udf;
+  if (udf_srv->udf_register(
+          "test_mysql_command_services_explicit_connect_fail_cleanup_udf",
+          INT_RESULT, reinterpret_cast<Udf_func_any>(udf3), nullptr, nullptr)) {
+    fprintf(
+        stderr,
+        "Can't register "
+        "test_mysql_command_services_explicit_connect_fail_cleanup_udf UDF\n");
+    return 1;
+  }
+
   return 0;
 }
 
@@ -382,6 +449,13 @@ static mysql_service_status_t deinit() {
                               &was_present))
     fprintf(stderr,
             "Can't unregister the test_mysql_command_services_apis_udf UDF\n");
+  if (udf_srv->udf_unregister(
+          "test_mysql_command_services_explicit_connect_fail_cleanup_udf",
+          &was_present))
+    fprintf(
+        stderr,
+        "Can't unregister "
+        "test_mysql_command_services_explicit_connect_fail_cleanup_udf UDF\n");
   return 0; /* success */
 }
 

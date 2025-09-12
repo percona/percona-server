@@ -108,4 +108,8 @@ DROP TABLE t3;
 DROP TABLE t4;
 DROP TABLE t5;
 DROP TABLE t6;
+# Test : failing connect() when running in an initialized thread; cleanup (cmd_factory->close() + cmd_thread->end()) must not leak the session
+SELECT test_mysql_command_services_explicit_connect_fail_cleanup_udf();
+test_mysql_command_services_explicit_connect_fail_cleanup_udf()
+1
 UNINSTALL COMPONENT "file://component_test_mysql_command_services";

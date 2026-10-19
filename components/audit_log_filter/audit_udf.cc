@@ -1387,8 +1387,27 @@ char *AuditUdf::audit_log_encryption_password_set_udf(
     return result;
   }
 
-  get_audit_log_filter_instance()->on_audit_log_rotate_requested();
+  log_writer::FileRotationResult rotation_result{};
+  get_audit_log_filter_instance()->on_audit_log_rotate_requested(
+      &rotation_result);
   get_audit_log_filter_instance()->on_encryption_password_prune_requested();
+
+  if (rotation_result.error_code != 0) {
+    // The password is stored and is used for the next log. When the
+    // previous log could not be renamed, that log is open already, and a
+    // later rotation renames the file left behind.
+    const char *reason = rotation_result.status_string.c_str();
+    LogComponentErr(ERROR_LEVEL, ER_AUDIT_LOG_ROTATE_UDF_FAIL, reason);
+    char message[MYSQL_ERRMSG_SIZE];
+    std::snprintf(message, sizeof(message),
+                  "ERROR: The password is set, but the log rotation failed: "
+                  "'%s'",
+                  reason);
+    my_error(ER_UDF_ERROR, MYF(0), "audit_log_encryption_password_set_udf",
+             message);
+    *error = 1;
+    return result;
+  }
 
   std::snprintf(result, MYSQL_ERRMSG_SIZE, "OK");
   *length = std::strlen(result);

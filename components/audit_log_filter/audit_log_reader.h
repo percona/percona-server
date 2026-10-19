@@ -28,10 +28,15 @@
 #include <memory>
 #include <shared_mutex>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
 namespace audit_log_filter {
+
+namespace log_writer {
+class LogWriterBase;
+}
 
 struct AuditLogReaderArgs {
   enum class Command {
@@ -53,8 +58,12 @@ struct AuditLogReaderContext {
   std::unique_ptr<json_reader::AuditJsonHandler> audit_json_handler;
   std::unique_ptr<json_reader::AuditJsonReadStream> audit_json_read_stream;
   std::unique_ptr<rapidjson::Reader> reader;
-  std::deque<FileInfo *> files_to_read;
-  FileInfo *current_file{nullptr};
+  // Shared with AuditLogReader, which may drop a file that was removed from
+  // disk while the session still refers to it
+  std::deque<std::shared_ptr<FileInfo>> files_to_read;
+  std::shared_ptr<FileInfo> current_file;
+  // Only the first batch can omit a file observed empty at the start.
+  bool skip_empty_current{false};
   bool is_session_end{false};
   bool is_batch_end{false};
 };
@@ -77,7 +86,8 @@ struct FileInfo {
 
 class AuditLogReader {
  public:
-  AuditLogReader() = default;
+  explicit AuditLogReader(const log_writer::LogWriterBase &writer)
+      : m_writer{writer} {}
 
   void reset() noexcept;
 
@@ -94,9 +104,16 @@ class AuditLogReader {
   void set_files_to_read_list(AuditLogReaderContext *reader_context) noexcept;
 
  private:
-  std::map<LogFileTimestamp, std::unique_ptr<FileInfo>> m_timestamp_to_file_map;
+  const log_writer::LogWriterBase &m_writer;
+  std::map<LogFileTimestamp, std::shared_ptr<FileInfo>> m_timestamp_to_file_map;
+  // Immutable archives stay cached even if a concurrent rotation invalidates
+  // the directory snapshot. Only complete entries with a known first timestamp
+  // are cached.
+  std::unordered_map<std::string, std::shared_ptr<FileInfo>> m_archives;
   std::shared_mutex m_reader_mutex;
   std::atomic<bool> m_reload_requested;
+  bool m_current_log_empty{false};
+  std::atomic<bool> m_current_log_has_timestamp{false};
 };
 
 }  // namespace audit_log_filter

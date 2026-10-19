@@ -464,7 +464,7 @@ mysql_service_status_t audit_log_filter_init() try {
     return 1;
   }
 
-  auto log_reader = std::make_unique<AuditLogReader>();
+  auto log_reader = std::make_unique<AuditLogReader>(*log_writer);
 
   if (log_reader == nullptr) {
     LogComponentErr(ERROR_LEVEL, ER_AUDIT_INIT_READER_INIT_FAILURE);

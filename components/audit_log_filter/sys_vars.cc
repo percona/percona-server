@@ -1103,7 +1103,7 @@ SessionFilterRuleCache *SysVars::get_session_filter_rule(
       thd_store_service->get(thd, session_filter_rule_slot));
 }
 
-void SysVars::set_session_filter_rule(
+SessionFilterRuleCache *SysVars::set_session_filter_rule(
     MYSQL_THD thd, uint64_t generation, uint64_t detach_generation,
     uint64_t current_removed_filter_generation,
     std::shared_ptr<AuditRule> rule) noexcept {
@@ -1116,7 +1116,7 @@ void SysVars::set_session_filter_rule(
   if (cache == nullptr) {
     auto *new_cache = new (std::nothrow) SessionFilterRuleCache{
         generation, detach_generation, current_removed_filter_generation,
-        std::move(rule)};
+        std::move(rule), nullptr};
 
     if (new_cache != nullptr) {
       if (thd_store_service->set(thd, session_filter_rule_slot,
@@ -1124,16 +1124,24 @@ void SysVars::set_session_filter_rule(
         LogComponentErr(ERROR_LEVEL, ER_LOG_PRINTF_MSG,
                         "Failed to set session_filter_rule");
         delete new_cache;
+        new_cache = nullptr;
       }
     } else {
       LogComponentErr(ERROR_LEVEL, ER_LOG_PRINTF_MSG,
                       "Failed to allocate session_filter_rule");
     }
+    cache = new_cache;
   } else {
+    // The replacement rule belongs to the cached rule, keep it only while the
+    // session still uses that rule
+    const auto *replacement_rule =
+        cache->rule == rule ? cache->replacement_rule : nullptr;
     *cache = SessionFilterRuleCache{generation, detach_generation,
                                     current_removed_filter_generation,
-                                    std::move(rule)};
+                                    std::move(rule), replacement_rule};
   }
+
+  return cache;
 }
 
 uint64_t SysVars::get_filter_rule_generation() noexcept {

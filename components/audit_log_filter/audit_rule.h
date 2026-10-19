@@ -60,16 +60,24 @@ class AuditRule {
   [[nodiscard]] std::string_view get_rule_name_view() const noexcept;
 
   /**
-   * @brief Set temporary replacement filtering rule.
+   * @brief Set the definition the filtering rule was parsed from.
    *
-   * @param rule Pointer to replacement filtering rule
+   * @param definition Filter definition as stored in the filters table
    */
-  void set_replacement_rule(AuditRule *rule) noexcept;
+  void set_definition(std::string definition) noexcept;
 
   /**
-   * @brief Clear temporary replacement filtering rule.
+   * @brief Check if another rule object represents the same filter.
+   *
+   * A reload of the filtering rules creates new rule objects. The filter ID
+   * alone does not identify a filter, the ID of a removed filter may be given
+   * to a filter created later.
+   *
+   * @param other Rule to compare with
+   * @return true if both rules have the same ID, name and definition,
+   *         false otherwise
    */
-  void clear_replacement_rule() noexcept;
+  [[nodiscard]] bool is_same_filter(const AuditRule &other) const noexcept;
 
   /**
    * @brief Check if event not matching the rule should be written to log.
@@ -145,13 +153,13 @@ class AuditRule {
  private:
   uint64_t m_filter_id;
   std::string m_rule_name;
+  std::string m_definition;
 
   bool m_should_log_unmatched;
   std::unordered_map<std::string,
                      std::vector<std::shared_ptr<EventFieldActionBase>>>
       m_matched_event_to_action_map;
 
-  AuditRule *m_replacement_rule;
   std::string m_parse_error;
 };
 

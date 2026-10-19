@@ -34,6 +34,9 @@ struct SessionFilterRuleCache {
   uint64_t detach_generation;
   uint64_t removed_filter_generation;
   std::shared_ptr<AuditRule> rule;
+  // Replacement rule activated by an event of the session, owned by rule,
+  // nullptr when the session uses rule
+  const AuditRule *replacement_rule;
 };
 
 struct AuditLogReaderContext;
@@ -402,11 +405,13 @@ class SysVars {
    * @param removed_filter_generation Current removed-filter generation at time
    *                                  of resolution
    * @param rule The resolved filter rule (nullptr if no rule applies)
+   * @return The session's cache entry, nullptr when it cannot be allocated
+   *         or stored
    */
-  static void set_session_filter_rule(MYSQL_THD thd, uint64_t generation,
-                                      uint64_t detach_generation,
-                                      uint64_t removed_filter_generation,
-                                      std::shared_ptr<AuditRule> rule) noexcept;
+  static SessionFilterRuleCache *set_session_filter_rule(
+      MYSQL_THD thd, uint64_t generation, uint64_t detach_generation,
+      uint64_t removed_filter_generation,
+      std::shared_ptr<AuditRule> rule) noexcept;
 
   /**
    * @brief Get the current global filter rule generation counter.

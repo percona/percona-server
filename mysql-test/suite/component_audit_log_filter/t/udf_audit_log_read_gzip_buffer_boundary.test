@@ -1,0 +1,79 @@
+--echo #
+--echo # PS-11934: compressed logs which decompress to exactly one buffer of
+--echo # the log reader
+--echo #
+--source include/have_component_audit_log.inc
+--source ../inc/audit_tables_init.inc
+--let $dir = `SELECT @@datadir`
+--remove_files_wildcard $dir audit_filter*
+--let AUDIT_DIR = $dir
+
+--echo # The stream ends together with the buffer: the end of the data is
+--echo # marked after the last byte of the full buffer
+perl;
+  use strict;
+  use IO::Compress::Gzip qw(gzip $GzipError);
+  my $first = '[{"timestamp":"2020-01-01 01:00:00","id":1,"marker":"first"},';
+  my $last = '{"timestamp":"2020-01-01 01:00:01","id":2,"marker":"last"}]';
+  my $json = $first . (' ' x (32768 - length($first) - length($last))) . $last;
+  gzip(\$json => "$ENV{AUDIT_DIR}/audit_filter.20200101T020000.log.gz")
+    or die "gzip failed: $GzipError";
+EOF
+--source ../inc/audit_comp_install.inc
+SELECT JSON_EXTRACT(audit_log_read('{"start":{"timestamp":"2000-01-01 00:00:00"}}'),'$[*].marker') AS full_buffer;
+SELECT audit_log_read('null');
+--source ../inc/audit_comp_uninstall.inc
+--remove_files_wildcard $dir audit_filter*
+
+--echo # The complete array fills the buffer, and the rest of the stream is
+--echo # read with the next buffer: an empty final block and the trailer,
+--echo # which has a wrong CRC. The read fails after the JSON parser is done.
+perl;
+  use strict;
+  use Compress::Zlib qw(crc32);
+  my $first = '[{"timestamp":"2020-01-01 01:00:00","id":1,"marker":"first"},';
+  my $last = '{"timestamp":"2020-01-01 01:00:01","id":2,"marker":"last"}]';
+  my $json = $first . (' ' x (32768 - length($first) - length($last))) . $last;
+  # A gzip header with a file name, and the header of a stored block, which
+  # together fill the first input buffer of the decompressing reader
+  my $name = 'n' x (32768 - 10 - 1 - 5);
+  my $gz = pack('C10', 0x1f, 0x8b, 8, 0x08, 0, 0, 0, 0, 0, 3) . $name . "\0";
+  $gz .= pack('Cvv', 0, 32768, 32768 ^ 0xffff) . $json;
+  die 'bad layout' unless length($gz) == 2 * 32768;
+  $gz .= pack('Cvv', 1, 0, 0xffff);
+  $gz .= pack('VV', crc32($json) ^ 0xff, 32768);
+  open(my $fh, '>:raw', "$ENV{AUDIT_DIR}/audit_filter.20200101T020000.log.gz") or die $!;
+  print $fh $gz;
+  close($fh) or die $!;
+EOF
+--source ../inc/audit_comp_install.inc
+--error ER_UDF_ERROR
+SELECT audit_log_read('{"start":{"timestamp":"2000-01-01 00:00:00"}}');
+--source ../inc/audit_comp_uninstall.inc
+--remove_files_wildcard $dir audit_filter*
+
+--echo # The same log with the right CRC
+perl;
+  use strict;
+  use Compress::Zlib qw(crc32);
+  my $first = '[{"timestamp":"2020-01-01 01:00:00","id":1,"marker":"first"},';
+  my $last = '{"timestamp":"2020-01-01 01:00:01","id":2,"marker":"last"}]';
+  my $json = $first . (' ' x (32768 - length($first) - length($last))) . $last;
+  my $name = 'n' x (32768 - 10 - 1 - 5);
+  my $gz = pack('C10', 0x1f, 0x8b, 8, 0x08, 0, 0, 0, 0, 0, 3) . $name . "\0";
+  $gz .= pack('Cvv', 0, 32768, 32768 ^ 0xffff) . $json;
+  $gz .= pack('Cvv', 1, 0, 0xffff);
+  $gz .= pack('VV', crc32($json), 32768);
+  open(my $fh, '>:raw', "$ENV{AUDIT_DIR}/audit_filter.20200101T020000.log.gz") or die $!;
+  print $fh $gz;
+  close($fh) or die $!;
+EOF
+--source ../inc/audit_comp_install.inc
+SELECT JSON_EXTRACT(audit_log_read('{"start":{"timestamp":"2000-01-01 00:00:00"}}'),'$[*].marker') AS trailer_in_next_buffer;
+SELECT audit_log_read('null');
+
+--echo #
+--echo # Cleanup
+--source ../inc/audit_comp_uninstall.inc
+--remove_files_wildcard $dir audit_filter*
+--source ../inc/audit_tables_cleanup.inc

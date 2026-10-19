@@ -637,6 +637,15 @@ int AuditLogFilter::notify_event(audit_event_class_t event_class,
   auto *rule_cache = SysVars::get_session_filter_rule(thd);
   const bool can_cache_miss = must_resolve_rule || rule_cache != nullptr;
 
+  // A connect or change user event attaches the session to an account. A
+  // change of the user keeps the THD and its rule cache, and the new account
+  // may use the same filter. Drop the replacement rule activated for the
+  // previous account before the event is processed, the event itself may
+  // activate the replacement rule for the new account.
+  if (must_resolve_rule && rule_cache != nullptr) {
+    rule_cache->replacement_rule = nullptr;
+  }
+
   std::shared_ptr<AuditRule> filter_rule;
   bool detach_session = rule_cache != nullptr &&
                         rule_cache->detach_generation != current_detach_gen;
@@ -729,13 +738,30 @@ int AuditLogFilter::notify_event(audit_event_class_t event_class,
       return 0;
     }
 
-    if (may_cache) {
-      SysVars::set_session_filter_rule(thd, current_gen, current_detach_gen,
-                                       current_removed_gen, filter_rule);
-    } else {
-      SysVars::set_session_filter_rule(thd, ~current_gen, current_detach_gen,
-                                       current_removed_gen, nullptr);
+    // A rule cached with ~current_gen was resolved while a reload was in
+    // progress, the user is resolved again only to pick up a changed
+    // mapping. Keep the cached rule, and the replacement rule an event
+    // activated in it, when the user still maps to the same filter: a
+    // reload only creates new rule objects for it. A changed generation
+    // requires the new rule objects, the rule parsing depends on the event
+    // mode.
+    // The same filter id does not mean the same filter. A new filter gets
+    // the highest id in use plus one, so the id of a removed filter can be
+    // given to another filter, and the cached rule may be the removed one,
+    // cached while audit_log_filter_remove_filter() reloaded the rules. The
+    // name and the definition are compared too.
+    if (!detach_session && rule_cache != nullptr &&
+        rule_cache->rule != nullptr && rule_cache->generation == ~current_gen &&
+        rule_cache->rule->is_same_filter(*filter_rule)) {
+      filter_rule = rule_cache->rule;
     }
+
+    // While a reload is in progress, cache the rule with ~current_gen so
+    // that the next event resolves the user again. The cached rule keeps
+    // the replacement rule an event activates in it.
+    rule_cache = SysVars::set_session_filter_rule(
+        thd, may_cache ? current_gen : ~current_gen, current_detach_gen,
+        current_removed_gen, filter_rule);
   }
 
   SysVars::set_session_filter_id(thd, filter_rule->get_filter_id());
@@ -825,9 +851,17 @@ int AuditLogFilter::notify_event(audit_event_class_t event_class,
              !is_statement_failed(thd) && !check_abort_exempt_privilege(sctx);
     };
 
-    // Apply filtering rule
+    // Apply filtering rule. The replacement rule an event activates is kept
+    // in the session's rule cache, the rule itself is shared by all sessions
+    // using the filter. Without a cache entry for the rule, e.g. when the
+    // cache entry cannot be allocated, the replacement does not persist.
+    const AuditRule *uncached_replacement_rule = nullptr;
+    const AuditRule *&replacement_rule =
+        rule_cache != nullptr && rule_cache->rule == filter_rule
+            ? rule_cache->replacement_rule
+            : uncached_replacement_rule;
     AuditAction filter_result = AuditEventFilter::apply(
-        filter_rule.get(), record, std::cref(is_aborted));
+        filter_rule.get(), record, replacement_rule, std::cref(is_aborted));
 
     if (filter_result == AuditAction::Skip) {
       SysVars::inc_events_filtered();

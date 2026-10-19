@@ -1,0 +1,69 @@
+#
+# PS-11934: concurrent loads of the filter tables are ordered. A load
+# which read the tables first and finishes last leaves the snapshot of
+# the later load installed, and both filter assignments are in memory
+#
+CREATE USER user1@localhost;
+CREATE USER user2@localhost;
+SELECT audit_log_filter_set_filter('log_all', '{"filter": {"log": true}}');
+audit_log_filter_set_filter('log_all', '{"filter": {"log": true}}')
+OK
+# The load after the first assignment reads the tables, then waits
+# before installing them, while a new filter and the second
+# assignment are loaded
+SET SESSION debug = '+d,audit_log_filter_expect_unchanged_version';
+SET DEBUG_SYNC = 'audit_log_filter_before_rules_swap SIGNAL rules_read WAIT_FOR install_rules';
+SELECT audit_log_filter_set_user('user1@localhost', 'log_all');
+SET DEBUG_SYNC = 'now WAIT_FOR rules_read';
+SELECT audit_log_filter_set_filter('log_second', '{"filter": {"log": true}}');
+audit_log_filter_set_filter('log_second', '{"filter": {"log": true}}')
+OK
+SELECT audit_log_filter_set_user('user2@localhost', 'log_second');
+audit_log_filter_set_user('user2@localhost', 'log_second')
+OK
+SET DEBUG_SYNC = 'now SIGNAL install_rules';
+audit_log_filter_set_user('user1@localhost', 'log_all')
+OK
+SET DEBUG_SYNC = 'RESET';
+# Both users use their filters
+include/assert.inc [user1 uses log_all]
+include/assert.inc [user2 uses log_second]
+#
+# A load takes its place in the order of the loads before it reads
+# which generation of the rules it loads. The load which started later
+# can read the tables for an older generation. Its snapshot does not
+# replace the one of the newer generation.
+#
+CALL mtr.add_suppression("Failed to load filtering rules");
+CREATE USER user3@localhost;
+SET DEBUG_SYNC = 'audit_log_filter_after_load_ticket SIGNAL first_started WAIT_FOR first_continue';
+SELECT audit_log_filter_flush();
+SET DEBUG_SYNC = 'now WAIT_FOR first_started';
+SET SESSION debug = '+d,audit_log_filter_expect_unchanged_version';
+SET DEBUG_SYNC = 'audit_log_filter_before_rules_swap SIGNAL second_read WAIT_FOR second_continue';
+SELECT audit_log_filter_flush();
+# The rules change after the second load has read them. The reload of
+# the change fails.
+SET DEBUG_SYNC = 'now WAIT_FOR second_read';
+SET SESSION debug = '+d,audit_log_filter_fail_filters_flush';
+SELECT audit_log_filter_set_user('user3@localhost', 'log_all');
+audit_log_filter_set_user('user3@localhost', 'log_all')
+ERROR: Could not reinitialize audit log filters
+SET SESSION debug = '-d,audit_log_filter_fail_filters_flush';
+# The first load reads the changed rules and finishes first
+SET DEBUG_SYNC = 'now SIGNAL first_continue';
+audit_log_filter_flush()
+OK
+# No later load repairs the rules in use
+SET GLOBAL debug = '+d,audit_log_filter_fail_filters_flush';
+SET DEBUG_SYNC = 'now SIGNAL second_continue';
+audit_log_filter_flush()
+OK
+include/assert.inc [user3 uses log_all]
+SET GLOBAL debug = '-d,audit_log_filter_fail_filters_flush';
+SET DEBUG_SYNC = 'RESET';
+#
+# Cleanup
+DROP USER user1@localhost;
+DROP USER user2@localhost;
+DROP USER user3@localhost;

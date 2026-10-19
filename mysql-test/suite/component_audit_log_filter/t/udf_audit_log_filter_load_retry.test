@@ -1,0 +1,110 @@
+--source include/have_component_audit_log.inc
+--source include/have_debug.inc
+--source ../inc/audit_tables_init.inc
+--source include/count_sessions.inc
+
+CALL mtr.add_suppression("Failed to load filtering rules");
+CALL mtr.add_suppression("retry_bad_rule");
+CREATE USER retry_reader@localhost;
+INSERT INTO mysql.audit_log_filter (name, filter) VALUES ('retry_rule', '{"filter":{"class":{"name":"connection","event":{"name":"connect"}}}}');
+INSERT INTO mysql.audit_log_user VALUES ('retry_reader','localhost','retry_rule');
+
+--echo # Recover from a transient failure on the first lazy read
+SET GLOBAL debug = '+d,audit_log_filter_fail_filters_flush';
+--source ../inc/audit_comp_install.inc
+connect (reader, localhost, retry_reader,,);
+SELECT audit_log_session_filter_id() AS filter_id_while_loads_fail;
+connection default;
+disconnect reader;
+SET GLOBAL debug = '-d,audit_log_filter_fail_filters_flush';
+--echo # An event retries the load once the retry delay has passed
+connect (recovered, localhost, retry_reader,,);
+--let $wait_timeout = 120
+--let $wait_condition = SELECT audit_log_session_filter_id() > 0
+--source include/wait_condition.inc
+SELECT audit_log_session_filter_id() > 0 AS recovered_without_flush;
+connection default;
+disconnect recovered;
+--let $written = SELECT VARIABLE_VALUE FROM performance_schema.global_status WHERE VARIABLE_NAME='Audit_log_filter_events_written'
+--let $before_connect = `$written`
+connect (logged, localhost, retry_reader,,);
+connection default;
+--let $after_connect = `$written`
+--let $assert_text = the recovered rule logged the connect event
+--let $assert_cond = $after_connect = $before_connect + 1
+--source include/assert.inc
+disconnect logged;
+
+--echo # Recover after invalidation with a prior published configuration
+CREATE USER retry_second@localhost;
+connect (second_reader, localhost, root,,);
+connection default;
+SET SESSION debug = '+d,audit_log_filter_fail_filters_flush';
+SELECT audit_log_filter_set_user('retry_second@localhost', 'retry_rule');
+SET SESSION debug = '-d,audit_log_filter_fail_filters_flush';
+connection second_reader;
+change_user retry_second,,;
+--let $wait_timeout = 120
+--let $wait_condition = SELECT audit_log_session_filter_id() > 0
+--source include/wait_condition.inc
+SELECT audit_log_session_filter_id() > 0 AS recovered_assignment;
+disconnect second_reader;
+connection default;
+
+--echo # After the first failed load of a generation a new connection retries
+--echo # at once, an attached session after the delay
+CREATE USER retry_third@localhost;
+connect (control, localhost, root,,);
+connect (attached, localhost, retry_third,,);
+connection control;
+SET GLOBAL debug = '+d,audit_log_filter_load_retry_delay_not_passed';
+SET GLOBAL debug = '+d,audit_log_filter_fail_filters_flush';
+SELECT audit_log_filter_set_user('retry_third@localhost', 'retry_rule');
+--let $failed_loads = SELECT COUNT(*) FROM performance_schema.error_log WHERE DATA LIKE '%Failed to load filtering rules%'
+--let $failed_before = `$failed_loads`
+--echo # A changed event mode makes the attached sessions look up their rules.
+--echo # The lazy load which the first of them starts fails.
+SET GLOBAL audit_log_filter.event_mode = FULL;
+SET GLOBAL debug = '-d,audit_log_filter_fail_filters_flush';
+connection attached;
+SELECT audit_log_session_filter_id() AS filter_id_before_delay;
+connection control;
+--let $failed_after = `$failed_loads`
+--let $assert_text = one lazy load failed, and no attached session has retried it
+--let $assert_cond = $failed_after = $failed_before + 1
+--source include/assert.inc
+connect (prompt, localhost, retry_third,,);
+SELECT audit_log_session_filter_id() > 0 AS new_connection_retried_at_once;
+connection attached;
+SELECT audit_log_session_filter_id() > 0 AS attached_session_uses_loaded_rules;
+connection control;
+SET GLOBAL debug = '-d,audit_log_filter_load_retry_delay_not_passed';
+SET GLOBAL audit_log_filter.event_mode = DEFAULT;
+disconnect prompt;
+disconnect attached;
+connection default;
+disconnect control;
+
+--echo # While loads keep failing, new connections do not read the tables again
+INSERT INTO mysql.audit_log_filter (name, filter) VALUES ('retry_bad_rule', '{"filter":{"class":{"name":"no_such_class"}}}');
+SELECT audit_log_filter_remove_user('retry_second@localhost');
+--let $rejected = SELECT COUNT(*) FROM performance_schema.error_log WHERE DATA LIKE '%audit_log_filter name: retry_bad_rule%'
+--let $before_connects = `$rejected`
+--let $i = 20
+while ($i) {
+  connect (c$i, localhost, root,,);
+  disconnect c$i;
+  --dec $i
+}
+connection default;
+--let $after_connects = `$rejected`
+--let $assert_text = 20 connections started fewer than 10 loads
+--let $assert_cond = $after_connects - $before_connects < 10
+--source include/assert.inc
+DELETE FROM mysql.audit_log_filter WHERE name = 'retry_bad_rule';
+SELECT audit_log_filter_flush();
+
+DROP USER retry_reader@localhost, retry_second@localhost, retry_third@localhost;
+--source include/wait_until_count_sessions.inc
+--source ../inc/audit_comp_uninstall.inc
+--source ../inc/audit_tables_cleanup.inc

@@ -33,6 +33,9 @@
 #include <mysql/components/services/bits/mysql_thd_attributes_bits.h>
 #include <mysql/components/services/defs/event_tracking_query_defs.h>
 #include <mysql/components/services/mysql_connection_attributes_iterator.h>
+#ifndef NDEBUG
+#include <mysql/components/services/mysql_debug_sync_service.h>
+#endif
 #include <mysql/components/services/mysql_thd_attributes.h>
 
 #include <mysql/components/services/event_tracking_authentication_service.h>
@@ -79,6 +82,9 @@ REQUIRES_SERVICE_PLACEHOLDER(mysql_thd_attributes);
 REQUIRES_SERVICE_PLACEHOLDER(mysql_string_get_data_in_charset);
 REQUIRES_SERVICE_PLACEHOLDER(mysql_string_factory);
 REQUIRES_PSI_MEMORY_SERVICE_PLACEHOLDER;
+#ifndef NDEBUG
+REQUIRES_SERVICE_PLACEHOLDER(mysql_debug_sync_service);
+#endif
 
 SERVICE_TYPE(log_builtins) *log_bi = nullptr;
 SERVICE_TYPE(log_builtins_string) *log_bs = nullptr;
@@ -739,10 +745,12 @@ int AuditLogFilter::notify_event(audit_event_class_t event_class,
       return 0;
     }
   } else {
+    const bool first_lookup = must_resolve_rule || rule_cache == nullptr;
+    bool snapshot_current;
     auto resolve = [&]() -> bool {
       std::string rule_name;
       filter_rule = m_audit_rules_registry->resolve_rule_for_user(
-          user_name, user_host, &rule_name);
+          user_name, user_host, &rule_name, &snapshot_current, first_lookup);
 
       if (filter_rule == nullptr) {
         if (rule_name.empty()) {
@@ -780,6 +788,9 @@ int AuditLogFilter::notify_event(audit_event_class_t event_class,
 
       if (reload_pending) may_cache = false;
     }
+
+    // A transient failure can leave a prior snapshot usable until the retry.
+    may_cache = may_cache && snapshot_current;
 
     if (!resolved) {
       SysVars::set_session_filter_id(thd, 0);
@@ -1464,6 +1475,9 @@ REQUIRES_SERVICE(registry), REQUIRES_SERVICE(log_builtins),
     REQUIRES_SERVICE(mysql_current_thread_reader),
     REQUIRES_SERVICE(mysql_string_get_data_in_charset),
     REQUIRES_SERVICE(mysql_string_factory), REQUIRES_PSI_MEMORY_SERVICE,
+#ifndef NDEBUG
+    REQUIRES_SERVICE(mysql_debug_sync_service),
+#endif
     END_COMPONENT_REQUIRES();
 
 BEGIN_COMPONENT_METADATA(component_audit_log_filter)

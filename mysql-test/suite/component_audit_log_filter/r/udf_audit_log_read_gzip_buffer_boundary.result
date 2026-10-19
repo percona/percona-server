@@ -1,0 +1,26 @@
+#
+# PS-11934: compressed logs which decompress to exactly one buffer of
+# the log reader
+#
+# The stream ends together with the buffer: the end of the data is
+# marked after the last byte of the full buffer
+SELECT JSON_EXTRACT(audit_log_read('{"start":{"timestamp":"2000-01-01 00:00:00"}}'),'$[*].marker') AS full_buffer;
+full_buffer
+["first", "last"]
+SELECT audit_log_read('null');
+audit_log_read('null')
+OK
+# The complete array fills the buffer, and the rest of the stream is
+# read with the next buffer: an empty final block and the trailer,
+# which has a wrong CRC. The read fails after the JSON parser is done.
+SELECT audit_log_read('{"start":{"timestamp":"2000-01-01 00:00:00"}}');
+ERROR HY000: audit_log_read UDF failed; Could not read log
+# The same log with the right CRC
+SELECT JSON_EXTRACT(audit_log_read('{"start":{"timestamp":"2000-01-01 00:00:00"}}'),'$[*].marker') AS trailer_in_next_buffer;
+trailer_in_next_buffer
+["first", "last"]
+SELECT audit_log_read('null');
+audit_log_read('null')
+OK
+#
+# Cleanup

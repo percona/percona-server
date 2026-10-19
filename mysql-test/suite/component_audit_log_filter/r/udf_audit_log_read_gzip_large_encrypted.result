@@ -1,0 +1,61 @@
+# ----------------------------------------------------------------------
+# Setup
+# Creating local configuration file for keyring component: component_keyring_file
+# Creating manifest file for current MySQL server instance
+# Re-starting mysql server with manifest file
+# ----------------------------------------------------------------------
+#
+# PS-11934: audit_log_read() returns all events of a compressed log
+# whose last input chunk inflates to more than 32 KB
+#
+CREATE TABLE t1 (c1 INT);
+SELECT audit_log_filter_set_filter('log_table_insert', '{"filter": {"class": {"name": "table_access", "event": {"name": "insert", "log": true}}}}');
+audit_log_filter_set_filter('log_table_insert', '{"filter": {"class": {"name": "table_access", "event": {"name": "insert", "log": true}}}}')
+OK
+SELECT audit_log_filter_set_user('%', 'log_table_insert');
+audit_log_filter_set_user('%', 'log_table_insert')
+OK
+CREATE PROCEDURE insert_rows(n INT)
+BEGIN
+DECLARE i INT DEFAULT 0;
+WHILE i < n DO
+INSERT INTO t1 VALUES (i);
+SET i = i + 1;
+END WHILE;
+END|
+CREATE PROCEDURE count_events()
+BEGIN
+DECLARE batch JSON;
+SET @events = 0;
+SET batch = audit_log_read('{"start": {"timestamp": "2000-01-01 00:00:00"}}');
+read_loop: LOOP
+IF batch IS NULL OR JSON_LENGTH(batch) = 0 THEN
+LEAVE read_loop;
+END IF;
+IF JSON_TYPE(JSON_EXTRACT(batch, '$[last]')) = 'NULL' THEN
+SET @events = @events + JSON_LENGTH(batch) - 1;
+LEAVE read_loop;
+END IF;
+SET @events = @events + JSON_LENGTH(batch);
+SET batch = audit_log_read();
+END LOOP;
+END|
+# The rotated log inflates to about 1 MB and takes more than one 32 KB
+# chunk of compressed input
+CALL insert_rows(3000);
+CALL count_events();
+SELECT @events;
+@events
+3000
+#
+# Cleanup
+DROP PROCEDURE insert_rows;
+DROP PROCEDURE count_events;
+DROP TABLE t1;
+# ----------------------------------------------------------------------
+# Teardown
+# Removing manifest file for current MySQL server instance
+# Removing local keyring file for keyring component: component_keyring_file
+# Removing local configuration file for keyring component: component_keyring_file
+# Restarting server without the manifest file
+# ----------------------------------------------------------------------

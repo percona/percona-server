@@ -31,6 +31,7 @@
 #include <mysql/components/service_implementation.h>
 
 #include <mysql/components/services/bits/mysql_thd_attributes_bits.h>
+#include <mysql/components/services/defs/event_tracking_query_defs.h>
 #include <mysql/components/services/mysql_connection_attributes_iterator.h>
 #include <mysql/components/services/mysql_thd_attributes.h>
 
@@ -48,6 +49,7 @@
 
 #include <mysql/psi/mysql_memory.h>
 
+#include "my_sqlcommand.h"
 #include "sql/mysqld.h"
 #include "sql/sql_class.h"
 
@@ -493,6 +495,13 @@ mysql_service_status_t audit_log_filter_init() try {
   // rather than overwrite, so that initializing twice cannot leak.
   delete audit_log_filter;
   audit_log_filter = local_audit_log_filter.release();
+
+  // On INSTALL COMPONENT the persisted values are applied before there is an
+  // instance, so the sys var update callbacks could not prune. Do what they
+  // asked for with the values in effect, but only once the statement has
+  // succeeded. On server start the persisted values are applied only later,
+  // and the update callbacks prune then.
+  audit_log_filter->prune_after_install();
   return 0;
 } catch (const std::exception &e) {
   LogComponentErr(ERROR_LEVEL, ER_AUDIT_INIT_EXCEPTION, e.what());
@@ -592,8 +601,61 @@ void AuditLogFilter::deinit() noexcept {
           m_grants_check_srv)));
 }
 
+void AuditLogFilter::prune_after_install() noexcept {
+  MYSQL_THD thd = nullptr;
+  uint32_t sql_command_id = 0;
+
+  if (mysql_service_mysql_current_thread_reader->get(&thd) == 0 &&
+      thd != nullptr &&
+      !mysql_service_mysql_thd_attributes->get(thd, "sql_command_id",
+                                               &sql_command_id) &&
+      sql_command_id == SQLCOM_INSTALL_COMPONENT) {
+    m_install_connection_id = thd->thread_id();
+  }
+}
+
+void AuditLogFilter::handle_install_end(
+    const mysql_event_tracking_query_data *event) noexcept {
+  const auto install_connection_id = m_install_connection_id.load();
+
+  // The statement is nested when a stored program executes it
+  if (install_connection_id == kNoInstallConnection ||
+      event->connection_id != install_connection_id ||
+      (event->event_subclass != EVENT_TRACKING_QUERY_STATUS_END &&
+       event->event_subclass != EVENT_TRACKING_QUERY_NESTED_STATUS_END)) {
+    return;
+  }
+
+  static constexpr std::string_view install_command{"install_component"};
+
+  if (event->sql_command != nullptr &&
+      std::string_view{event->sql_command} == install_command) {
+    m_install_connection_id = kNoInstallConnection;
+
+    if (event->status == 0) {
+      const auto pending = SysVars::take_pending_prune();
+
+      if (pending.logs) {
+        on_audit_log_prune_requested();
+      }
+      if (pending.passwords) {
+        on_encryption_password_prune_requested();
+      }
+    }
+  } else if (event->event_subclass == EVENT_TRACKING_QUERY_STATUS_END) {
+    // Another top level statement: the end of the install was not seen
+    m_install_connection_id = kNoInstallConnection;
+  }
+}
+
 int AuditLogFilter::notify_event(audit_event_class_t event_class,
                                  const void *event_data) try {
+  // Before any filtering: it does not depend on what is logged
+  if (event_class == audit_event_class_t::AUDIT_QUERY_CLASS) {
+    handle_install_end(
+        static_cast<const mysql_event_tracking_query_data *>(event_data));
+  }
+
   if (SysVars::get_log_disabled() || !m_is_active) {
     return 0;
   }

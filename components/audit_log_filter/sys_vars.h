@@ -81,6 +81,22 @@ class SysVars {
   [[nodiscard]] static bool validate() noexcept;
 
   /**
+   * @brief The pruning that the system variables update callbacks could not
+   *        do because there was no component instance yet.
+   */
+  struct PendingPrune {
+    bool logs{false};
+    bool passwords{false};
+  };
+
+  /**
+   * @brief Get the pending pruning and clear it.
+   *
+   * @return What is to be pruned
+   */
+  [[nodiscard]] static PendingPrune take_pending_prune() noexcept;
+
+  /**
    * @brief Get log file directory name.
    *
    * @return Log file directory name

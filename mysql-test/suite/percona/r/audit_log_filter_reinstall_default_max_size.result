@@ -1,0 +1,27 @@
+#
+# PS-11934: a non-zero audit_log_filter.prune_seconds given by the options
+# clears audit_log_filter.max_size left at its compiled default, also on
+# component install with a persisted prune_seconds
+#
+SELECT @@global.audit_log_filter.max_size, @@global.audit_log_filter.prune_seconds;
+@@global.audit_log_filter.max_size	@@global.audit_log_filter.prune_seconds
+0	86400
+SET PERSIST audit_log_filter.prune_seconds = 0;
+SELECT @@global.audit_log_filter.max_size, @@global.audit_log_filter.prune_seconds;
+@@global.audit_log_filter.max_size	@@global.audit_log_filter.prune_seconds
+0	0
+SELECT @@global.audit_log_filter.max_size, @@global.audit_log_filter.prune_seconds;
+@@global.audit_log_filter.max_size	@@global.audit_log_filter.prune_seconds
+0	0
+# restart
+SELECT @@global.audit_log_filter.max_size, @@global.audit_log_filter.prune_seconds;
+@@global.audit_log_filter.max_size	@@global.audit_log_filter.prune_seconds
+0	0
+#
+# Without the persisted prune_seconds
+RESET PERSIST audit_log_filter.prune_seconds;
+SELECT @@global.audit_log_filter.max_size, @@global.audit_log_filter.prune_seconds;
+@@global.audit_log_filter.max_size	@@global.audit_log_filter.prune_seconds
+0	86400
+#
+# Cleanup

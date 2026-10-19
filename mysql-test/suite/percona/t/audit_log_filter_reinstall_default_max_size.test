@@ -1,0 +1,39 @@
+--echo #
+--echo # PS-11934: a non-zero audit_log_filter.prune_seconds given by the options
+--echo # clears audit_log_filter.max_size left at its compiled default, also on
+--echo # component install with a persisted prune_seconds
+--echo #
+
+# The test is not in the component_audit_log_filter suite, as its suite.opt
+# sets audit_log_filter.max_size
+
+--source include/have_component_audit_log.inc
+--source suite/component_audit_log_filter/inc/audit_tables_init.inc
+--source suite/component_audit_log_filter/inc/audit_comp_install.inc
+
+--let $MYSQLD_DATADIR = `SELECT @@global.datadir`
+
+SELECT @@global.audit_log_filter.max_size, @@global.audit_log_filter.prune_seconds;
+
+SET PERSIST audit_log_filter.prune_seconds = 0;
+SELECT @@global.audit_log_filter.max_size, @@global.audit_log_filter.prune_seconds;
+
+--source suite/component_audit_log_filter/inc/audit_comp_uninstall.inc
+--source suite/component_audit_log_filter/inc/audit_comp_install.inc
+SELECT @@global.audit_log_filter.max_size, @@global.audit_log_filter.prune_seconds;
+
+--source include/restart_mysqld.inc
+SELECT @@global.audit_log_filter.max_size, @@global.audit_log_filter.prune_seconds;
+
+--echo #
+--echo # Without the persisted prune_seconds
+RESET PERSIST audit_log_filter.prune_seconds;
+--source suite/component_audit_log_filter/inc/audit_comp_uninstall.inc
+--source suite/component_audit_log_filter/inc/audit_comp_install.inc
+SELECT @@global.audit_log_filter.max_size, @@global.audit_log_filter.prune_seconds;
+
+--echo #
+--echo # Cleanup
+--source suite/component_audit_log_filter/inc/audit_comp_uninstall.inc
+--source suite/component_audit_log_filter/inc/audit_tables_cleanup.inc
+--remove_files_wildcard $MYSQLD_DATADIR audit_filter*

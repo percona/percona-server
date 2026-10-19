@@ -1,0 +1,95 @@
+--echo #
+--echo # PS-11934: INSTALL COMPONENT prunes the logs only once the statement has
+--echo # succeeded, as the server may still reject it and unload the component
+--echo #
+
+--source include/have_component_audit_log.inc
+
+if (!$UDF_REG_3_FUNC) {
+  --skip Test requires the component_udf_reg_3_func test component
+}
+if (!$UDF_REG_ONLY_3_FUNC) {
+  --skip Test requires the component_udf_reg_only_3_func test component
+}
+
+--source ../inc/audit_tables_init.inc
+--source ../inc/audit_comp_install.inc
+
+--let $log_path = `SELECT @@global.datadir`
+--let $log_name = `SELECT @@global.audit_log_filter.file`
+--let $log_max_size = 8192
+
+--source clean_all_audit_logs.inc
+SELECT audit_log_filter_set_filter('log_all', '{"filter": {"log": true}}');
+SELECT audit_log_filter_set_user('%', 'log_all');
+--source generate_audit_events.inc
+--source generate_audit_events.inc
+--source generate_audit_events.inc
+--source generate_audit_events.inc
+--source generate_audit_events.inc
+SELECT audit_log_filter_remove_user('%');
+--source check_logs_size.inc
+--source ../inc/audit_comp_uninstall.inc
+
+--echo #
+--echo # A statement rejected because of its SET list
+
+# prune_seconds takes an optional argument. The server sets it to 1 and
+# rejects the statement because of the unused value. Let the logs get older
+# than that.
+--sleep 2
+--replace_regex /The assignment of .* in SET/The assignment of # in SET/
+--error ER_INSTALL_COMPONENT_SET_UNUSED_VALUE
+INSTALL COMPONENT 'file://component_audit_log_filter' SET GLOBAL audit_log_filter.prune_seconds = 86400;
+--source check_logs_size.inc
+
+--echo #
+--echo # A statement rejected because of a component it loads later
+--source ../inc/audit_comp_install.inc
+
+# PERSIST_ONLY does not call the update callback, so nothing is pruned yet
+SET PERSIST_ONLY audit_log_filter.max_size = 8192;
+--source ../inc/audit_comp_uninstall.inc
+
+# Both components register the same functions, so the second one fails
+INSTALL COMPONENT 'file://component_udf_reg_3_func';
+--error ER_COMPONENTS_LOAD_CANT_INITIALIZE
+INSTALL COMPONENT 'file://component_audit_log_filter', 'file://component_udf_reg_only_3_func';
+UNINSTALL COMPONENT 'file://component_udf_reg_3_func';
+--source check_logs_size.inc
+
+--echo #
+--echo # A successful statement
+INSTALL COMPONENT 'file://component_audit_log_filter' SET GLOBAL audit_log_filter.read_buffer_size = 65536;
+SELECT @@global.audit_log_filter.max_size, @@global.audit_log_filter.read_buffer_size;
+--source check_logs_size.inc
+
+--echo #
+--echo # A successful statement in a stored procedure
+SET GLOBAL audit_log_filter.max_size = 0;
+SELECT audit_log_filter_set_user('%', 'log_all');
+--source generate_audit_events.inc
+--source generate_audit_events.inc
+--source generate_audit_events.inc
+--source generate_audit_events.inc
+--source generate_audit_events.inc
+SELECT audit_log_filter_remove_user('%');
+--source check_logs_size.inc
+--source ../inc/audit_comp_uninstall.inc
+--source check_logs_size.inc
+
+CREATE PROCEDURE install_audit_log_filter()
+  INSTALL COMPONENT 'file://component_audit_log_filter';
+CALL install_audit_log_filter();
+DROP PROCEDURE install_audit_log_filter;
+SELECT @@global.audit_log_filter.max_size;
+--source check_logs_size.inc
+RESET PERSIST audit_log_filter.max_size;
+SET GLOBAL audit_log_filter.max_size = 0;
+
+--echo #
+--echo # Cleanup
+SELECT audit_log_filter_remove_filter('log_all');
+--source clean_all_audit_logs.inc
+--source ../inc/audit_comp_uninstall.inc
+--source ../inc/audit_tables_cleanup.inc

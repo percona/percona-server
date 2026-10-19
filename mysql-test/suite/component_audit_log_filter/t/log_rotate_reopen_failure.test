@@ -1,0 +1,1 @@
+--source log_rotate_reopen_failure_base.inc

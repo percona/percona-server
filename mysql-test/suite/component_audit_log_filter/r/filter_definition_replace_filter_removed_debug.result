@@ -1,0 +1,102 @@
+#
+# PS-11934: a session which connects while the filtering rules are
+# reloaded keeps its cached rule, and the replacement filter activated
+# in it, when the user is resolved again to the same filter. The id of
+# a removed filter is given to the next created filter, and a filter is
+# redefined by removing it and creating it again under the same name.
+# Such a filter is not the same filter: the session must not keep the
+# rule of the removed one
+#
+call mtr.add_suppression("Failed to load filtering rules");
+CREATE TABLE t1 (id INT);
+CREATE TABLE t2 (id INT);
+INSERT INTO t1 VALUES (1);
+CREATE USER user_a@localhost;
+GRANT ALL ON test.* TO user_a@localhost;
+# A successful connect activates the replacement filter, which logs
+# table reads
+SELECT audit_log_filter_set_filter('user_a_filter', '{
+"filter": {
+"id": "main",
+"class": {
+"name": "connection",
+"event": {
+"name": "connect",
+"log": false,
+"filter": {
+"class": {
+"name": "table_access",
+"event": [
+{"name": "read", "log": true},
+{"name": "insert", "log": false, "filter": {"ref": "main"}}
+]
+},
+"activate": {"field": {"name": "status", "value": 0}}
+}
+}
+}
+}
+}');
+audit_log_filter_set_filter('user_a_filter', '{
+"filter": {
+"id": "main",
+"class": {
+"name": "connection",
+"event": {
+"name": "connect",
+"log": false,
+"filter": {
+"class": {
+"name": "table_access",
+"event": [
+{"name": "read", "log": true},
+{"name": "inser
+OK
+SELECT audit_log_filter_set_user('user_a@localhost', 'user_a_filter');
+audit_log_filter_set_user('user_a@localhost', 'user_a_filter')
+OK
+SELECT filter_id, name FROM mysql.audit_log_filter ORDER BY filter_id;
+filter_id	name
+1	user_a_filter
+# The filter is removed, but the reload of the filtering rules fails in
+# audit_log_filter_remove_filter() and for the next connect, so the
+# rules of the removed filter stay loaded
+SET GLOBAL debug = '+d,audit_log_filter_fail_filters_flush';
+SELECT audit_log_filter_remove_filter('user_a_filter');
+audit_log_filter_remove_filter('user_a_filter')
+ERROR: Could not reinitialize audit log filters
+SET GLOBAL debug = '-d,audit_log_filter_fail_filters_flush';
+# Let audit_log_filter_remove_user() update the users table and wait in
+# the reload of the filtering rules, which reads the locked filters
+# table
+ALTER TABLE mysql.audit_log_user DROP FOREIGN KEY audit_log_user_ibfk_1;
+# Session A connects while the rules are reloaded and uses the removed
+# filter
+LOCK TABLES mysql.audit_log_filter WRITE;
+SELECT audit_log_filter_remove_user('user_unmapped@localhost');
+UNLOCK TABLES;
+audit_log_filter_remove_user('user_unmapped@localhost')
+OK
+# The filter is created again with another definition, which logs
+# table inserts, and gets the id of the removed filter
+SELECT audit_log_filter_set_filter('user_a_filter', '{"filter": {"class": {"name": "table_access", "event": {"name": "insert", "log": true}}}}');
+audit_log_filter_set_filter('user_a_filter', '{"filter": {"class": {"name": "table_access", "event": {"name": "insert", "log": true}}}}')
+OK
+SELECT audit_log_filter_set_user('user_a@localhost', 'user_a_filter');
+audit_log_filter_set_user('user_a@localhost', 'user_a_filter')
+OK
+SELECT filter_id, name FROM mysql.audit_log_filter ORDER BY filter_id;
+filter_id	name
+1	user_a_filter
+# Session A uses the new filter: a read is not logged
+SELECT * FROM t1;
+id
+1
+written: 0
+# Session A uses the new filter: an insert is logged
+INSERT INTO t2 VALUES (1);
+written: 1
+#
+# Cleanup
+DROP USER user_a@localhost;
+DROP TABLE t1, t2;

@@ -1,0 +1,63 @@
+--disable_query_log
+--disable_result_log
+--source include/have_component_audit_log.inc
+--source include/have_debug.inc
+--source ../inc/audit_tables_init.inc
+--source ../inc/audit_comp_install.inc
+--disable_query_log
+--disable_result_log
+CREATE TABLE t1(i INT);
+SELECT audit_log_filter_set_filter('ins','{"filter":{"class":{"name":"table_access","event":{"name":"insert","log":true}}}}');
+SELECT audit_log_filter_set_user('%','ins');
+--source clean_all_audit_logs.inc
+--disable_query_log
+--disable_result_log
+SET SESSION DEBUG='+d,audit_log_filter_fail_empty_open';
+SELECT audit_log_read('{"start":{"timestamp":"2000-01-01 00:00:00"}}');
+SELECT audit_log_read('null');
+SET SESSION DEBUG='+d,audit_log_filter_fail_directory_scan';
+SET SESSION DEBUG='+d,audit_log_filter_fail_current_probe';
+SELECT audit_log_read('{"start":{"timestamp":"2000-01-01 00:00:00"}}');
+SELECT audit_log_read('null');
+SET SESSION DEBUG='-d,audit_log_filter_fail_current_probe';
+INSERT INTO t1 VALUES (1);
+if (`SELECT JSON_EXTRACT(audit_log_read('{"start":{"timestamp":"2000-01-01 00:00:00"}}'),'$[0].table_access_data.query') IS NULL`) {
+  --die Missing first record in previously empty current log
+}
+SELECT audit_log_read('null');
+SET SESSION DEBUG='-d,audit_log_filter_fail_directory_scan';
+SET SESSION DEBUG='-d,audit_log_filter_fail_empty_open';
+--let $dir = `SELECT @@datadir`
+--write_file $dir/audit_filter.20000101T010000.log
+[]
+EOF
+--write_file $dir/audit_filter.20000102T010000.log
+[{"timestamp":"2000-01-02 01:00:00","id":0,"marker":"complete"}]
+EOF
+SET SESSION DEBUG='+d,audit_log_filter_trace_archive_probe';
+SELECT audit_log_rotate();
+SELECT audit_log_read('{"start":{"timestamp":"1999-01-01 00:00:00"}}');
+SELECT audit_log_read('null');
+--remove_file $dir/audit_filter.20000101T010000.log
+--write_file $dir/audit_filter.20000101T010000.log
+[{"timestamp":"2000-01-01 01:00:00","id":0,"marker":"restored"}]
+EOF
+SELECT audit_log_rotate();
+if (`SELECT COALESCE(JSON_LENGTH(JSON_EXTRACT(audit_log_read('{"start":{"timestamp":"1999-01-01 00:00:00"}}'),'$[*].marker')),0) <> 2`) {
+  --die Missing completed archive after reload
+}
+SELECT audit_log_read('null');
+SET SESSION DEBUG='-d,audit_log_filter_trace_archive_probe';
+--let $assert_text = An unchanged complete archive is indexed once
+--let $assert_file = $MYSQLTEST_VARDIR/log/mysqld.1.err
+--let $assert_select = Audit archive probe: audit_filter.20000102T010000.log
+--let $assert_count = 1
+--source include/assert_grep.inc
+--remove_file $dir/audit_filter.20000101T010000.log
+--remove_file $dir/audit_filter.20000102T010000.log
+DROP TABLE t1;
+--source ../inc/audit_comp_uninstall.inc
+--source ../inc/audit_tables_cleanup.inc
+--enable_result_log
+--enable_query_log
+--echo udf_audit_log_read_empty_refresh OK

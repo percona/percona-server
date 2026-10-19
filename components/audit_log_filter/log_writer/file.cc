@@ -126,6 +126,19 @@ LogWriter<AuditLogHandlerType::File>::LogWriter(
 LogWriter<AuditLogHandlerType::File>::~LogWriter() {
   do_close_file();
 
+  FileRotationResult left_log_result{};
+  if (!m_not_rotated_file_path.empty()) {
+    // The file an earlier rotation could not rename is older than the log
+    // which was written last, and is rotated first
+    FileHandle::rotate(m_not_rotated_file_path, &left_log_result);
+  }
+  if (left_log_result.error_code != 0) {
+    LogComponentErr(ERROR_LEVEL, ER_AUDIT_LOG_ROTATE_INTERNAL_FAILURE,
+                    left_log_result.error_code,
+                    left_log_result.status_string.c_str());
+    return;
+  }
+
   std::filesystem::path current_log_path;
   if (!FileHandle::get_not_rotated_file_path(
           SysVars::get_file_dir(), SysVars::get_file_name(),
@@ -425,6 +438,15 @@ size_t LogWriterFile::write_padding() {
   return written_size;
 }
 
+CurrentLog LogWriterFile::get_current_log() const {
+  std::lock_guard<std::mutex> write_guard{m_write_mutex};
+  const auto current_log_path = m_file_handle.get_file_path();
+  return {current_log_path.filename().string(), m_is_opened && m_is_log_empty,
+          m_is_opened && m_not_rotated_file_path != current_log_path
+              ? m_not_rotated_file_path.filename().string()
+              : std::string{}};
+}
+
 uint64_t LogWriterFile::get_log_size() const noexcept {
   std::lock_guard<std::mutex> write_guard{m_write_mutex};
   return do_get_log_size();
@@ -447,25 +469,54 @@ void LogWriterFile::do_rotate(FileRotationResult *result) noexcept {
   }
 
   std::filesystem::path current_log_path;
+  // The file an earlier rotation could not rename, when it is not the open
+  // one. The log goes to another file after a change of the encryption
+  // password.
+  std::filesystem::path left_log_path;
 
-  if (m_is_opened) {
-    current_log_path = m_file_handle.get_file_path();
-    do_close_file();
-  } else {
-    // The log is closed after a failed reopen. Rotate the file left behind
-    // when the failed rotation could not rename it, and no other file: the
-    // directory may hold files that only look like a not rotated log.
-    current_log_path = m_not_rotated_file_path;
+  // The log is closed after a failed reopen. Rotate the file left behind
+  // when the failed rotation could not rename it, and no other file: the
+  // directory may hold files that only look like a not rotated log.
+  if (m_is_opened) current_log_path = m_file_handle.get_file_path();
+  if (m_not_rotated_file_path != current_log_path)
+    left_log_path = m_not_rotated_file_path;
+
+  const auto notify_rotated = [] {
+    get_audit_log_filter_instance()->on_audit_log_rotated();
+  };
+  const auto log_failure = [result] {
+    LogComponentErr(ERROR_LEVEL, ER_AUDIT_LOG_ROTATE_INTERNAL_FAILURE,
+                    result->error_code, result->status_string.c_str());
+  };
+
+  if (!left_log_path.empty()) {
+    // The file left behind is older than the open log, so it is rotated
+    // first. The log reader lists it before the open log meanwhile.
+    FileHandle::rotate(left_log_path, result);
+
+    if (result->error_code == 0) {
+      m_not_rotated_file_path.clear();
+    } else {
+      log_failure();
+
+      if (m_is_opened) {
+        // The open log is not rotated ahead of the older one. It stays
+        // open: a compressed or encrypted log cannot be opened again once
+        // it is closed, and the events would be lost.
+        notify_rotated();
+        return;
+      }
+    }
   }
 
-  if (!current_log_path.empty()) {
+  if (m_is_opened) {
+    do_close_file();
     FileHandle::rotate(current_log_path, result);
 
     if (result->error_code != 0) {
-      LogComponentErr(ERROR_LEVEL, ER_AUDIT_LOG_ROTATE_INTERNAL_FAILURE,
-                      result->error_code, result->status_string.c_str());
+      log_failure();
       m_not_rotated_file_path = std::move(current_log_path);
-    } else {
+    } else if (m_not_rotated_file_path == current_log_path) {
       m_not_rotated_file_path.clear();
     }
   }
@@ -491,7 +542,7 @@ void LogWriterFile::do_rotate(FileRotationResult *result) noexcept {
     }
   }
 
-  get_audit_log_filter_instance()->on_audit_log_rotated();
+  notify_rotated();
 }
 
 void LogWriterFile::prune() noexcept {

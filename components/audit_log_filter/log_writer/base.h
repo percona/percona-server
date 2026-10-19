@@ -57,6 +57,14 @@ enum class AuditLogEncryptionType {
   TypesCount  // This item must be last in the list
 };
 
+struct CurrentLog {
+  std::string name;
+  bool empty{false};
+  // A closed log next to the open one, which a rotation could not rename
+  // yet. Its records precede those of the open log.
+  std::string not_rotated{};
+};
+
 class LogWriterBase {
  public:
   explicit LogWriterBase(
@@ -128,6 +136,8 @@ class LogWriterBase {
    * @return Current log file size in bytes
    */
   [[nodiscard]] virtual uint64_t get_log_size() const noexcept = 0;
+
+  [[nodiscard]] virtual CurrentLog get_current_log() const { return {}; }
 
   /**
    * @brief Get log formatter associated with the log writer.

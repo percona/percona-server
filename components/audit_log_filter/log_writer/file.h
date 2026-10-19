@@ -75,6 +75,7 @@ class LogWriter<AuditLogHandlerType::File> : public LogWriterBase {
    * @return Current log file size in bytes
    */
   [[nodiscard]] uint64_t get_log_size() const noexcept override;
+  [[nodiscard]] CurrentLog get_current_log() const override;
 
   /**
    * @brief Prune outdated log files.
@@ -172,8 +173,10 @@ class LogWriter<AuditLogHandlerType::File> : public LogWriterBase {
  private:
   bool m_is_log_empty;
   bool m_is_opened;
-  /// Log file that the last rotation closed and could not rename, empty if
-  /// there is none
+  /// Log file that a rotation closed and could not rename, empty if there
+  /// is none. The log is opened again in this file, stays closed until the
+  /// file is renamed, or goes to another file when the encryption password
+  /// has changed. A rotation renames it before the open log.
   std::filesystem::path m_not_rotated_file_path;
   /// Delay of the next reopen attempt after the last failed one, zero when
   /// the last open succeeded

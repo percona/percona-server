@@ -1,0 +1,122 @@
+--echo #
+--echo # PS-11934: a session which connects while the filtering rules are
+--echo # reloaded keeps its cached rule, and the replacement filter activated
+--echo # in it, when the user is resolved again to the same filter. The id of
+--echo # a removed filter is given to the next created filter, and a filter is
+--echo # redefined by removing it and creating it again under the same name.
+--echo # Such a filter is not the same filter: the session must not keep the
+--echo # rule of the removed one
+--echo #
+
+--source include/have_debug.inc
+--source include/have_component_audit_log.inc
+--source ../inc/audit_tables_init.inc
+--source ../inc/audit_comp_install.inc
+
+call mtr.add_suppression("Failed to load filtering rules");
+
+CREATE TABLE t1 (id INT);
+CREATE TABLE t2 (id INT);
+INSERT INTO t1 VALUES (1);
+
+CREATE USER user_a@localhost;
+GRANT ALL ON test.* TO user_a@localhost;
+
+--echo # A successful connect activates the replacement filter, which logs
+--echo # table reads
+let $filter = {
+  "filter": {
+    "id": "main",
+    "class": {
+      "name": "connection",
+      "event": {
+        "name": "connect",
+        "log": false,
+        "filter": {
+          "class": {
+            "name": "table_access",
+            "event": [
+              {"name": "read", "log": true},
+              {"name": "insert", "log": false, "filter": {"ref": "main"}}
+            ]
+          },
+          "activate": {"field": {"name": "status", "value": 0}}
+        }
+      }
+    }
+  }
+};
+
+eval SELECT audit_log_filter_set_filter('user_a_filter', '$filter');
+SELECT audit_log_filter_set_user('user_a@localhost', 'user_a_filter');
+SELECT filter_id, name FROM mysql.audit_log_filter ORDER BY filter_id;
+
+--let $events_written = SELECT VARIABLE_VALUE FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Audit_log_filter_events_written'
+
+--echo # The filter is removed, but the reload of the filtering rules fails in
+--echo # audit_log_filter_remove_filter() and for the next connect, so the
+--echo # rules of the removed filter stay loaded
+SET GLOBAL debug = '+d,audit_log_filter_fail_filters_flush';
+SELECT audit_log_filter_remove_filter('user_a_filter');
+--connect (conn_reload_fails, localhost, root,, test)
+--connection default
+SET GLOBAL debug = '-d,audit_log_filter_fail_filters_flush';
+--disconnect conn_reload_fails
+
+--echo # Let audit_log_filter_remove_user() update the users table and wait in
+--echo # the reload of the filtering rules, which reads the locked filters
+--echo # table
+ALTER TABLE mysql.audit_log_user DROP FOREIGN KEY audit_log_user_ibfk_1;
+--connect (locker, localhost, root,, test)
+--let $wait_reload = SELECT COUNT(*) > 0 FROM performance_schema.metadata_locks WHERE OBJECT_SCHEMA = 'mysql' AND OBJECT_NAME = 'audit_log_filter' AND LOCK_STATUS = 'PENDING'
+
+--echo # Session A connects while the rules are reloaded and uses the removed
+--echo # filter
+LOCK TABLES mysql.audit_log_filter WRITE;
+--connect (reloader, localhost, root,, test)
+--send SELECT audit_log_filter_remove_user('user_unmapped@localhost')
+--connection default
+--let $wait_condition = $wait_reload
+--source include/wait_condition.inc
+--connect (conn_a, localhost, user_a,, test)
+--connection locker
+UNLOCK TABLES;
+--connection reloader
+--reap
+
+--echo # The filter is created again with another definition, which logs
+--echo # table inserts, and gets the id of the removed filter
+--connection default
+SELECT audit_log_filter_set_filter('user_a_filter', '{"filter": {"class": {"name": "table_access", "event": {"name": "insert", "log": true}}}}');
+SELECT audit_log_filter_set_user('user_a@localhost', 'user_a_filter');
+SELECT filter_id, name FROM mysql.audit_log_filter ORDER BY filter_id;
+
+--echo # Session A uses the new filter: a read is not logged
+--let $written_before = `$events_written`
+--connection conn_a
+SELECT * FROM t1;
+--connection default
+--let $written_after = `$events_written`
+--expr $written = $written_after - $written_before
+--echo written: $written
+
+--echo # Session A uses the new filter: an insert is logged
+--let $written_before = `$events_written`
+--connection conn_a
+INSERT INTO t2 VALUES (1);
+--connection default
+--let $written_after = `$events_written`
+--expr $written = $written_after - $written_before
+--echo written: $written
+
+--echo #
+--echo # Cleanup
+--disconnect conn_a
+--disconnect locker
+--disconnect reloader
+--connection default
+DROP USER user_a@localhost;
+DROP TABLE t1, t2;
+
+--source ../inc/audit_comp_uninstall.inc
+--source ../inc/audit_tables_cleanup.inc

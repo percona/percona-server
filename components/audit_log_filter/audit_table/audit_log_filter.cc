@@ -241,6 +241,7 @@ TableResult AuditLogFilter::load_filters(AuditRulesContainer &container,
 
     if (AuditRuleParser::parse(buff_filter_filter_value, rule.get(),
                                /*skip_disabled_events=*/true)) {
+      rule->set_definition(buff_filter_filter_value);
       container.insert({buff_filter_name_value, std::move(rule)});
     } else {
       /*

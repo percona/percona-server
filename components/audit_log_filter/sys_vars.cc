@@ -18,8 +18,13 @@
 #include "components/audit_log_filter/audit_log_filter.h"
 #include "components/audit_log_filter/audit_log_reader.h"
 
+#include "mutex_lock.h"
+#include "mysql/psi/mysql_mutex.h"
 #include "mysql_com.h"
+#include "sql/current_thd.h"
+#include "sql/debug_sync.h"
 #include "sql/mysqld.h"
+#include "sql/persisted_variable.h"
 #include "sql/sql_class.h"
 #include "sql/sql_error.h"
 #include "sql/sql_plugin_var.h"
@@ -31,21 +36,26 @@
 #include <mysql/components/services/mysql_thd_store_service.h>
 #include <mysql/components/services/security_context.h>
 #include <mysql/components/services/system_variable_source.h>
+#include <mysql/components/services/system_variable_source_type.h>
+#include <scope_guard.h>
 
 #include <syslog.h>
 #include <atomic>
 #include <filesystem>
 #include <iomanip>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 
 namespace audit_log_filter {
 namespace {
 
 constexpr std::string_view kCompName{"audit_log_filter"};
 const std::string kMaxSizeVarName{"audit_log_filter.max_size"};
+const std::string kPruneSecondsVarName{"audit_log_filter.prune_seconds"};
 const size_t kMaxDbNameLength = 64;
 
 constexpr std::string_view kReaderContextSlotName{
@@ -252,6 +262,102 @@ bool json_with_unix_timestamp = false;
 bool log_direct_io = false;
 ulong read_buffer_size = 0;
 
+/*
+  What max_size_update_func() and prune_seconds_update_func() record while
+  SysVars::init() registers the variables on INSTALL COMPONENT, see
+  resolve_prune_settings(). Protected by LOCK_global_system_variables, which
+  the server holds when it calls an update callback.
+*/
+enum class PruneVariable { MaxSize, PruneSeconds };
+
+struct PersistedPruneValue {
+  ulonglong value;
+  ulonglong timestamp;
+};
+
+struct PruneSettingsRegistration {
+  bool in_progress{false};
+  // The persisted values, as the server applied them
+  std::optional<PersistedPruneValue> max_size;
+  std::optional<PersistedPruneValue> prune_seconds;
+  // prune_seconds given by the options: its value before its first update
+  std::optional<ulonglong> prune_seconds_option;
+  // What other sessions left max_size and prune_seconds with meanwhile, if
+  // they changed them. A non-zero value of one clears the other variable.
+  std::optional<ulonglong> concurrent_max_size;
+  std::optional<ulonglong> concurrent_prune_seconds;
+};
+
+PruneSettingsRegistration prune_settings_registration;
+
+/*
+  Set on the thread that registers the variables. The server applies the
+  persisted values on that thread, and a SET statement of another session
+  takes the regular path.
+*/
+thread_local bool registering_sys_vars = false;
+
+/*
+  The timestamp of the persisted value that the server is applying. The
+  server holds the lock of the persisted variables while it does that, so the
+  timestamp belongs to the applied value.
+*/
+ulonglong get_applied_persisted_timestamp(const std::string &var_name) {
+  auto *persisted_vars = Persisted_variables_cache::get_instance();
+
+  if (persisted_vars == nullptr) {
+    return 0;
+  }
+
+  persisted_vars->assert_lock_owner();
+
+  for (const auto &var : *persisted_vars->get_persisted_dynamic_variables()) {
+    if (var.key == var_name) {
+      return var.timestamp;
+    }
+  }
+
+  return 0;
+}
+
+void record_concurrent_update(PruneVariable variable, ulonglong value) {
+  mysql_mutex_assert_owner(&LOCK_global_system_variables);
+
+  auto &registration = prune_settings_registration;
+
+  if (!registration.in_progress) {
+    return;
+  }
+
+  const bool is_max_size = variable == PruneVariable::MaxSize;
+  auto &updated = is_max_size ? registration.concurrent_max_size
+                              : registration.concurrent_prune_seconds;
+  auto &other = is_max_size ? registration.concurrent_prune_seconds
+                            : registration.concurrent_max_size;
+
+  updated = value;
+  if (value > 0) {
+    other = 0;
+  }
+}
+
+/*
+  The pruning that an update callback could not do because there was no
+  component instance yet. It is done once the INSTALL COMPONENT statement has
+  succeeded, see AuditLogFilter::prune_after_install(). Protected by
+  LOCK_global_system_variables.
+*/
+SysVars::PendingPrune pending_prune;
+
+void prune_logs_or_defer() {
+  if (auto *instance = get_audit_log_filter_instance(); instance != nullptr) {
+    instance->on_audit_log_prune_requested();
+  } else {
+    mysql_mutex_assert_owner(&LOCK_global_system_variables);
+    pending_prune.logs = true;
+  }
+}
+
 const char *audit_log_filter_handler_names[] = {"FILE", "SYSLOG", nullptr};
 TYPE_LIB audit_log_filter_handler_typelib = {
     array_elements(audit_log_filter_handler_names) - 1,
@@ -277,25 +383,62 @@ TYPE_LIB audit_log_filter_strategy_typelib = {
     "audit_log_filter_strategy_typelib", audit_log_filter_strategy_names,
     nullptr};
 
+/*
+  Persisted values are applied while the component variables are registered,
+  before the component instance is created, so the update callbacks below must
+  not assume the instance exists. Without an instance there is nothing to
+  rotate or invalidate yet, and the pruning that a callback asks for is done
+  once the INSTALL COMPONENT statement has succeeded, see
+  AuditLogFilter::prune_after_install().
+*/
 void max_size_update_func(MYSQL_THD, SYS_VAR *, void *val_ptr,
                           const void *save) {
   const auto *val = static_cast<const ulonglong *>(save);
   *static_cast<ulonglong *>(val_ptr) = *val;
 
+  if (registering_sys_vars) {
+    prune_settings_registration.max_size = {
+        *val, get_applied_persisted_timestamp(kMaxSizeVarName)};
+    if (*val > 0) {
+      pending_prune.logs = true;
+    }
+    return;
+  }
+
+  record_concurrent_update(PruneVariable::MaxSize, *val);
+
   if (*val > 0) {
     log_prune_seconds = 0;
-    get_audit_log_filter_instance()->on_audit_log_prune_requested();
+    prune_logs_or_defer();
   }
 }
 
 void prune_seconds_update_func(MYSQL_THD, SYS_VAR *, void *val_ptr,
                                const void *save) {
   const auto *val = static_cast<const ulonglong *>(save);
-  *static_cast<ulonglong *>(val_ptr) = *val;
+  auto *var = static_cast<ulonglong *>(val_ptr);
+
+  if (prune_settings_registration.in_progress &&
+      !prune_settings_registration.prune_seconds_option.has_value()) {
+    prune_settings_registration.prune_seconds_option = *var;
+  }
+
+  *var = *val;
+
+  if (registering_sys_vars) {
+    prune_settings_registration.prune_seconds = {
+        *val, get_applied_persisted_timestamp(kPruneSecondsVarName)};
+    if (*val > 0) {
+      pending_prune.logs = true;
+    }
+    return;
+  }
+
+  record_concurrent_update(PruneVariable::PruneSeconds, *val);
 
   if (*val > 0) {
     log_max_size = 0;
-    get_audit_log_filter_instance()->on_audit_log_prune_requested();
+    prune_logs_or_defer();
   }
 }
 
@@ -306,7 +449,9 @@ void event_mode_update_func(MYSQL_THD, SYS_VAR *, void *val_ptr,
   *static_cast<ulong *>(val_ptr) = new_val;
 
   if (old_val != new_val) {
-    get_audit_log_filter_instance()->invalidate_audit_rules();
+    if (auto *instance = get_audit_log_filter_instance(); instance != nullptr) {
+      instance->invalidate_audit_rules();
+    }
     SysVars::bump_filter_rule_generation();
   }
 }
@@ -401,7 +546,12 @@ void password_history_keep_days_update_func(MYSQL_THD, SYS_VAR *, void *val_ptr,
                                             const void *save) {
   const auto *val = static_cast<const ulonglong *>(save);
   *static_cast<ulonglong *>(val_ptr) = *val;
-  get_audit_log_filter_instance()->on_encryption_password_prune_requested();
+  if (auto *instance = get_audit_log_filter_instance(); instance != nullptr) {
+    instance->on_encryption_password_prune_requested();
+  } else {
+    mysql_mutex_assert_owner(&LOCK_global_system_variables);
+    pending_prune.passwords = true;
+  }
 }
 
 int format_unix_timestamp_check_func(MYSQL_THD thd, SYS_VAR *var, void *save,
@@ -422,9 +572,11 @@ void format_unix_timestamp_update_func(MYSQL_THD, SYS_VAR *, void *val_ptr,
   if (json_with_unix_timestamp != new_val) {
     *static_cast<bool *>(val_ptr) = new_val;
 
-    if (SysVars::get_format_type() == AuditLogFormatType::Json ||
-        SysVars::get_format_type() == AuditLogFormatType::Jsonl) {
-      get_audit_log_filter_instance()->on_audit_log_rotate_requested();
+    auto *instance = get_audit_log_filter_instance();
+    if (instance != nullptr &&
+        (SysVars::get_format_type() == AuditLogFormatType::Json ||
+         SysVars::get_format_type() == AuditLogFormatType::Jsonl)) {
+      instance->on_audit_log_rotate_requested();
     }
   }
 }
@@ -786,6 +938,103 @@ std::string get_log_file_name_value(const char *full_path) {
                                  : default_log_file_name;
 }
 
+/*
+  On INSTALL COMPONENT the server applies the persisted value of each variable
+  as soon as it is registered, so the persisted max_size and prune_seconds
+  would be applied in registration order. max_size_update_func() and
+  prune_seconds_update_func() only record that during registration. Apply
+  them here in the order they were persisted, as a server restart does, so a
+  non-zero value clears the other variable only if it was persisted later.
+  The order is the one of the values that were applied: another session may
+  have persisted a new value since.
+
+  When one statement persisted both, they have the same timestamp. max_size
+  takes precedence then, as it does when both are non-zero. A server restart
+  applies such values in an unspecified order, which can also depend on the
+  other persisted variables.
+
+  What other sessions set since the registration began is applied again after
+  that, as if they had set it after the install. This ends the registration.
+*/
+void resolve_prune_settings() {
+  auto &registration = prune_settings_registration;
+
+  /*
+    On server start SysVars::validate() sees the values given by the options,
+    and a non-zero prune_seconds there clears max_size left at its compiled
+    default. Here a persisted value or another session may have replaced
+    that prune_seconds by the time validate() runs, so apply the rule to it
+    now; validate() leaves it to this function on install. Only the
+    registering thread sets registration.max_size.
+  */
+  bool is_default_max_size = false;
+
+  if (!registration.max_size.has_value()) {
+    my_service<SERVICE_TYPE(system_variable_source)> sysvar_source_service(
+        "system_variable_source", SysVars::get_comp_registry_srv());
+    enum_variable_source max_size_source;
+
+    // validate() reports a failure to get the source
+    is_default_max_size = sysvar_source_service.is_valid() &&
+                          !sysvar_source_service->get(kMaxSizeVarName.c_str(),
+                                                      kMaxSizeVarName.length(),
+                                                      &max_size_source) &&
+                          max_size_source == COMPILED;
+  }
+
+  const auto set_max_size = [](ulonglong value) {
+    log_max_size = value;
+    if (value > 0) {
+      log_prune_seconds = 0;
+    }
+  };
+  const auto set_prune_seconds = [](ulonglong value) {
+    log_prune_seconds = value;
+    if (value > 0) {
+      log_max_size = 0;
+    }
+  };
+
+  /*
+    Other sessions can set the variables since they were registered. Apply the
+    values recorded during registration, not the current ones, and under the
+    mutex the server holds when it calls the update callbacks.
+  */
+  MUTEX_LOCK(lock, &LOCK_global_system_variables);
+
+  if (is_default_max_size &&
+      registration.prune_seconds_option.value_or(log_prune_seconds) > 0) {
+    log_max_size = 0;
+  }
+
+  const auto &max_size = registration.max_size;
+  const auto &prune_seconds = registration.prune_seconds;
+
+  if (max_size.has_value() && prune_seconds.has_value()) {
+    if (max_size->timestamp < prune_seconds->timestamp) {
+      set_max_size(max_size->value);
+      set_prune_seconds(prune_seconds->value);
+    } else {
+      // Also when one statement persisted both: max_size takes precedence
+      set_prune_seconds(prune_seconds->value);
+      set_max_size(max_size->value);
+    }
+  } else if (max_size.has_value()) {
+    set_max_size(max_size->value);
+  } else if (prune_seconds.has_value()) {
+    set_prune_seconds(prune_seconds->value);
+  }
+
+  if (registration.concurrent_max_size.has_value()) {
+    log_max_size = *registration.concurrent_max_size;
+  }
+  if (registration.concurrent_prune_seconds.has_value()) {
+    log_prune_seconds = *registration.concurrent_prune_seconds;
+  }
+
+  registration = {};
+}
+
 }  // namespace
 
 bool SysVars::init() noexcept {
@@ -837,6 +1086,28 @@ bool SysVars::init() noexcept {
     return false;
   }
 
+  // On server start there are no other sessions, and the persisted values
+  // are applied only later
+  const bool on_install = mysqld_server_started;
+
+  {
+    MUTEX_LOCK(lock, &LOCK_global_system_variables);
+    pending_prune = {};
+
+    if (on_install) {
+      prune_settings_registration = {};
+      prune_settings_registration.in_progress = true;
+      registering_sys_vars = true;
+    }
+  }
+  auto registering_guard = create_scope_guard([on_install] {
+    if (on_install) {
+      MUTEX_LOCK(lock, &LOCK_global_system_variables);
+      prune_settings_registration = {};
+      registering_sys_vars = false;
+    }
+  });
+
   for (auto &var : sys_vars) {
     if (sys_var_registration_srv->register_variable(
             kCompName.data(), var.first.name, var.first.flags,
@@ -848,6 +1119,11 @@ bool SysVars::init() noexcept {
     }
 
     var.second = true;
+  }
+
+  if (on_install) {
+    DEBUG_SYNC(current_thd, "audit_log_filter_before_prune_settings_replay");
+    resolve_prune_settings();
   }
 
   return true;
@@ -932,13 +1208,27 @@ bool SysVars::validate() noexcept {
     return false;
   }
 
-  if (log_max_size_source == COMPILED && SysVars::get_log_prune_seconds() > 0) {
-    // Clean default settings for max_size in case non-zero value for
-    // prune_seconds is provided
-    log_max_size = 0;
+  ulonglong max_size = 0;
+  ulonglong prune_seconds = 0;
+
+  {
+    // On INSTALL COMPONENT other sessions can set the variables by now
+    MUTEX_LOCK(lock, &LOCK_global_system_variables);
+
+    // On INSTALL COMPONENT resolve_prune_settings() has done this. Checking
+    // and clearing here again could undo what another session set since.
+    if (!mysqld_server_started && log_max_size_source == COMPILED &&
+        log_prune_seconds > 0) {
+      // Clean default settings for max_size in case non-zero value for
+      // prune_seconds is provided
+      log_max_size = 0;
+    }
+
+    max_size = log_max_size;
+    prune_seconds = log_prune_seconds;
   }
 
-  if (SysVars::get_log_max_size() > 0 && SysVars::get_log_prune_seconds() > 0) {
+  if (max_size > 0 && prune_seconds > 0) {
     LogComponentErr(
         WARNING_LEVEL, ER_LOG_PRINTF_MSG,
         "Both audit_log_filter.max_size and audit_log_filter.prune_seconds are "
@@ -987,6 +1277,11 @@ ulonglong SysVars::get_log_max_size() noexcept { return log_max_size; }
 
 ulonglong SysVars::get_log_prune_seconds() noexcept {
   return log_prune_seconds;
+}
+
+SysVars::PendingPrune SysVars::take_pending_prune() noexcept {
+  MUTEX_LOCK(lock, &LOCK_global_system_variables);
+  return std::exchange(pending_prune, {});
 }
 
 const char *SysVars::get_syslog_tag() noexcept { return log_syslog_tag; }

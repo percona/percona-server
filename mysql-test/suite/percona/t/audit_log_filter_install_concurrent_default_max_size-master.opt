@@ -1,0 +1,2 @@
+$AUDIT_LOG_COMPONENT_OPT
+--loose-audit_log_filter.prune_seconds=86400

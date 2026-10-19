@@ -1,0 +1,28 @@
+--echo #
+--echo # PS-11934: a non-zero audit_log_filter.prune_seconds given by the options
+--echo # clears audit_log_filter.max_size left at its compiled default, also when
+--echo # another session sets prune_seconds while INSTALL COMPONENT registers the
+--echo # variables
+--echo #
+
+# The test is not in the component_audit_log_filter suite, as its suite.opt
+# sets audit_log_filter.max_size
+
+--source include/have_debug_sync.inc
+--source include/have_component_audit_log.inc
+--source suite/component_audit_log_filter/inc/audit_tables_init.inc
+--source suite/component_audit_log_filter/inc/audit_comp_install.inc
+
+--let $MYSQLD_DATADIR = `SELECT @@global.datadir`
+
+SELECT @@global.audit_log_filter.max_size, @@global.audit_log_filter.prune_seconds;
+
+--source suite/component_audit_log_filter/inc/audit_comp_uninstall.inc
+--let $concurrent_statement_1 = SET GLOBAL audit_log_filter.prune_seconds = 0
+--source suite/component_audit_log_filter/inc/audit_comp_install_concurrent_set.inc
+
+--echo #
+--echo # Cleanup
+--source suite/component_audit_log_filter/inc/audit_comp_uninstall.inc
+--source suite/component_audit_log_filter/inc/audit_tables_cleanup.inc
+--remove_files_wildcard $MYSQLD_DATADIR audit_filter*

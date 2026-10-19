@@ -1,0 +1,20 @@
+#
+# PS-11934: a non-zero audit_log_filter.prune_seconds given by the options
+# clears audit_log_filter.max_size left at its compiled default, also when
+# another session sets prune_seconds while INSTALL COMPONENT registers the
+# variables
+#
+SELECT @@global.audit_log_filter.max_size, @@global.audit_log_filter.prune_seconds;
+@@global.audit_log_filter.max_size	@@global.audit_log_filter.prune_seconds
+0	86400
+SET DEBUG_SYNC = 'audit_log_filter_before_prune_settings_replay SIGNAL registered WAIT_FOR replay';
+INSTALL COMPONENT 'file://component_audit_log_filter';
+SET DEBUG_SYNC = 'now WAIT_FOR registered';
+SET GLOBAL audit_log_filter.prune_seconds = 0;
+SET DEBUG_SYNC = 'now SIGNAL replay';
+SET DEBUG_SYNC = 'RESET';
+SELECT @@global.audit_log_filter.max_size, @@global.audit_log_filter.prune_seconds;
+@@global.audit_log_filter.max_size	@@global.audit_log_filter.prune_seconds
+0	0
+#
+# Cleanup

@@ -1,0 +1,87 @@
+#
+# PS-11934: what another session sets while INSTALL COMPONENT registers the
+# variables takes effect after the persisted max_size and prune_seconds
+#
+#
+# Nothing persisted, prune_seconds set during the install: the logs are
+# pruned once the component is installed
+SET DEBUG_SYNC = 'audit_log_filter_before_prune_settings_replay SIGNAL registered WAIT_FOR replay';
+INSTALL COMPONENT 'file://component_audit_log_filter';
+SET DEBUG_SYNC = 'now WAIT_FOR registered';
+SET GLOBAL audit_log_filter.prune_seconds = 3600;
+SET DEBUG_SYNC = 'now SIGNAL replay';
+SET DEBUG_SYNC = 'RESET';
+SELECT @@global.audit_log_filter.max_size, @@global.audit_log_filter.prune_seconds;
+@@global.audit_log_filter.max_size	@@global.audit_log_filter.prune_seconds
+0	3600
+SET GLOBAL audit_log_filter.prune_seconds = 0;
+#
+# max_size persisted, prune_seconds set during the install
+SET PERSIST audit_log_filter.max_size = 1073741824;
+SET DEBUG_SYNC = 'audit_log_filter_before_prune_settings_replay SIGNAL registered WAIT_FOR replay';
+INSTALL COMPONENT 'file://component_audit_log_filter';
+SET DEBUG_SYNC = 'now WAIT_FOR registered';
+SET GLOBAL audit_log_filter.prune_seconds = 3600;
+SET DEBUG_SYNC = 'now SIGNAL replay';
+SET DEBUG_SYNC = 'RESET';
+SELECT @@global.audit_log_filter.max_size, @@global.audit_log_filter.prune_seconds;
+@@global.audit_log_filter.max_size	@@global.audit_log_filter.prune_seconds
+0	3600
+#
+# Both set during the install, the last one wins
+SET DEBUG_SYNC = 'audit_log_filter_before_prune_settings_replay SIGNAL registered WAIT_FOR replay';
+INSTALL COMPONENT 'file://component_audit_log_filter';
+SET DEBUG_SYNC = 'now WAIT_FOR registered';
+SET GLOBAL audit_log_filter.prune_seconds = 3600;
+SET GLOBAL audit_log_filter.max_size = 2147483648;
+SET DEBUG_SYNC = 'now SIGNAL replay';
+SET DEBUG_SYNC = 'RESET';
+SELECT @@global.audit_log_filter.max_size, @@global.audit_log_filter.prune_seconds;
+@@global.audit_log_filter.max_size	@@global.audit_log_filter.prune_seconds
+2147483648	0
+SET DEBUG_SYNC = 'audit_log_filter_before_prune_settings_replay SIGNAL registered WAIT_FOR replay';
+INSTALL COMPONENT 'file://component_audit_log_filter';
+SET DEBUG_SYNC = 'now WAIT_FOR registered';
+SET GLOBAL audit_log_filter.max_size = 2147483648;
+SET GLOBAL audit_log_filter.prune_seconds = 3600;
+SET DEBUG_SYNC = 'now SIGNAL replay';
+SET DEBUG_SYNC = 'RESET';
+SELECT @@global.audit_log_filter.max_size, @@global.audit_log_filter.prune_seconds;
+@@global.audit_log_filter.max_size	@@global.audit_log_filter.prune_seconds
+0	3600
+RESET PERSIST audit_log_filter.max_size;
+#
+# Both persisted, max_size set to 0 during the install
+SET PERSIST audit_log_filter.prune_seconds = 86400;
+SET PERSIST audit_log_filter.max_size = 1073741824;
+SET DEBUG_SYNC = 'audit_log_filter_before_prune_settings_replay SIGNAL registered WAIT_FOR replay';
+INSTALL COMPONENT 'file://component_audit_log_filter';
+SET DEBUG_SYNC = 'now WAIT_FOR registered';
+SET GLOBAL audit_log_filter.max_size = 0;
+SET DEBUG_SYNC = 'now SIGNAL replay';
+SET DEBUG_SYNC = 'RESET';
+SELECT @@global.audit_log_filter.max_size, @@global.audit_log_filter.prune_seconds;
+@@global.audit_log_filter.max_size	@@global.audit_log_filter.prune_seconds
+0	0
+RESET PERSIST audit_log_filter.prune_seconds;
+RESET PERSIST audit_log_filter.max_size;
+#
+# prune_seconds persisted again during the install: the order of the
+# values that the install applied counts
+SET PERSIST audit_log_filter.prune_seconds = 86400;
+SET PERSIST audit_log_filter.max_size = 67108864;
+SET DEBUG_SYNC = 'audit_log_filter_before_prune_settings_replay SIGNAL registered WAIT_FOR replay';
+INSTALL COMPONENT 'file://component_audit_log_filter';
+SET DEBUG_SYNC = 'now WAIT_FOR registered';
+SET PERSIST_ONLY audit_log_filter.prune_seconds = 172800;
+SET DEBUG_SYNC = 'now SIGNAL replay';
+SET DEBUG_SYNC = 'RESET';
+SELECT @@global.audit_log_filter.max_size, @@global.audit_log_filter.prune_seconds;
+@@global.audit_log_filter.max_size	@@global.audit_log_filter.prune_seconds
+67108864	0
+RESET PERSIST audit_log_filter.prune_seconds;
+RESET PERSIST audit_log_filter.max_size;
+#
+# Cleanup
+SET GLOBAL audit_log_filter.max_size = 0;
+SET GLOBAL audit_log_filter.prune_seconds = 0;

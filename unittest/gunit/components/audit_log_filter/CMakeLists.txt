@@ -70,3 +70,9 @@ MYSQL_ADD_EXECUTABLE(audit_file_status-t
   ADD_TEST audit_file_status
   LINK_LIBRARIES gunit_small
 )
+
+MYSQL_ADD_EXECUTABLE(audit_rule_load_retry-t
+  audit_rule_load_retry-t.cc
+  ADD_TEST audit_rule_load_retry
+  LINK_LIBRARIES gunit_small
+)

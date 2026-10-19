@@ -1,0 +1,32 @@
+--echo #
+--echo # PS-11934: the footer written when the log is closed does not start a
+--echo # rotation by size
+--echo #
+
+--source include/have_component_audit_log.inc
+--source include/have_debug.inc
+--source ../inc/audit_tables_init.inc
+--source ../inc/audit_comp_install.inc
+
+--echo # No filter is assigned, so the only event is the one written when the
+--echo # component is uninstalled
+--source clean_all_audit_logs.inc
+
+--echo #
+--echo # Every write finds the log larger than audit_log_filter.rotate_on_size:
+--echo # the last event rotates the log, the footer written on close does not
+SET GLOBAL DEBUG = '+d,audit_log_filter_size_limit_exceeded';
+--source ../inc/audit_comp_uninstall.inc
+SET GLOBAL DEBUG = '-d,audit_log_filter_size_limit_exceeded';
+
+--echo #
+--echo # Both logs are rotated and are complete JSON documents
+--source ../inc/audit_comp_install.inc
+--source log_rotate_reopen_failure_files.inc
+
+--echo #
+--echo # Cleanup
+--source ../inc/audit_comp_uninstall.inc
+--let $datadir = `SELECT @@global.datadir`
+--remove_files_wildcard $datadir audit_filter.*
+--source ../inc/audit_tables_cleanup.inc

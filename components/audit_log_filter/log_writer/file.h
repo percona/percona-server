@@ -19,6 +19,7 @@
 #include "base.h"
 #include "file_handle.h"
 
+#include <filesystem>
 #include <mutex>
 #include <string>
 
@@ -58,7 +59,8 @@ class LogWriter<AuditLogHandlerType::File> : public LogWriterBase {
   bool close() noexcept override;
 
   /**
-   * @brief Write audit record to log.
+   * @brief Write audit record to log, and rotate the log when it has grown
+   *        over audit_log_filter.rotate_on_size.
    *
    * @param record String representation of audit record
    * @param print_separator Add lor record separator before a record
@@ -77,6 +79,16 @@ class LogWriter<AuditLogHandlerType::File> : public LogWriterBase {
    * @brief Prune outdated log files.
    */
   void prune() noexcept override;
+
+ protected:
+  /**
+   * @brief Check if the log file is open, called with m_write_mutex held.
+   *        The file stays closed after a failed reopen on rotation until a
+   *        later rotation opens it.
+   *
+   * @return true in case the log file is open, false otherwise
+   */
+  [[nodiscard]] bool is_opened() const noexcept override;
 
  private:
   /**
@@ -145,9 +157,11 @@ class LogWriter<AuditLogHandlerType::File> : public LogWriterBase {
   void do_prune() noexcept;
 
  private:
-  bool m_is_rotating;
   bool m_is_log_empty;
   bool m_is_opened;
+  /// Log file that the last rotation closed and could not rename, empty if
+  /// there is none
+  std::filesystem::path m_not_rotated_file_path;
   bool m_sync_on_write;
   FileWriterPtr m_file_writer{};
   FileHandle m_file_handle;

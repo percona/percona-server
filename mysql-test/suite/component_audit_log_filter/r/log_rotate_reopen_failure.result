@@ -1,0 +1,189 @@
+#
+# PS-11934: when the log file cannot be reopened on rotation, the log stays
+# closed and nothing is written until it is opened again
+#
+# ----------------------------------------------------------------------
+# Setup
+# Creating local configuration file for keyring component: component_keyring_file
+# Creating manifest file for current MySQL server instance
+# Re-starting mysql server with manifest file
+# ----------------------------------------------------------------------
+call mtr.add_suppression("Component audit_log_filter reported: 'Failed to fetch options for id");
+call mtr.add_suppression("Component audit_log_filter reported: 'Failed to open audit log file after rotation");
+call mtr.add_suppression("Component audit_log_filter reported: 'Log rotation failed");
+call mtr.add_suppression("Component audit_log_filter reported: 'Failed to rotate audit filter log");
+SELECT audit_log_filter_set_filter('log_all', '{"filter": {"log": true}}');
+audit_log_filter_set_filter('log_all', '{"filter": {"log": true}}')
+OK
+SELECT audit_log_filter_set_user('%', 'log_all');
+audit_log_filter_set_user('%', 'log_all')
+OK
+#
+# 1. The new log file cannot be created
+SET GLOBAL DEBUG = '+d,audit_log_filter_file_open_failure';
+SELECT audit_log_rotate();
+audit_log_rotate()
+ERROR: Log rotation failed: 'Failed to open audit log file'
+# A rotation while the file still cannot be created does not rotate
+SELECT audit_log_rotate();
+audit_log_rotate()
+ERROR: Log rotation failed: 'Failed to open audit log file'
+SET GLOBAL DEBUG = '-d,audit_log_filter_file_open_failure';
+# Events are lost while the log is closed
+SELECT 1 AS lost_step;
+lost_step
+1
+events lost: 1, current log size: 0
+rotated logs: 1, current log: 0
+# The next rotation opens the log again
+SELECT audit_log_rotate() = '' AS is_nothing_rotated;
+is_nothing_rotated
+1
+SELECT 1 AS written_step;
+written_step
+1
+events written: 1, events lost: 0, current log size > 0: 1
+rotated logs: 1, current log: 1
+#
+# 2. The log writer cannot be opened, the compressing and encrypting
+# writers above it release their state
+SET GLOBAL DEBUG = '+d,audit_log_filter_file_writer_open_failure';
+SELECT audit_log_rotate();
+audit_log_rotate()
+ERROR: Log rotation failed: 'Failed to open audit log file'
+SET GLOBAL DEBUG = '-d,audit_log_filter_file_writer_open_failure';
+# Events are lost while the log is closed
+SELECT 2 AS lost_step;
+lost_step
+2
+events lost: 1, current log size: 0
+rotated logs: 2, current log: 0
+# The next rotation opens the log again
+SELECT audit_log_rotate() = '' AS is_nothing_rotated;
+is_nothing_rotated
+1
+SELECT 2 AS written_step;
+written_step
+2
+events written: 1, events lost: 0, current log size > 0: 1
+rotated logs: 2, current log: 1
+#
+# 3. The encryption options cannot be fetched (without encryption the
+# log writer cannot be opened)
+SELECT audit_log_rotate();
+audit_log_rotate()
+ERROR: Log rotation failed: 'Failed to open audit log file'
+# Events are lost while the log is closed
+SELECT 3 AS lost_step;
+lost_step
+3
+events lost: 1, current log size: 0
+rotated logs: 3, current log: 0
+# The next rotation opens the log again
+SELECT audit_log_rotate() = '' AS is_nothing_rotated;
+is_nothing_rotated
+1
+SELECT 3 AS written_step;
+written_step
+3
+events written: 1, events lost: 0, current log size > 0: 1
+rotated logs: 3, current log: 1
+#
+# 4. The log file cannot be renamed and then the log writer cannot be
+# opened: the file keeps its footer and the next rotation renames it
+SET GLOBAL DEBUG = '+d,audit_log_filter_rotate_rename_failure,audit_log_filter_file_writer_open_failure';
+SELECT audit_log_rotate();
+audit_log_rotate()
+ERROR: Log rotation failed: 'Permission denied'
+SET GLOBAL DEBUG = '-d,audit_log_filter_rotate_rename_failure,audit_log_filter_file_writer_open_failure';
+# Events are lost while the log is closed
+SELECT 4 AS lost_step;
+lost_step
+4
+events lost: 1, current log size: 0
+rotated logs: 3, current log: 1
+# The next rotation opens the log again
+SELECT audit_log_rotate() <> '' AS is_file_rotated;
+is_file_rotated
+1
+SELECT 4 AS written_step;
+written_step
+4
+events written: 1, events lost: 0, current log size > 0: 1
+rotated logs: 4, current log: 1
+#
+# 5. The log file cannot be renamed and then not opened
+SET GLOBAL DEBUG = '+d,audit_log_filter_rotate_rename_failure,audit_log_filter_file_open_failure';
+SELECT audit_log_rotate();
+audit_log_rotate()
+ERROR: Log rotation failed: 'Permission denied'
+SET GLOBAL DEBUG = '-d,audit_log_filter_rotate_rename_failure,audit_log_filter_file_open_failure';
+# Events are lost while the log is closed
+SELECT 5 AS lost_step;
+lost_step
+5
+events lost: 1, current log size: 0
+rotated logs: 4, current log: 1
+# The next rotation opens the log again
+SELECT audit_log_rotate() <> '' AS is_file_rotated;
+is_file_rotated
+1
+SELECT 5 AS written_step;
+written_step
+5
+events written: 1, events lost: 0, current log size > 0: 1
+rotated logs: 5, current log: 1
+#
+# 6. The log is rotated by size and then the log writer cannot be opened
+SET GLOBAL DEBUG = '+d,audit_log_filter_file_writer_open_failure';
+SET GLOBAL audit_log_filter.rotate_on_size = 4096;
+# Write events until the log is rotated
+SET GLOBAL audit_log_filter.rotate_on_size = 0;
+SET GLOBAL DEBUG = '-d,audit_log_filter_file_writer_open_failure';
+# Events are lost while the log is closed
+SELECT 6 AS lost_step;
+lost_step
+6
+events lost: 1, current log size: 0
+rotated logs: 6, current log: 0
+# The next rotation opens the log again
+SELECT audit_log_rotate() = '' AS is_nothing_rotated;
+is_nothing_rotated
+1
+SELECT 6 AS written_step;
+written_step
+6
+events written: 1, events lost: 0, current log size > 0: 1
+rotated logs: 6, current log: 1
+#
+# 7. The log file is renamed and then cannot be opened: the rotation that
+# opens the log has no file to rename, and leaves alone a file that only
+# looks like a not rotated log
+SET GLOBAL DEBUG = '+d,audit_log_filter_file_open_failure';
+SELECT audit_log_rotate();
+audit_log_rotate()
+ERROR: Log rotation failed: 'Failed to open audit log file'
+SET GLOBAL DEBUG = '-d,audit_log_filter_file_open_failure';
+SELECT audit_log_rotate();
+SELECT 7 AS written_step;
+written_step
+7
+#
+# The events written after the log was opened again can be read from the
+# logs, the events lost while it was closed are not there
+step 1: written event read: 1, lost event read: 0
+step 2: written event read: 1, lost event read: 0
+step 3: written event read: 1, lost event read: 0
+step 4: written event read: 1, lost event read: 0
+step 5: written event read: 1, lost event read: 0
+step 6: written event read: 1, lost event read: 0
+step 7: written event read: 1, lost event read: 0
+#
+# Cleanup
+# ----------------------------------------------------------------------
+# Teardown
+# Removing manifest file for current MySQL server instance
+# Removing local keyring file for keyring component: component_keyring_file
+# Removing local configuration file for keyring component: component_keyring_file
+# Restarting server without the manifest file
+# ----------------------------------------------------------------------

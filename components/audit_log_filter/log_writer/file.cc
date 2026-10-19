@@ -28,12 +28,14 @@
 
 #include "my_dbug.h"
 
+#include <cerrno>
 #include <exception>
 #include <filesystem>
 #include <memory>
 #include <new>
 #include <numeric>
 #include <queue>
+#include <utility>
 
 namespace audit_log_filter::log_writer {
 
@@ -83,7 +85,6 @@ FileWriterPtr get_file_writer(FileHandle &file_handle) {
 LogWriter<AuditLogHandlerType::File>::LogWriter(
     std::unique_ptr<log_record_formatter::LogRecordFormatterBase> formatter)
     : LogWriterBase{std::move(formatter)},
-      m_is_rotating{false},
       m_is_log_empty{true},
       m_is_opened{false},
       m_sync_on_write{false},
@@ -172,10 +173,11 @@ bool LogWriterFile::do_open_file() noexcept {
     return false;
   }
   bool is_new_file = !file_exists;
+  bool is_footer_removed = false;
 
   if (!is_new_file) {
-    if (!FileHandle::remove_file_footer(file_path,
-                                        get_formatter()->get_file_footer())) {
+    if (!FileHandle::remove_file_footer(
+            file_path, get_formatter()->get_file_footer(), is_footer_removed)) {
       const auto file_path_str = file_path.string();
       LogComponentErr(ERROR_LEVEL, ER_AUDIT_LOG_FILE_PREPARE_FAILURE,
                       file_path_str.c_str());
@@ -183,13 +185,36 @@ bool LogWriterFile::do_open_file() noexcept {
     }
   }
 
+  // Put back the footer of an existing file that cannot be opened, the file
+  // is rotated as it is
+  auto restore_footer = [&]() noexcept {
+    if (is_footer_removed &&
+        !FileHandle::append_file_footer(file_path,
+                                        get_formatter()->get_file_footer())) {
+      const auto file_path_str = file_path.string();
+      LogComponentErr(ERROR_LEVEL, ER_AUDIT_LOG_FILE_PREPARE_FAILURE,
+                      file_path_str.c_str());
+    }
+  };
+
   if (!m_file_handle.open_file(file_path, SysVars::get_direct_io(),
                                SysVars::get_file_strategy_type() ==
                                    AuditLogStrategyType::Semisynchronous)) {
+    // Keep errno of the failed open for the caller
+    const int open_errno = errno;
+    restore_footer();
+    errno = open_errno;
     return false;
   }
 
   if (!m_file_writer->open()) {
+    m_file_handle.close_file();
+    // Do not leave a file without a header behind, the next open would
+    // append to it
+    if (is_new_file) {
+      FileHandle::remove_file(file_path);
+    }
+    restore_footer();
     return false;
   }
 
@@ -212,6 +237,8 @@ bool LogWriterFile::do_open_file() noexcept {
   return true;
 }
 
+bool LogWriterFile::is_opened() const noexcept { return m_is_opened; }
+
 bool LogWriterFile::do_close_file() noexcept {
   if (!m_is_opened) {
     return true;
@@ -220,6 +247,8 @@ bool LogWriterFile::do_close_file() noexcept {
   do_write(get_formatter()->get_file_footer(), false);
   m_file_writer->close();
   m_is_opened = false;
+  // There is no current log until a new file is opened
+  SysVars::set_current_log_size(0);
 
   return m_file_handle.close_file();
 }
@@ -227,6 +256,20 @@ bool LogWriterFile::do_close_file() noexcept {
 void LogWriterFile::write(const std::string &record,
                           const bool print_separator) {
   do_write(record, print_separator);
+
+  // The log is rotated after a record only. The header and the footer are
+  // written through do_write() while the file is being opened or closed, a
+  // rotation started there would close or rotate that file again.
+  const auto file_size_limit = SysVars::get_rotate_on_size();
+  bool is_size_limit_exceeded =
+      file_size_limit > 0 && file_size_limit < do_get_log_size();
+  DBUG_EXECUTE_IF("audit_log_filter_size_limit_exceeded",
+                  { is_size_limit_exceeded = true; });
+
+  if (is_size_limit_exceeded) {
+    do_rotate(nullptr);
+    do_prune();
+  }
 }
 
 void LogWriterFile::do_write(const std::string &record, bool print_separator) {
@@ -269,14 +312,6 @@ void LogWriterFile::write_payload(const std::string &payload) noexcept {
 
   if (m_sync_on_write) {
     m_file_writer->sync();
-  }
-
-  const auto file_size_limit = SysVars::get_rotate_on_size();
-
-  if (file_size_limit > 0 && !m_is_rotating &&
-      file_size_limit < do_get_log_size()) {
-    do_rotate(nullptr);
-    do_prune();
   }
 }
 
@@ -343,26 +378,46 @@ void LogWriterFile::rotate(FileRotationResult *result) noexcept {
 }
 
 void LogWriterFile::do_rotate(FileRotationResult *result) noexcept {
-  m_is_rotating = true;
-  const auto current_log_path = m_file_handle.get_file_path();
-
-  do_close_file();
-
   std::unique_ptr<FileRotationResult> local_result;
   if (result == nullptr) {
     local_result = std::make_unique<FileRotationResult>();
     result = local_result.get();
   }
 
-  FileHandle::rotate(current_log_path, result);
+  std::filesystem::path current_log_path;
 
-  if (result->error_code != 0) {
-    LogComponentErr(ERROR_LEVEL, ER_AUDIT_LOG_ROTATE_INTERNAL_FAILURE,
-                    result->error_code, result->status_string.c_str());
+  if (m_is_opened) {
+    current_log_path = m_file_handle.get_file_path();
+    do_close_file();
+  } else {
+    // The log is closed after a failed reopen. Rotate the file left behind
+    // when the failed rotation could not rename it, and no other file: the
+    // directory may hold files that only look like a not rotated log.
+    current_log_path = m_not_rotated_file_path;
   }
 
-  do_open_file();
-  m_is_rotating = false;
+  if (!current_log_path.empty()) {
+    FileHandle::rotate(current_log_path, result);
+
+    if (result->error_code != 0) {
+      LogComponentErr(ERROR_LEVEL, ER_AUDIT_LOG_ROTATE_INTERNAL_FAILURE,
+                      result->error_code, result->status_string.c_str());
+      m_not_rotated_file_path = std::move(current_log_path);
+    } else {
+      m_not_rotated_file_path.clear();
+    }
+  }
+
+  if (!do_open_file()) {
+    // Events are lost until a later rotation opens the file
+    LogComponentErr(ERROR_LEVEL, ER_LOG_PRINTF_MSG,
+                    "Failed to open audit log file after rotation, events "
+                    "are not logged until the log is rotated again");
+    if (result->error_code == 0) {
+      result->error_code = EIO;
+      result->status_string = "Failed to open audit log file";
+    }
+  }
 
   get_audit_log_filter_instance()->on_audit_log_rotated();
 }

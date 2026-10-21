@@ -235,6 +235,12 @@ struct fts_trx_t {
                            savepoint */
   ib_vector_t *last_stmt;  /*!< last_stmt */
 
+  /** Pre-images of the FTS row states changed since the last call to
+  fts_trx_row_undo_start_recording(), elements are fts_trx_row_undo_t. Used
+  to undo the FTS changes of a single failed row operation (including its
+  cascades), see fts_trx_row_undo_rollback(). */
+  ib_vector_t *row_undo;
+
   mem_heap_t *heap; /*!< heap */
 };
 
@@ -749,6 +755,24 @@ void fts_savepoint_rollback(trx_t *trx,        /*!< in: transaction */
 
 /** Rollback to and including savepoint identified by name. */
 void fts_savepoint_rollback_last_stmt(trx_t *trx); /*!< in: transaction */
+
+/** Start recording the FTS row state changes of a single row operation.
+Must be called right after the trx savepoint of the row operation is taken
+(see row_insert_for_mysql() and row_update_for_mysql()). Forgets the
+pre-images recorded for the previous row operation. Does nothing if the
+transaction has not done any FTS operation yet.
+@param[in,out]  trx     transaction */
+void fts_trx_row_undo_start_recording(trx_t *trx);
+
+/** Undo the FTS row state changes recorded since the last call to
+fts_trx_row_undo_start_recording(), restoring both the current transaction
+savepoint and the last statement FTS state to what they were when the row
+operation started. Must be called after the transaction was rolled back to the
+trx savepoint taken at that moment, so that the FTS bookkeeping matches the
+rolled back row data. FTS changes of earlier rows of the same statement are
+kept.
+@param[in,out]  trx     transaction */
+void fts_trx_row_undo_rollback(trx_t *trx);
 
 /* Get parent table name if it's a fts aux table
 @param[in]      aux_table_name  aux table name

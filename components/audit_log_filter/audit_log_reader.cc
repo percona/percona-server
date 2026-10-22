@@ -16,6 +16,7 @@
 #include "components/audit_log_filter/audit_log_reader.h"
 
 #include "components/audit_log_filter/audit_keyring.h"
+#include "components/audit_log_filter/audit_log_filter.h"
 #include "components/audit_log_filter/audit_psi_info.h"
 #include "components/audit_log_filter/log_writer/file_name.h"
 #include "components/audit_log_filter/sys_vars.h"
@@ -23,6 +24,7 @@
 #include "rapidjson/document.h"
 #include "rapidjson/reader.h"
 
+#include "my_dbug.h"
 #include "mysql/components/library_mysys/my_memory.h"
 
 #include <scope_guard.h>
@@ -36,7 +38,6 @@
 #include <utility>
 #include <vector>
 #include "components/audit_log_filter/log_writer/base.h"
-#include "my_dbug.h"
 
 namespace {
 
@@ -139,8 +140,9 @@ std::shared_ptr<FileInfo> make_file_info(const std::string &name,
   // audit_log_filter.file, now or when the log was written. The name only
   // tells that the log may be compressed, the decompressing reader looks at
   // the data.
-  auto info = std::make_shared<FileInfo>(
-      name, options_id, name.find(".gz") != std::string::npos, encrypted);
+  auto info = std::make_shared<FileInfo>(name, options_id,
+                                         name.find(".gz") != std::string::npos,
+                                         encrypted, is_current);
   if (encrypted) {
     info->encryption_options =
         audit_keyring::get_encryption_options(options_id);
@@ -150,7 +152,7 @@ std::shared_ptr<FileInfo> make_file_info(const std::string &name,
 }
 
 std::shared_ptr<FileInfo> read_file_info(
-    const std::string &name, bool is_current [[maybe_unused]],
+    const std::string &name, bool is_current,
     json_reader::AuditJsonReadStream &stream) {
   auto info = make_file_info(name, is_current);
   if (!info) return nullptr;
@@ -193,7 +195,12 @@ void AuditLogReader::set_files_to_read_list(
   }
 }
 
-void AuditLogReader::reset() noexcept { m_reload_requested = true; }
+void AuditLogReader::reset() noexcept { ++m_requested_files_version; }
+
+void AuditLogReader::reset_after_rotation() noexcept {
+  ++m_rotation_count;
+  reset();
+}
 
 bool AuditLogReader::init() noexcept {
   if (SysVars::get_format_type() != AuditLogFormatType::Json &&
@@ -201,7 +208,9 @@ bool AuditLogReader::init() noexcept {
     return true;
   std::unique_lock lock(m_reader_mutex);
 
-  const bool reload = m_reload_requested;
+  const uint64_t requested_files_version = m_requested_files_version;
+  const bool reload = requested_files_version != m_loaded_files_version;
+  const uint64_t rotation_count = m_rotation_count;
   if (!reload && m_current_log_has_timestamp) return true;
   const auto current_log = m_writer.get_current_log();
   const auto &current_name = current_log.name;
@@ -241,7 +250,11 @@ bool AuditLogReader::init() noexcept {
     if (ec) return false;
   }
   if (ec) return false;
-
+  DBUG_EXECUTE_IF("audit_log_filter_rotate_during_reader_init", {
+    DBUG_SET("-d,audit_log_filter_rotate_during_reader_init");
+    get_audit_log_filter_instance()->on_audit_log_rotate_requested();
+  });
+  DBUG_EXECUTE_IF("audit_log_filter_reset_during_reader_init", { reset(); });
   std::erase_if(m_archives, [&](const auto &entry) {
     return !names.contains(entry.first);
   });
@@ -295,16 +308,13 @@ bool AuditLogReader::init() noexcept {
 
   m_timestamp_to_file_map.swap(files);
   m_current_log_has_timestamp = current_ready;
-  m_reload_requested = false;
+  m_loaded_files_version = requested_files_version;
+  m_loaded_rotation_count = rotation_count;
   return true;
 }
 
 bool AuditLogReader::read(AuditLogReaderContext *reader_context) noexcept try {
   std::shared_lock lock(m_reader_mutex);
-
-  if (m_reload_requested) {
-    return false;
-  }
 
   const bool skip_empty =
       std::exchange(reader_context->skip_empty_current, false);
@@ -317,6 +327,14 @@ bool AuditLogReader::read(AuditLogReaderContext *reader_context) noexcept try {
         reader_context->is_session_end = true;
         reader_context->audit_json_handler->iterative_parse_close(true);
         return true;
+      }
+
+      // A rotation since the file list was read moved the records of the
+      // current log to a file which is not in the list, and the file under
+      // the current log name has only later records
+      if (reader_context->rotation_count != m_rotation_count &&
+          reader_context->files_to_read.front()->is_current) {
+        return false;
       }
 
       reader_context->current_file = reader_context->files_to_read.front();
@@ -391,7 +409,9 @@ bool AuditLogReader::read(AuditLogReaderContext *reader_context) noexcept try {
 
 AuditLogReaderContext *AuditLogReader::init_reader_session(
     MYSQL_THD thd, const AuditLogReaderArgs *reader_args) noexcept {
-  if ((m_reload_requested || !m_current_log_has_timestamp) && !init()) {
+  if ((m_requested_files_version != m_loaded_files_version ||
+       !m_current_log_has_timestamp) &&
+      !init()) {
     return nullptr;
   }
 
@@ -404,6 +424,7 @@ AuditLogReaderContext *AuditLogReader::init_reader_session(
 
   reader_context->next_event_bookmark.timestamp = reader_args->timestamp;
   reader_context->next_event_bookmark.id = reader_args->id;
+  reader_context->rotation_count = m_loaded_rotation_count;
   reader_context->skip_empty_current = m_current_log_empty;
   set_files_to_read_list(reader_context.get());
 

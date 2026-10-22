@@ -62,6 +62,8 @@ struct AuditLogReaderContext {
   // disk while the session still refers to it
   std::deque<std::shared_ptr<FileInfo>> files_to_read;
   std::shared_ptr<FileInfo> current_file;
+  // Rotation count of the log file list files_to_read was taken from
+  uint64_t rotation_count{0};
   // Only the first batch can omit a file observed empty at the start.
   bool skip_empty_current{false};
   bool is_session_end{false};
@@ -70,17 +72,19 @@ struct AuditLogReaderContext {
 
 struct FileInfo {
   FileInfo(std::string name_, std::string encryption_options_id_,
-           bool is_compressed_, bool is_encrypted_)
+           bool is_compressed_, bool is_encrypted_, bool is_current_)
       : name{std::move(name_)},
         encryption_options_id{std::move(encryption_options_id_)},
         is_compressed{is_compressed_},
         is_encrypted{is_encrypted_},
+        is_current{is_current_},
         encryption_options{nullptr} {}
   std::string name;
   std::string first_timestamp;
   std::string encryption_options_id;
   bool is_compressed;
   bool is_encrypted;
+  bool is_current;
   std::unique_ptr<encryption::EncryptionOptions> encryption_options;
 };
 
@@ -89,7 +93,11 @@ class AuditLogReader {
   explicit AuditLogReader(const log_writer::LogWriterBase &writer)
       : m_writer{writer} {}
 
+  // Requests a reload of the log file list
   void reset() noexcept;
+
+  // Requests a reload of the log file list after the current log was rotated
+  void reset_after_rotation() noexcept;
 
   bool init() noexcept;
 
@@ -111,7 +119,14 @@ class AuditLogReader {
   // are cached.
   std::unordered_map<std::string, std::shared_ptr<FileInfo>> m_archives;
   std::shared_mutex m_reader_mutex;
-  std::atomic<bool> m_reload_requested;
+  // Incremented when log files are rotated or pruned
+  std::atomic<uint64_t> m_requested_files_version{0};
+  // Version of the log files in m_timestamp_to_file_map
+  std::atomic<uint64_t> m_loaded_files_version{0};
+  // Incremented when the current log is rotated
+  std::atomic<uint64_t> m_rotation_count{0};
+  // Rotation count of the log files in m_timestamp_to_file_map
+  uint64_t m_loaded_rotation_count{0};
   bool m_current_log_empty{false};
   std::atomic<bool> m_current_log_has_timestamp{false};
 };

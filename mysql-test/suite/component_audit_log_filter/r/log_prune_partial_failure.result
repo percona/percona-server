@@ -1,0 +1,10 @@
+SET @saved_max=@@global.audit_log_filter.max_size;
+SET GLOBAL audit_log_filter.max_size=0;
+SET @before_size=(SELECT CAST(variable_value AS UNSIGNED) FROM performance_schema.global_status WHERE variable_name='Audit_log_filter_total_size');
+SET SESSION DEBUG='+d,audit_log_filter_fail_next_prune_remove';
+SET GLOBAL audit_log_filter.max_size=8192;
+SET SESSION DEBUG='-d,audit_log_filter_fail_next_prune_remove';
+SELECT CAST(variable_value AS UNSIGNED)<@before_size AS reflects_removal FROM performance_schema.global_status WHERE variable_name='Audit_log_filter_total_size';
+reflects_removal
+1
+SET GLOBAL audit_log_filter.max_size=@saved_max;

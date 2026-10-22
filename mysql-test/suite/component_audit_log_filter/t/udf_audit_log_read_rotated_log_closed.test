@@ -1,0 +1,71 @@
+--echo #
+--echo # PS-11934: the server has no removed audit log open after a read
+--echo # sequence, a rotation and pruning
+--echo #
+
+--source include/linux.inc
+--source include/have_component_audit_log.inc
+--source include/have_debug.inc
+--source ../inc/audit_tables_init.inc
+--source ../inc/audit_comp_install.inc
+
+CREATE TABLE t1 (c1 INT);
+
+SELECT audit_log_filter_set_filter('log_inserts', '{"filter": {"class": {"name": "table_access", "event": {"name": "insert", "log": true}}}}');
+SELECT audit_log_filter_set_user('%', 'log_inserts');
+
+--source clean_all_audit_logs.inc
+
+--let $saved_max_size = `SELECT @@global.audit_log_filter.max_size`
+--let $server_pid_file = `SELECT @@global.pid_file`
+--let AUDIT_SERVER_PID_FILE = $server_pid_file
+# Makes a rotated log larger than the smallest audit_log_filter.max_size
+--let $padding = `SELECT REPEAT('x', 20000)`
+
+--echo # A read sequence ends, the log is rotated and pruning removes the
+--echo # rotated log
+--disable_query_log
+--eval INSERT INTO t1 VALUES (1) /* $padding */
+--enable_query_log
+SELECT JSON_LENGTH(audit_log_read('{"start": {"timestamp": "2000-01-01 00:00:00"}}')) AS events;
+SELECT audit_log_read('null');
+--replace_column 1 <file_name>
+SELECT audit_log_rotate();
+SET GLOBAL audit_log_filter.max_size = 4096;
+--perl
+  open(my $pid_file, '<', $ENV{AUDIT_SERVER_PID_FILE}) or die $!;
+  chomp(my $pid = <$pid_file>);
+  my $open = grep { (readlink($_) // '') =~ /audit_filter.* \(deleted\)$/ }
+    glob("/proc/$pid/fd/*");
+  print "Removed audit logs which the server has open: $open\n";
+EOF
+--eval SET GLOBAL audit_log_filter.max_size = $saved_max_size
+
+--echo # The log is rotated while a read sequence lists the log files, and
+--echo # pruning removes the rotated log after the sequence has ended
+--disable_query_log
+--eval INSERT INTO t1 VALUES (2) /* $padding */
+--enable_query_log
+SET SESSION DEBUG = '+d,audit_log_filter_rotate_during_reader_init';
+SELECT JSON_LENGTH(audit_log_read('{"start": {"timestamp": "2000-01-01 00:00:00"}}')) AS events;
+SELECT audit_log_read('null');
+SET SESSION DEBUG = '-d,audit_log_filter_rotate_during_reader_init';
+SET GLOBAL audit_log_filter.max_size = 4096;
+--perl
+  open(my $pid_file, '<', $ENV{AUDIT_SERVER_PID_FILE}) or die $!;
+  chomp(my $pid = <$pid_file>);
+  my $open = grep { (readlink($_) // '') =~ /audit_filter.* \(deleted\)$/ }
+    glob("/proc/$pid/fd/*");
+  print "Removed audit logs which the server has open: $open\n";
+EOF
+--let $log_dir = `SELECT @@global.datadir`
+--echo # Rotated logs in the log directory:
+--list_files $log_dir audit_filter.2*
+
+--echo #
+--echo # Cleanup
+--eval SET GLOBAL audit_log_filter.max_size = $saved_max_size
+DROP TABLE t1;
+
+--source ../inc/audit_comp_uninstall.inc
+--source ../inc/audit_tables_cleanup.inc

@@ -119,6 +119,9 @@ reload_test	localhost	log_all
 SELECT audit_log_filter_set_user('root@localhost', 'log_all');
 audit_log_filter_set_user('root@localhost', 'log_all')
 OK
+SELECT audit_log_filter_set_user('root@localhost', 'log_all');
+audit_log_filter_set_user('root@localhost', 'log_all')
+OK
 SELECT * FROM mysql.audit_log_filter;
 filter_id	name	filter
 1	log_all	{"filter": {"log": true}}
@@ -129,6 +132,32 @@ username	userhost	filtername
 reload_test	localhost	log_all
 root	localhost	log_all
 #
+SET @account = CONCAT(REPEAT(_utf8mb4 x'F09F9880', 32), '@localhost');
+SELECT audit_log_filter_set_user(@account, 'log_all') AS assigned;
+assigned
+OK
+SELECT audit_log_filter_flush() AS reloaded;
+reloaded
+OK
+SELECT CHAR_LENGTH(username) AS chars, LENGTH(username) AS bytes FROM mysql.audit_log_user WHERE HEX(username) = HEX(SUBSTRING_INDEX(@account, '@', 1));
+chars	bytes
+32	128
+SELECT audit_log_filter_remove_user(@account) AS removed;
+removed
+OK
+SET NAMES utf8mb4;
+CREATE USER 'multibyte_user'@'localhost';
+SELECT audit_log_filter_set_user(CONCAT(REPEAT(_utf8mb4 x'C3A9', 32), '@localhost'), 'log_table_access') AS assigned;
+assigned
+OK
+SELECT audit_log_filter_flush() AS reloaded;
+reloaded
+OK
+1
+SELECT audit_log_filter_remove_user(CONCAT(REPEAT(_utf8mb4 x'C3A9', 32), '@localhost')) AS removed;
+removed
+OK
+DROP USER 'multibyte_user'@'localhost';
 # Update filter for a user
 SELECT audit_log_filter_set_user('root@localhost', 'log_table_access');
 audit_log_filter_set_user('root@localhost', 'log_table_access')

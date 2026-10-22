@@ -1,0 +1,95 @@
+--echo #
+--echo # PS-11934: a read sequence checks for a rotation after it has opened
+--echo # the current log by name, and fails when the log was rotated after the
+--echo # file list was read
+--echo #
+
+--source include/have_component_audit_log.inc
+--source include/have_debug.inc
+--source ../inc/audit_tables_init.inc
+--source ../inc/audit_comp_install.inc
+
+CREATE TABLE t1 (c1 INT);
+
+SELECT audit_log_filter_set_filter('log_inserts', '{"filter": {"class": {"name": "table_access", "event": {"name": "insert", "log": true}}}}');
+SELECT audit_log_filter_set_user('%', 'log_inserts');
+
+--source clean_all_audit_logs.inc
+
+# Records of different logs get different timestamps
+SET GLOBAL DEBUG = '+d,audit_log_filter_debug_timestamp';
+
+INSERT INTO t1 VALUES (1);
+INSERT INTO t1 VALUES (2);
+INSERT INTO t1 VALUES (3);
+--replace_column 1 <file_name>
+SELECT audit_log_rotate();
+INSERT INTO t1 VALUES (4);
+INSERT INTO t1 VALUES (5);
+INSERT INTO t1 VALUES (6);
+
+connect (conn_a, localhost, root,,);
+
+--echo # The log is rotated just before the read sequence opens the current
+--echo # log, the sequence fails: events 4 to 6 are in the rotated log
+SELECT JSON_EXTRACT(audit_log_read('{"start": {"timestamp": "2000-01-01 00:00:00"}, "max_array_length": 1}'), '$[*].table_access_data.query') AS queries;
+SET SESSION DEBUG = '+d,audit_log_filter_rotate_before_reader_open';
+--error ER_UDF_ERROR
+SELECT audit_log_read('{"max_array_length": 10}');
+SET SESSION DEBUG = '-d,audit_log_filter_rotate_before_reader_open';
+
+--echo # A new read sequence reads the records of all logs
+SELECT JSON_EXTRACT(audit_log_read('{"start": {"timestamp": "2000-01-01 00:00:00"}}'), '$[*].table_access_data.query') AS queries;
+SELECT audit_log_read('null');
+
+--echo #
+--echo # The read sequence opens the current log after the rotation has opened
+--echo # the new file and before it has finished
+INSERT INTO t1 VALUES (7);
+SELECT JSON_EXTRACT(audit_log_read('{"start": {"timestamp": "2000-01-01 00:00:00"}, "max_array_length": 1}'), '$[*].table_access_data.query') AS queries;
+SET SESSION DEBUG = '+d,audit_log_filter_rotate_before_reader_open,audit_log_filter_skip_rotated_notification';
+--error ER_UDF_ERROR
+SELECT audit_log_read('{"max_array_length": 10}');
+SET SESSION DEBUG = '-d,audit_log_filter_rotate_before_reader_open,audit_log_filter_skip_rotated_notification';
+
+--echo # A read sequence which lists the log files while the rotation is in
+--echo # progress fails even while the current log is absent
+--let $log_dir = `SELECT @@global.datadir`
+--move_file $log_dir/audit_filter.log $log_dir/hidden.log
+--error ER_UDF_ERROR
+SELECT audit_log_read('{"start": {"timestamp": "2000-01-01 00:00:00"}}');
+
+--move_file $log_dir/hidden.log $log_dir/audit_filter.log
+
+--echo # The next rotation completes the one in progress, a new read sequence
+--echo # reads the records of all logs then
+connection default;
+SET SESSION DEBUG = '+d,audit_log_filter_skip_rotation_started_notification';
+--replace_column 1 <file_name>
+SELECT audit_log_rotate();
+SET SESSION DEBUG = '-d,audit_log_filter_skip_rotation_started_notification';
+INSERT INTO t1 VALUES (8);
+connection conn_a;
+SELECT JSON_EXTRACT(audit_log_read('{"start": {"timestamp": "2000-01-01 00:00:00"}}'), '$[*].table_access_data.query') AS queries;
+SELECT audit_log_read('null');
+# The preceding read loaded this generation. Rotate after the next session
+# takes that cached list, just before it opens the current file.
+--disable_query_log
+--disable_result_log
+SET SESSION DEBUG = '+d,audit_log_filter_rotate_before_reader_open';
+if (`SELECT COALESCE(JSON_LENGTH(JSON_EXTRACT(audit_log_read('{"start":{"timestamp":"2000-01-01 00:00:00"}}'),'$[*].table_access_data.query')),0) <> 8`) {
+  --die Cached first batch lost its current file
+}
+SELECT audit_log_read('null');
+--enable_result_log
+--enable_query_log
+disconnect conn_a;
+
+--echo #
+--echo # Cleanup
+connection default;
+SET GLOBAL DEBUG = '-d,audit_log_filter_debug_timestamp';
+DROP TABLE t1;
+
+--source ../inc/audit_comp_uninstall.inc
+--source ../inc/audit_tables_cleanup.inc

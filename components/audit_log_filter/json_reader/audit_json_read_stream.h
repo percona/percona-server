@@ -26,6 +26,8 @@ struct FileInfo;
 
 namespace json_reader {
 
+class PinnedFile;
+
 /**
  * @brief File stream reader for JSON audit logs. Implements access to
  *        compressed and encrypted log files. Based on
@@ -40,7 +42,8 @@ class AuditJsonReadStream {
   AuditJsonReadStream();
 
   bool init() noexcept;
-  bool open(FileInfo *file_info) noexcept;
+  bool open(FileInfo *file_info,
+            std::shared_ptr<PinnedFile> pinned = {}) noexcept;
   void close() noexcept;
   [[nodiscard]] bool check_eof_reached() const noexcept;
   [[nodiscard]] bool has_error() const noexcept;

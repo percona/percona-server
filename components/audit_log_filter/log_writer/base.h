@@ -137,7 +137,15 @@ class LogWriterBase {
    */
   [[nodiscard]] virtual uint64_t get_log_size() const noexcept = 0;
 
-  [[nodiscard]] virtual CurrentLog get_current_log() const { return {}; }
+  // Hold this lock while capturing directory names and opening the current
+  // file. Archive parsing and decryption happen after the lock is released.
+  [[nodiscard]] std::unique_lock<std::mutex> lock_file_snapshot() const {
+    return std::unique_lock(m_write_mutex);
+  }
+  [[nodiscard]] virtual CurrentLog get_current_log(
+      const std::unique_lock<std::mutex> &) const {
+    return {};
+  }
 
   /**
    * @brief Get log formatter associated with the log writer.

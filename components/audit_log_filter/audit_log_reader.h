@@ -26,6 +26,7 @@
 #include <deque>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <shared_mutex>
 #include <string>
 #include <unordered_map>
@@ -66,6 +67,7 @@ struct AuditLogReaderContext {
   uint64_t rotation_count{0};
   // Only the first batch can omit a file observed empty at the start.
   bool skip_empty_current{false};
+  std::shared_ptr<json_reader::PinnedFile> first_batch_file;
   bool is_session_end{false};
   bool is_batch_end{false};
 };
@@ -96,10 +98,18 @@ class AuditLogReader {
   // Requests a reload of the log file list
   void reset() noexcept;
 
+  // Requests a reload of the log file list before the current log is renamed
+  // on rotation
+  void reset_before_rotation() noexcept;
+
   // Requests a reload of the log file list after the current log was rotated
   void reset_after_rotation() noexcept;
 
-  bool init() noexcept;
+  // Loads the list of log files when it is not loaded or a reload is
+  // requested. A read sequence given here starts on the list before another
+  // reload or a rotation can change what the list and the descriptor of the
+  // current log refer to.
+  bool init(AuditLogReaderContext *session = nullptr) noexcept;
 
   bool read(AuditLogReaderContext *reader_context) noexcept;
 
@@ -110,6 +120,21 @@ class AuditLogReader {
 
  private:
   void set_files_to_read_list(AuditLogReaderContext *reader_context) noexcept;
+
+  // Starts a read sequence on the loaded list of log files, with the
+  // descriptor of the current log which belongs to the list. The caller
+  // holds m_reader_mutex.
+  void start_session(AuditLogReaderContext *session,
+                     std::shared_ptr<json_reader::PinnedFile> pinned);
+  // Starts a read sequence on the loaded list of log files, unless the list
+  // is to be reloaded
+  bool start_session_on_loaded_files(AuditLogReaderContext *session);
+
+  std::shared_ptr<json_reader::PinnedFile> current_handle();
+  // Keeps a descriptor of the current log, opened at the given rotation
+  // count, for the read sequences which start later
+  void set_current_handle(std::shared_ptr<json_reader::PinnedFile> handle,
+                          uint64_t rotation_count) noexcept;
 
  private:
   const log_writer::LogWriterBase &m_writer;
@@ -123,11 +148,20 @@ class AuditLogReader {
   std::atomic<uint64_t> m_requested_files_version{0};
   // Version of the log files in m_timestamp_to_file_map
   std::atomic<uint64_t> m_loaded_files_version{0};
-  // Incremented when the current log is rotated
+  // Incremented before the current log is renamed on rotation and after the
+  // new current log is opened, odd while a rotation is in progress
   std::atomic<uint64_t> m_rotation_count{0};
   // Rotation count of the log files in m_timestamp_to_file_map
   uint64_t m_loaded_rotation_count{0};
   bool m_current_log_empty{false};
+  // Read descriptor of the current log for the read sequences which start
+  // before the next rotation. It is released when a rotation ends, as pruning
+  // can remove the rotated log from then on. A descriptor opened before a
+  // rotation started is not stored after it.
+  std::shared_ptr<json_reader::PinnedFile> m_current_handle;
+  // Protects m_current_handle. A rotation releases the descriptor under the
+  // writer lock, which is taken after m_reader_mutex.
+  std::mutex m_current_handle_mutex;
   std::atomic<bool> m_current_log_has_timestamp{false};
 };
 

@@ -1,0 +1,42 @@
+#
+# PS-11934: the server has no removed audit log open after a read
+# sequence, a rotation and pruning
+#
+CREATE TABLE t1 (c1 INT);
+SELECT audit_log_filter_set_filter('log_inserts', '{"filter": {"class": {"name": "table_access", "event": {"name": "insert", "log": true}}}}');
+audit_log_filter_set_filter('log_inserts', '{"filter": {"class": {"name": "table_access", "event": {"name": "insert", "log": true}}}}')
+OK
+SELECT audit_log_filter_set_user('%', 'log_inserts');
+audit_log_filter_set_user('%', 'log_inserts')
+OK
+# A read sequence ends, the log is rotated and pruning removes the
+# rotated log
+SELECT JSON_LENGTH(audit_log_read('{"start": {"timestamp": "2000-01-01 00:00:00"}}')) AS events;
+events
+2
+SELECT audit_log_read('null');
+audit_log_read('null')
+OK
+SELECT audit_log_rotate();
+audit_log_rotate()
+<file_name>
+SET GLOBAL audit_log_filter.max_size = 4096;
+Removed audit logs which the server has open: 0
+SET GLOBAL audit_log_filter.max_size = 0;
+# The log is rotated while a read sequence lists the log files, and
+# pruning removes the rotated log after the sequence has ended
+SET SESSION DEBUG = '+d,audit_log_filter_rotate_during_reader_init';
+SELECT JSON_LENGTH(audit_log_read('{"start": {"timestamp": "2000-01-01 00:00:00"}}')) AS events;
+events
+2
+SELECT audit_log_read('null');
+audit_log_read('null')
+OK
+SET SESSION DEBUG = '-d,audit_log_filter_rotate_during_reader_init';
+SET GLOBAL audit_log_filter.max_size = 4096;
+Removed audit logs which the server has open: 0
+# Rotated logs in the log directory:
+#
+# Cleanup
+SET GLOBAL audit_log_filter.max_size = 0;
+DROP TABLE t1;

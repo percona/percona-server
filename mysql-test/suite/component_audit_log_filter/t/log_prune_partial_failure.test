@@ -1,0 +1,36 @@
+--source include/have_component_audit_log.inc
+--source include/have_debug.inc
+--source ../inc/audit_tables_init.inc
+--source ../inc/audit_comp_install.inc
+--source clean_all_audit_logs.inc
+SET @saved_max=@@global.audit_log_filter.max_size;
+SET GLOBAL audit_log_filter.max_size=0;
+--let AUDIT_DIR = `SELECT @@global.datadir`
+--perl
+for my $day (1..3) {
+  my $path = sprintf("%s/audit_filter.202001%02dT000000.log", $ENV{AUDIT_DIR}, $day);
+  open(my $file, '>', $path) or die $!;
+  printf {$file} '[{"timestamp":"2020-01-%02d 00:00:00","id":0,"marker":%d}]', $day, $day;
+  print {$file} ' ' x 6200;
+  close($file) or die $!;
+}
+EOF
+--let $rotated = `SELECT audit_log_rotate()`
+if (`SELECT COALESCE(JSON_LENGTH(JSON_EXTRACT(audit_log_read('{"start":{"timestamp":"2019-01-01 00:00:00"}}'),'$[*].marker')),0) <> 3`) {
+  --die Unexpected audit archive count
+}
+--let $closed = `SELECT audit_log_read('null')`
+SET @before_size=(SELECT CAST(variable_value AS UNSIGNED) FROM performance_schema.global_status WHERE variable_name='Audit_log_filter_total_size');
+SET SESSION DEBUG='+d,audit_log_filter_fail_next_prune_remove';
+SET GLOBAL audit_log_filter.max_size=8192;
+SET SESSION DEBUG='-d,audit_log_filter_fail_next_prune_remove';
+SELECT CAST(variable_value AS UNSIGNED)<@before_size AS reflects_removal FROM performance_schema.global_status WHERE variable_name='Audit_log_filter_total_size';
+if (`SELECT COALESCE(JSON_LENGTH(JSON_EXTRACT(audit_log_read('{"start":{"timestamp":"2019-01-01 00:00:00"}}'),'$[*].marker')),0) <> 2`) {
+  --die Unexpected audit archive count
+}
+--let $closed = `SELECT audit_log_read('null')`
+SET GLOBAL audit_log_filter.max_size=@saved_max;
+--source ../inc/audit_comp_uninstall.inc
+--let $cleanup_dir = `SELECT @@datadir`
+--remove_files_wildcard $cleanup_dir audit_filter*
+--source ../inc/audit_tables_cleanup.inc

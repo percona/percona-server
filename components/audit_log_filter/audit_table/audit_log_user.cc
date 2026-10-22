@@ -81,14 +81,6 @@ TableResult AuditLogUser::index_scan_locate_record_by_rule_name(
     const std::string &rule_name) noexcept {
   my_service<SERVICE_TYPE(table_access_index_v1)> index_srv(
       "table_access_index_v1", SysVars::get_comp_registry_srv());
-  my_service<SERVICE_TYPE(mysql_charset)> charset_srv(
-      "mysql_charset", SysVars::get_comp_registry_srv());
-  my_service<SERVICE_TYPE(mysql_string_factory)> string_srv(
-      "mysql_string_factory", SysVars::get_comp_registry_srv());
-  my_service<SERVICE_TYPE(mysql_string_charset_converter)> string_convert_srv(
-      "mysql_string_charset_converter", SysVars::get_comp_registry_srv());
-  my_service<SERVICE_TYPE(field_varchar_access_v1)> varchar_srv(
-      "field_varchar_access_v1", SysVars::get_comp_registry_srv());
 
   if (index_srv->init(ta_context->ta_session, ta_context->ta_table,
                       kKeyFilterNameName, kKeyFilterNameNameLength,
@@ -105,13 +97,10 @@ TableResult AuditLogUser::index_scan_locate_record_by_rule_name(
     }
   }
 
-  CHARSET_INFO_h utf8 = charset_srv->get_utf8mb4();
-  HStringContainer filter_name_value{string_srv};
-  string_convert_srv->convert_from_buffer(
-      filter_name_value.get(), rule_name.c_str(), rule_name.length(), utf8);
-
-  varchar_srv->set(ta_context->ta_session, ta_context->ta_table,
-                   kAuditLogUserFiltername, filter_name_value.get());
+  if (!ta_context->set_string(kAuditLogUserFiltername, rule_name)) {
+    index_scan_end(ta_context, *key);
+    return TableResult::Fail;
+  }
 
   int rc = index_srv->read_map(ta_context->ta_session, ta_context->ta_table, 1,
                                *key);
@@ -124,14 +113,6 @@ TableResult AuditLogUser::index_scan_locate_record_by_user_name_host(
     const std::string &user_host) noexcept {
   my_service<SERVICE_TYPE(table_access_index_v1)> index_srv(
       "table_access_index_v1", SysVars::get_comp_registry_srv());
-  my_service<SERVICE_TYPE(mysql_charset)> charset_srv(
-      "mysql_charset", SysVars::get_comp_registry_srv());
-  my_service<SERVICE_TYPE(mysql_string_factory)> string_srv(
-      "mysql_string_factory", SysVars::get_comp_registry_srv());
-  my_service<SERVICE_TYPE(mysql_string_charset_converter)> string_convert_srv(
-      "mysql_string_charset_converter", SysVars::get_comp_registry_srv());
-  my_service<SERVICE_TYPE(field_varchar_access_v1)> varchar_srv(
-      "field_varchar_access_v1", SysVars::get_comp_registry_srv());
 
   if (index_srv->init(ta_context->ta_session, ta_context->ta_table,
                       kKeyPrimaryName, kKeyPrimaryLength, key_primary_cols,
@@ -141,20 +122,11 @@ TableResult AuditLogUser::index_scan_locate_record_by_user_name_host(
     return TableResult::Fail;
   }
 
-  CHARSET_INFO_h utf8 = charset_srv->get_utf8mb4();
-
-  HStringContainer user_name_value{string_srv};
-  string_convert_srv->convert_from_buffer(
-      user_name_value.get(), user_name.c_str(), user_name.length(), utf8);
-
-  HStringContainer user_host_value{string_srv};
-  string_convert_srv->convert_from_buffer(
-      user_host_value.get(), user_host.c_str(), user_host.length(), utf8);
-
-  varchar_srv->set(ta_context->ta_session, ta_context->ta_table,
-                   kAuditLogUserUsername, user_name_value.get());
-  varchar_srv->set(ta_context->ta_session, ta_context->ta_table,
-                   kAuditLogUserUserhost, user_host_value.get());
+  if (!ta_context->set_string(kAuditLogUserUsername, user_name) ||
+      !ta_context->set_string(kAuditLogUserUserhost, user_host)) {
+    index_scan_end(ta_context, *key);
+    return TableResult::Fail;
+  }
 
   int rc = index_srv->read_map(ta_context->ta_session, ta_context->ta_table,
                                kKeyPrimaryNumcol, *key);
@@ -195,7 +167,7 @@ TableResult AuditLogUser::load_users(const OpenAuditTable &table,
 
   CHARSET_INFO_h utf8 = charset_srv->get_utf8mb4();
 
-  char buff_user_name_value[kAuditFieldLengthUsername + 1];
+  char buff_user_name_value[kAuditFieldUsernameBytes + 1];
   char buff_user_host_value[kAuditFieldLengthUserhost + 1];
   char buff_user_filter_name_value[kAuditFieldLengthFiltername + 1];
   HStringContainer user_name_value{string_srv};
@@ -378,30 +350,21 @@ TableResult AuditLogUser::set_update_filter(
     return scan_result;
   }
 
-  my_service<SERVICE_TYPE(mysql_charset)> charset_srv(
-      "mysql_charset", SysVars::get_comp_registry_srv());
-  my_service<SERVICE_TYPE(mysql_string_factory)> string_srv(
-      "mysql_string_factory", SysVars::get_comp_registry_srv());
-  my_service<SERVICE_TYPE(mysql_string_charset_converter)> string_convert_srv(
-      "mysql_string_charset_converter", SysVars::get_comp_registry_srv());
-  my_service<SERVICE_TYPE(field_varchar_access_v1)> varchar_srv(
-      "field_varchar_access_v1", SysVars::get_comp_registry_srv());
   my_service<SERVICE_TYPE(table_access_update_v1)> table_update_srv(
       "table_access_update_v1", SysVars::get_comp_registry_srv());
   my_service<SERVICE_TYPE(table_access_v1)> table_access_srv(
       "table_access_v1", SysVars::get_comp_registry_srv());
 
-  CHARSET_INFO_h utf8 = charset_srv->get_utf8mb4();
-  HStringContainer filter_name_value{string_srv};
-  string_convert_srv->convert_from_buffer(
-      filter_name_value.get(), filter_name.c_str(), filter_name.length(), utf8);
-  varchar_srv->set(ta_context->ta_session, ta_context->ta_table,
-                   kAuditLogUserFiltername, filter_name_value.get());
+  if (!ta_context->set_string(kAuditLogUserFiltername, filter_name)) {
+    index_scan_end(ta_context.get(), user_host_key);
+    return TableResult::Fail;
+  }
 
   int rc = 0;
 
   if (scan_result == TableResult::Found) {
     rc = table_update_srv->update(ta_context->ta_session, ta_context->ta_table);
+    if (rc == HA_ERR_RECORD_IS_THE_SAME) rc = 0;
   } else {
     rc = table_update_srv->insert(ta_context->ta_session, ta_context->ta_table);
   }

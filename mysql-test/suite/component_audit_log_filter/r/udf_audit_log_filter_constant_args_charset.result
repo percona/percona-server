@@ -1,0 +1,158 @@
+#
+# PS-11934: The _init functions of the audit_log_filter UDFs check and
+# cache constant arguments converted to utf8mb4, as the UDF functions
+# get their arguments
+#
+# ----------------------------------------------------------------------
+# Setup
+# Creating local configuration file for keyring component: component_keyring_file
+# Creating manifest file for current MySQL server instance
+# Re-starting mysql server with manifest file
+# ----------------------------------------------------------------------
+SELECT audit_log_filter_set_filter('log_all', '{"filter": {"log": true}}');
+audit_log_filter_set_filter('log_all', '{"filter": {"log": true}}')
+OK
+#
+# A latin1 user name, josé@localhost, is stored in utf8mb4 both from a
+# constant and from a column
+SELECT audit_log_filter_set_user(_latin1 x'6A6F73E9406C6F63616C686F7374', 'log_all') AS result;
+result
+OK
+SELECT HEX(username), userhost, filtername FROM mysql.audit_log_user ORDER BY username, userhost;
+HEX(username)	userhost	filtername
+6A6F73C3A9	localhost	log_all
+SELECT audit_log_filter_remove_user(_latin1 x'6A6F73E9406C6F63616C686F7374') AS result;
+result
+OK
+SELECT HEX(username), userhost, filtername FROM mysql.audit_log_user ORDER BY username, userhost;
+HEX(username)	userhost	filtername
+CREATE TABLE latin1_users (name VARCHAR(64) CHARACTER SET latin1);
+INSERT INTO latin1_users VALUES (x'6A6F73E9406C6F63616C686F7374');
+SELECT audit_log_filter_set_user(name, 'log_all') AS result FROM latin1_users;
+result
+OK
+SELECT HEX(username), userhost, filtername FROM mysql.audit_log_user ORDER BY username, userhost;
+HEX(username)	userhost	filtername
+6A6F73C3A9	localhost	log_all
+SELECT audit_log_filter_remove_user(_latin1 x'6A6F73E9406C6F63616C686F7374') AS result;
+result
+OK
+SELECT HEX(username), userhost, filtername FROM mysql.audit_log_user ORDER BY username, userhost;
+HEX(username)	userhost	filtername
+#
+# utf16le constants contain NUL bytes before their conversion
+SELECT audit_log_filter_set_user(CONVERT('%' USING utf16le), 'log_all') AS result;
+result
+OK
+SELECT audit_log_filter_set_user(CONVERT('user1@localhost' USING utf16le), CONVERT('log_all' USING utf16le)) AS result;
+result
+OK
+SELECT username, userhost, filtername FROM mysql.audit_log_user ORDER BY username, userhost;
+username	userhost	filtername
+%	%	log_all
+user1	localhost	log_all
+SELECT audit_log_filter_remove_user(CONVERT('%' USING utf16le)) AS result;
+result
+OK
+SELECT audit_log_filter_remove_user(CONVERT('user1@localhost' USING utf16le)) AS result;
+result
+OK
+SELECT username, userhost, filtername FROM mysql.audit_log_user ORDER BY username, userhost;
+username	userhost	filtername
+#
+# The length limits apply to the utf8mb4 values
+SELECT audit_log_filter_set_filter(CONVERT(REPEAT('a', 64) USING utf32), '{"filter": {"log": true}}') AS result;
+result
+OK
+SELECT LENGTH(name) FROM mysql.audit_log_filter WHERE name LIKE 'a%';
+LENGTH(name)
+64
+SELECT audit_log_filter_remove_filter(CONVERT(REPEAT('a', 64) USING utf32)) AS result;
+result
+OK
+SELECT audit_log_filter_set_filter(CONVERT(REPEAT('a', 256) USING utf32), '{"filter": {"log": true}}');
+ERROR HY000: Can't initialize function 'audit_log_filter_set_filter'; Wrong argument: filter_name is too long, max length is 255
+SELECT audit_log_filter_set_filter(CONVERT(REPEAT('é', 128) USING latin1), '{"filter": {"log": true}}');
+ERROR HY000: Can't initialize function 'audit_log_filter_set_filter'; Wrong argument: filter_name is too long, max length is 255
+SELECT audit_log_encryption_password_set(CONVERT('pässword' USING utf32)) AS result;
+result
+OK
+SELECT JSON_UNQUOTE(JSON_EXTRACT(audit_log_encryption_password_get(), '$.password')) AS password;
+password
+pässword
+SELECT audit_log_encryption_password_set(CONVERT(REPEAT('é', 384) USING latin1));
+ERROR HY000: Can't initialize function 'audit_log_encryption_password_set'; Wrong argument: password is too long, max length is 766
+SELECT audit_log_filter_set_filter(CONVERT(REPEAT('n', 64) USING utf32), CONVERT(RPAD('{"filter": {"log": true}}', 16384, ' ') USING utf32)) AS result;
+result
+OK
+SELECT audit_log_filter_set_user('%', CONVERT(REPEAT('n', 64) USING utf32)) AS result;
+result
+OK
+SELECT LENGTH(filtername) AS name_length FROM mysql.audit_log_user WHERE username = '%';
+name_length
+64
+SELECT audit_log_filter_remove_filter(REPEAT('n', 64)) AS result;
+result
+OK
+CALL mtr.add_suppression("No data found for key 'k{192}'");
+SELECT audit_log_encryption_password_get(CONVERT(REPEAT('k', 192) USING utf32));
+ERROR HY000: audit_log_encryption_password_get_udf UDF failed; Could not read options
+SELECT audit_log_encryption_password_get(CONVERT(REPEAT('é', 384) USING latin1));
+ERROR HY000: Can't initialize function 'audit_log_encryption_password_get'; Wrong argument: keyring_id is too long, max length is 766
+#
+# Reject malformed UTF-8 before using the argument
+SELECT audit_log_filter_remove_user(x'74FF4068') AS result;
+ERROR HY000: Can't initialize function 'audit_log_filter_remove_user'; Wrong argument: argument 1 is not valid utf8mb4
+SELECT audit_log_filter_set_user('sample@localhost', x'74FF') AS result;
+ERROR HY000: Can't initialize function 'audit_log_filter_set_user'; Wrong argument: argument 2 is not valid utf8mb4
+CREATE TABLE malformed_names (name VARBINARY(16));
+INSERT INTO malformed_names VALUES (x'74FF4068');
+SELECT audit_log_filter_remove_user(name) AS result FROM malformed_names;
+result
+ERROR: Wrong argument: user_name is not valid utf8mb4
+SELECT audit_log_filter_set_filter(name, '{}') AS result FROM malformed_names;
+result
+ERROR: Wrong argument: filter name is not valid utf8mb4
+SELECT audit_log_filter_set_filter('sample', name) AS result FROM malformed_names;
+result
+ERROR: Wrong argument: filter definition is not valid utf8mb4
+SELECT audit_log_filter_remove_filter(name) AS result FROM malformed_names;
+result
+ERROR: Wrong argument: filter name is not valid utf8mb4
+SELECT audit_log_filter_set_user(name, 'log_all') AS result FROM malformed_names;
+result
+ERROR: Wrong argument: user_name is not valid utf8mb4
+SELECT audit_log_filter_set_user('sample@localhost', name) AS result FROM malformed_names;
+result
+ERROR: Wrong argument: filter name is not valid utf8mb4
+SELECT audit_log_encryption_password_get(name) FROM malformed_names;
+ERROR HY000: audit_log_encryption_password_get_udf UDF failed; Wrong argument: keyring_id is not valid utf8mb4
+SELECT audit_log_encryption_password_set(name) FROM malformed_names;
+ERROR HY000: audit_log_encryption_password_set_udf UDF failed; Wrong argument: password is not valid utf8mb4
+SELECT audit_log_read(CONCAT('{"timestamp":"', name, '","id":0}')) FROM malformed_names;
+ERROR HY000: audit_log_read UDF failed; Bad JSON format
+DROP TABLE malformed_names;
+ALTER TABLE mysql.audit_log_user MODIFY username VARCHAR(32) CHARACTER SET ascii NOT NULL;
+CALL mtr.add_suppression("Failed to set 'log_all' filtering rule for user");
+SELECT audit_log_filter_set_user(CONCAT(_utf8mb4 x'C3A9', '@localhost'), 'log_all') LIKE 'ERROR: Failed to set %' AS rejected;
+rejected
+1
+SELECT COUNT(*) AS assignments FROM mysql.audit_log_user;
+assignments
+0
+SELECT audit_log_filter_set_user('sample@localhost', 'log_all') AS assigned;
+assigned
+OK
+#
+# Cleanup
+DROP TABLE latin1_users;
+SELECT audit_log_filter_remove_filter('log_all');
+audit_log_filter_remove_filter('log_all')
+OK
+# ----------------------------------------------------------------------
+# Teardown
+# Removing manifest file for current MySQL server instance
+# Removing local keyring file for keyring component: component_keyring_file
+# Removing local configuration file for keyring component: component_keyring_file
+# Restarting server without the manifest file
+# ----------------------------------------------------------------------

@@ -1,0 +1,7 @@
+SET SESSION debug='+d,audit_log_filter_fail_constant_conversion';
+SELECT audit_log_filter_set_filter('f', '{"filter":{"log":true}}');
+ERROR HY000: Can't initialize function 'audit_log_filter_set_filter'; Unable to convert argument 2 to utf8mb4
+SET SESSION debug='-d,audit_log_filter_fail_constant_conversion';
+SELECT COUNT(*) AS installed FROM mysql.audit_log_filter;
+installed
+0

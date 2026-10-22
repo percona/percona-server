@@ -1,0 +1,97 @@
+--echo #
+--echo # PS-11934: The _init functions of the audit_log_filter UDFs check and
+--echo # cache constant arguments converted to utf8mb4, as the UDF functions
+--echo # get their arguments
+--echo #
+
+--source include/have_component_audit_log.inc
+--source include/have_component_keyring_file.inc
+--source suite/component_keyring_file/inc/setup_component.inc
+--source ../inc/audit_tables_init.inc
+--source ../inc/audit_comp_install.inc
+
+SELECT audit_log_filter_set_filter('log_all', '{"filter": {"log": true}}');
+
+--echo #
+--echo # A latin1 user name, josé@localhost, is stored in utf8mb4 both from a
+--echo # constant and from a column
+SELECT audit_log_filter_set_user(_latin1 x'6A6F73E9406C6F63616C686F7374', 'log_all') AS result;
+SELECT HEX(username), userhost, filtername FROM mysql.audit_log_user ORDER BY username, userhost;
+SELECT audit_log_filter_remove_user(_latin1 x'6A6F73E9406C6F63616C686F7374') AS result;
+SELECT HEX(username), userhost, filtername FROM mysql.audit_log_user ORDER BY username, userhost;
+
+CREATE TABLE latin1_users (name VARCHAR(64) CHARACTER SET latin1);
+INSERT INTO latin1_users VALUES (x'6A6F73E9406C6F63616C686F7374');
+SELECT audit_log_filter_set_user(name, 'log_all') AS result FROM latin1_users;
+SELECT HEX(username), userhost, filtername FROM mysql.audit_log_user ORDER BY username, userhost;
+SELECT audit_log_filter_remove_user(_latin1 x'6A6F73E9406C6F63616C686F7374') AS result;
+SELECT HEX(username), userhost, filtername FROM mysql.audit_log_user ORDER BY username, userhost;
+
+--echo #
+--echo # utf16le constants contain NUL bytes before their conversion
+SELECT audit_log_filter_set_user(CONVERT('%' USING utf16le), 'log_all') AS result;
+SELECT audit_log_filter_set_user(CONVERT('user1@localhost' USING utf16le), CONVERT('log_all' USING utf16le)) AS result;
+SELECT username, userhost, filtername FROM mysql.audit_log_user ORDER BY username, userhost;
+SELECT audit_log_filter_remove_user(CONVERT('%' USING utf16le)) AS result;
+SELECT audit_log_filter_remove_user(CONVERT('user1@localhost' USING utf16le)) AS result;
+SELECT username, userhost, filtername FROM mysql.audit_log_user ORDER BY username, userhost;
+
+--echo #
+--echo # The length limits apply to the utf8mb4 values
+SELECT audit_log_filter_set_filter(CONVERT(REPEAT('a', 64) USING utf32), '{"filter": {"log": true}}') AS result;
+SELECT LENGTH(name) FROM mysql.audit_log_filter WHERE name LIKE 'a%';
+SELECT audit_log_filter_remove_filter(CONVERT(REPEAT('a', 64) USING utf32)) AS result;
+--error ER_CANT_INITIALIZE_UDF
+SELECT audit_log_filter_set_filter(CONVERT(REPEAT('a', 256) USING utf32), '{"filter": {"log": true}}');
+--error ER_CANT_INITIALIZE_UDF
+SELECT audit_log_filter_set_filter(CONVERT(REPEAT('é', 128) USING latin1), '{"filter": {"log": true}}');
+SELECT audit_log_encryption_password_set(CONVERT('pässword' USING utf32)) AS result;
+SELECT JSON_UNQUOTE(JSON_EXTRACT(audit_log_encryption_password_get(), '$.password')) AS password;
+--error ER_CANT_INITIALIZE_UDF
+SELECT audit_log_encryption_password_set(CONVERT(REPEAT('é', 384) USING latin1));
+
+SELECT audit_log_filter_set_filter(CONVERT(REPEAT('n', 64) USING utf32), CONVERT(RPAD('{"filter": {"log": true}}', 16384, ' ') USING utf32)) AS result;
+SELECT audit_log_filter_set_user('%', CONVERT(REPEAT('n', 64) USING utf32)) AS result;
+SELECT LENGTH(filtername) AS name_length FROM mysql.audit_log_user WHERE username = '%';
+SELECT audit_log_filter_remove_filter(REPEAT('n', 64)) AS result;
+CALL mtr.add_suppression("No data found for key 'k{192}'");
+--error ER_UDF_ERROR
+SELECT audit_log_encryption_password_get(CONVERT(REPEAT('k', 192) USING utf32));
+--error ER_CANT_INITIALIZE_UDF
+SELECT audit_log_encryption_password_get(CONVERT(REPEAT('é', 384) USING latin1));
+
+--echo #
+--echo # Reject malformed UTF-8 before using the argument
+--error ER_CANT_INITIALIZE_UDF
+SELECT audit_log_filter_remove_user(x'74FF4068') AS result;
+--error ER_CANT_INITIALIZE_UDF
+SELECT audit_log_filter_set_user('sample@localhost', x'74FF') AS result;
+CREATE TABLE malformed_names (name VARBINARY(16));
+INSERT INTO malformed_names VALUES (x'74FF4068');
+SELECT audit_log_filter_remove_user(name) AS result FROM malformed_names;
+SELECT audit_log_filter_set_filter(name, '{}') AS result FROM malformed_names;
+SELECT audit_log_filter_set_filter('sample', name) AS result FROM malformed_names;
+SELECT audit_log_filter_remove_filter(name) AS result FROM malformed_names;
+SELECT audit_log_filter_set_user(name, 'log_all') AS result FROM malformed_names;
+SELECT audit_log_filter_set_user('sample@localhost', name) AS result FROM malformed_names;
+--error ER_UDF_ERROR
+SELECT audit_log_encryption_password_get(name) FROM malformed_names;
+--error ER_UDF_ERROR
+SELECT audit_log_encryption_password_set(name) FROM malformed_names;
+--error ER_UDF_ERROR
+SELECT audit_log_read(CONCAT('{"timestamp":"', name, '","id":0}')) FROM malformed_names;
+DROP TABLE malformed_names;
+# The table field cannot store this well-formed username.
+ALTER TABLE mysql.audit_log_user MODIFY username VARCHAR(32) CHARACTER SET ascii NOT NULL;
+CALL mtr.add_suppression("Failed to set 'log_all' filtering rule for user");
+SELECT audit_log_filter_set_user(CONCAT(_utf8mb4 x'C3A9', '@localhost'), 'log_all') LIKE 'ERROR: Failed to set %' AS rejected;
+SELECT COUNT(*) AS assignments FROM mysql.audit_log_user;
+SELECT audit_log_filter_set_user('sample@localhost', 'log_all') AS assigned;
+--echo #
+--echo # Cleanup
+DROP TABLE latin1_users;
+SELECT audit_log_filter_remove_filter('log_all');
+
+--source ../inc/audit_comp_uninstall.inc
+--source ../inc/audit_tables_cleanup.inc
+--source suite/component_keyring_file/inc/teardown_component.inc

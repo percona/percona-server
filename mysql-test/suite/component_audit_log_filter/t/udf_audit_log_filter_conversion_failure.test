@@ -1,0 +1,11 @@
+--source include/have_debug.inc
+--source include/have_component_audit_log.inc
+--source ../inc/audit_tables_init.inc
+--source ../inc/audit_comp_install.inc
+SET SESSION debug='+d,audit_log_filter_fail_constant_conversion';
+--error ER_CANT_INITIALIZE_UDF
+SELECT audit_log_filter_set_filter('f', '{"filter":{"log":true}}');
+SET SESSION debug='-d,audit_log_filter_fail_constant_conversion';
+SELECT COUNT(*) AS installed FROM mysql.audit_log_filter;
+--source ../inc/audit_comp_uninstall.inc
+--source ../inc/audit_tables_cleanup.inc

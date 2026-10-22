@@ -116,10 +116,28 @@ SELECT * FROM mysql.audit_log_user;
 --echo #
 --echo # Set filter for a user
 SELECT audit_log_filter_set_user('root@localhost', 'log_all');
+SELECT audit_log_filter_set_user('root@localhost', 'log_all');
 SELECT * FROM mysql.audit_log_filter;
 SELECT * FROM mysql.audit_log_user;
 
 --echo #
+SET @account = CONCAT(REPEAT(_utf8mb4 x'F09F9880', 32), '@localhost');
+SELECT audit_log_filter_set_user(@account, 'log_all') AS assigned;
+SELECT audit_log_filter_flush() AS reloaded;
+SELECT CHAR_LENGTH(username) AS chars, LENGTH(username) AS bytes FROM mysql.audit_log_user WHERE HEX(username) = HEX(SUBSTRING_INDEX(@account, '@', 1));
+SELECT audit_log_filter_remove_user(@account) AS removed;
+# Connect with a multibyte account after flushing and check its cached rule.
+SET NAMES utf8mb4;
+--let $login = `SELECT REPEAT(_utf8mb4 x'C3A9', 32)`
+--replace_result $login multibyte_user
+--eval CREATE USER '$login'@'localhost'
+SELECT audit_log_filter_set_user(CONCAT(REPEAT(_utf8mb4 x'C3A9', 32), '@localhost'), 'log_table_access') AS assigned;
+SELECT audit_log_filter_flush() AS reloaded;
+--let $filter_id = `SELECT filter_id FROM mysql.audit_log_filter WHERE name = 'log_table_access'`
+--exec $MYSQL --default-character-set=utf8mb4 --user=$login --skip-column-names -e "SELECT audit_log_session_filter_id() = $filter_id"
+SELECT audit_log_filter_remove_user(CONCAT(REPEAT(_utf8mb4 x'C3A9', 32), '@localhost')) AS removed;
+--replace_result $login multibyte_user
+--eval DROP USER '$login'@'localhost'
 --echo # Update filter for a user
 SELECT audit_log_filter_set_user('root@localhost', 'log_table_access');
 SELECT * FROM mysql.audit_log_filter;

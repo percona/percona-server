@@ -18,11 +18,15 @@ INSERT INTO t1 VALUES (2);
 SET @bookmark = audit_log_read_bookmark();
 INSERT INTO t1 VALUES (3);
 # The log is rotated after the read sequence has listed the log files,
-# the sequence fails instead of skipping events 2 and 3
-SET SESSION DEBUG = '+d,audit_log_filter_rotate_during_reader_init';
-SELECT audit_log_read('{"start": {"timestamp": "2000-01-01 00:00:00"}}');
-ERROR HY000: audit_log_read UDF failed; Could not read log
-SET SESSION DEBUG = '-d,audit_log_filter_rotate_during_reader_init';
+# the sequence reads all three events from its snapshot
+SET SESSION DEBUG = '+d,audit_log_filter_rotate_during_reader_init,audit_log_filter_rotate_before_reader_open';
+SELECT JSON_EXTRACT(audit_log_read('{"start": {"timestamp": "2000-01-01 00:00:00"}}'), '$[*].table_access_data.query') AS queries;
+queries
+["INSERT INTO t1 VALUES (1)", "INSERT INTO t1 VALUES (2)", "INSERT INTO t1 VALUES (3)"]
+SELECT audit_log_read('null');
+audit_log_read('null')
+OK
+SET SESSION DEBUG = '-d,audit_log_filter_rotate_during_reader_init,audit_log_filter_rotate_before_reader_open';
 # The next read sequence lists the log files again
 INSERT INTO t1 VALUES (4);
 SELECT JSON_EXTRACT(audit_log_read(@bookmark), '$[*].table_access_data.query') AS queries;

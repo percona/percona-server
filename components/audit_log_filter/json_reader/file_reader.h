@@ -18,12 +18,33 @@
 
 #include "components/audit_log_filter/json_reader/file_reader_base.h"
 
+#include <fcntl.h>
 #include <cstdio>
+#include <memory>
+#include <string>
+#include <utility>
+#include "my_sys.h"
 
 namespace audit_log_filter::json_reader {
 
+// Only the current file needs a descriptor that survives renaming. Readers
+// share it with independent offsets. Archives are opened by their stable names.
+class PinnedFile {
+ public:
+  explicit PinnedFile(const std::string &path)
+      : fd(my_open(path.c_str(), O_RDONLY, MYF(0))) {}
+  ~PinnedFile() {
+    if (fd >= 0) my_close(fd, MYF(0));
+  }
+  PinnedFile(const PinnedFile &) = delete;
+  PinnedFile &operator=(const PinnedFile &) = delete;
+  const File fd;
+};
+
 class FileReader final : public FileReaderBase {
  public:
+  explicit FileReader(std::shared_ptr<PinnedFile> pinned)
+      : m_pinned(std::move(pinned)) {}
   ~FileReader() override;
 
   bool init() noexcept override;
@@ -36,7 +57,9 @@ class FileReader final : public FileReaderBase {
   void close_file_handle() noexcept;
 
  private:
-  std::FILE *m_fp;
+  std::shared_ptr<PinnedFile> m_pinned;
+  my_off_t m_offset{0};
+  std::FILE *m_fp{nullptr};
 };
 
 }  // namespace audit_log_filter::json_reader

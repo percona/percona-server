@@ -1,0 +1,65 @@
+--source include/have_ngram.inc
+
+--echo #
+--echo # PS-11984 Deeply nested InnoDB FTS boolean sub-expressions overflow
+--echo # the thread stack
+--echo #
+
+CREATE TABLE t1 (a VARCHAR(200), FULLTEXT KEY (a)) ENGINE=InnoDB;
+INSERT INTO t1 VALUES ('gamma delta'), ('epsilon');
+CREATE TABLE t2 (a VARCHAR(200), FULLTEXT KEY (a) WITH PARSER ngram)
+ENGINE=InnoDB;
+INSERT INTO t2 VALUES ('gamma delta'), ('epsilon');
+
+--echo # 32 nested sub-expressions are within the limit (FTS_MAX_NESTED_EXP).
+SET @q = CONCAT(REPEAT('(', 32), 'gamma', REPEAT(')', 32));
+SELECT a FROM t1 WHERE MATCH a AGAINST (@q IN BOOLEAN MODE);
+SELECT a FROM t1 WHERE MATCH a AGAINST (@q IN BOOLEAN MODE) LIMIT 1;
+SELECT a FROM t2 WHERE MATCH a AGAINST (@q IN BOOLEAN MODE);
+SET @q = CONCAT(REPEAT('+(', 32), 'gamma', REPEAT(')', 32));
+SELECT a FROM t1 WHERE MATCH a AGAINST (@q IN BOOLEAN MODE);
+
+--echo # Deeper nesting is rejected by the limit. It must not overflow the
+--echo # stack while the parse tree is checked, printed or freed.
+# 209 is HA_ERR_FTS_TOO_MANY_NESTED_EXP in include/my_base.h; handler
+# errors have no symbolic name in mysqltest.
+SET @q = CONCAT(REPEAT('(', 33), 'gamma', REPEAT(')', 33));
+--error 209
+SELECT a FROM t1 WHERE MATCH a AGAINST (@q IN BOOLEAN MODE);
+--error 209
+SELECT a FROM t2 WHERE MATCH a AGAINST (@q IN BOOLEAN MODE);
+
+--echo # The default parser accepts up to about 5000 nesting levels.
+SET @q = CONCAT(REPEAT('(', 4000), 'gamma', REPEAT(')', 4000));
+--error 209
+SELECT a FROM t1 WHERE MATCH a AGAINST (@q IN BOOLEAN MODE);
+--error 209
+SELECT a FROM t1 WHERE MATCH a AGAINST (@q IN BOOLEAN MODE) LIMIT 1;
+SET @q = CONCAT(REPEAT('+(', 3000), 'gamma', REPEAT(')', 3000));
+--error 209
+SELECT a FROM t1 WHERE MATCH a AGAINST (@q IN BOOLEAN MODE);
+SET @q = CONCAT('epsilon ', REPEAT('-(', 3000), 'gamma', REPEAT(')', 3000));
+--error 209
+SELECT a FROM t1 WHERE MATCH a AGAINST (@q IN BOOLEAN MODE);
+
+--echo # Deeper nesting is a parse error ("memory exhausted").
+SET @q = CONCAT(REPEAT('(', 20000), 'gamma', REPEAT(')', 20000));
+--error ER_PARSE_ERROR
+SELECT a FROM t1 WHERE MATCH a AGAINST (@q IN BOOLEAN MODE);
+
+--echo # A plugin parser has no nesting limit of its own.
+--error 209
+SELECT a FROM t2 WHERE MATCH a AGAINST (@q IN BOOLEAN MODE);
+--error 209
+SELECT a FROM t2 WHERE MATCH a AGAINST (@q IN BOOLEAN MODE) LIMIT 1;
+SET @q = CONCAT(REPEAT('+(', 20000), 'gamma', REPEAT(')', 20000));
+--error 209
+SELECT a FROM t2 WHERE MATCH a AGAINST (@q IN BOOLEAN MODE);
+SET @q = CONCAT('epsilon ', REPEAT('-(', 20000), 'gamma', REPEAT(')', 20000));
+--error 209
+SELECT a FROM t2 WHERE MATCH a AGAINST (@q IN BOOLEAN MODE);
+
+--echo # The server is still up.
+SELECT a FROM t1 WHERE MATCH a AGAINST ('+gamma' IN BOOLEAN MODE);
+
+DROP TABLE t1, t2;

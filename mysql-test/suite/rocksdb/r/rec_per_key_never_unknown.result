@@ -1,0 +1,166 @@
+#
+# PS-11840: the rec_per_key estimates are shared by all sessions and read
+# without synchronization, so ha_rocksdb::info() gives every key part an
+# estimate as soon as the table is opened, as InnoDB does, and never
+# stores REC_PER_KEY_UNKNOWN. Where it has no estimate, it stores one row
+# per key value. This test records what SHOW INDEX /
+# INFORMATION_SCHEMA.STATISTICS report as a consequence.
+#
+SET SESSION information_schema_stats_expiry = 0;
+#
+# 1. A table that never had rows has estimates (1 row per value, as with
+#    InnoDB), so Cardinality is not NULL, before and after ANALYZE TABLE,
+#    whether it is partitioned or not. Cardinality is rows / estimate,
+#    so it is 0.
+#
+CREATE TABLE t1 (a INT, b INT, PRIMARY KEY (a), KEY kb (b)) ENGINE=ROCKSDB;
+CREATE TABLE tp (a INT PRIMARY KEY) ENGINE=ROCKSDB
+PARTITION BY HASH (a) PARTITIONS 4;
+ANALYZE TABLE t1, tp;
+Table	Op	Msg_type	Msg_text
+test.t1	analyze	status	OK
+test.tp	analyze	status	OK
+SELECT TABLE_NAME, INDEX_NAME, CARDINALITY FROM INFORMATION_SCHEMA.STATISTICS
+WHERE TABLE_SCHEMA = 'test' AND TABLE_NAME IN ('t1', 'tp')
+ORDER BY TABLE_NAME, INDEX_NAME;
+TABLE_NAME	INDEX_NAME	CARDINALITY
+t1	kb	0
+t1	PRIMARY	0
+tp	PRIMARY	4
+SELECT COUNT(*) FROM t1;
+COUNT(*)
+0
+SELECT COUNT(*) FROM tp;
+COUNT(*)
+0
+ANALYZE TABLE t1, tp;
+Table	Op	Msg_type	Msg_text
+test.t1	analyze	status	OK
+test.tp	analyze	status	OK
+SELECT TABLE_NAME, INDEX_NAME, CARDINALITY FROM INFORMATION_SCHEMA.STATISTICS
+WHERE TABLE_SCHEMA = 'test' AND TABLE_NAME IN ('t1', 'tp')
+ORDER BY TABLE_NAME, INDEX_NAME;
+TABLE_NAME	INDEX_NAME	CARDINALITY
+t1	kb	0
+t1	PRIMARY	0
+tp	PRIMARY	4
+DROP TABLE tp;
+#
+# 2. A table that lost all its rows: Cardinality is 0 again, not NULL,
+#    also after the table definition is reloaded.
+#
+INSERT INTO t1 VALUES (1,1),(2,2),(3,3);
+SET GLOBAL rocksdb_force_flush_memtable_now = ON;
+ANALYZE TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	analyze	status	OK
+SELECT INDEX_NAME, CARDINALITY > 0 AS has_rows
+FROM INFORMATION_SCHEMA.STATISTICS
+WHERE TABLE_SCHEMA = 'test' AND TABLE_NAME = 't1' ORDER BY INDEX_NAME;
+INDEX_NAME	has_rows
+kb	1
+PRIMARY	1
+DELETE FROM t1;
+SET GLOBAL rocksdb_force_flush_memtable_now = ON;
+SET GLOBAL rocksdb_compact_cf = 'default';
+ANALYZE TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	analyze	status	OK
+SELECT INDEX_NAME, CARDINALITY FROM INFORMATION_SCHEMA.STATISTICS
+WHERE TABLE_SCHEMA = 'test' AND TABLE_NAME = 't1' ORDER BY INDEX_NAME;
+INDEX_NAME	CARDINALITY
+kb	0
+PRIMARY	0
+FLUSH TABLES;
+SELECT INDEX_NAME, CARDINALITY FROM INFORMATION_SCHEMA.STATISTICS
+WHERE TABLE_SCHEMA = 'test' AND TABLE_NAME = 't1' ORDER BY INDEX_NAME;
+INDEX_NAME	CARDINALITY
+kb	0
+PRIMARY	0
+DROP TABLE t1;
+#
+# 3. A table that has rows but no index statistics (the rows are in the
+#    memtable), with rocksdb_debug_optimizer_no_zero_cardinality = OFF.
+#    Every key part gets one row per key value, so Cardinality is the
+#    number of rows, whether the table was opened without rows or with
+#    rows. With the variable ON (the default), the estimates are made
+#    from the number of key parts, with those of the primary key: 4
+#    rows per value of g in kg (g, k), 2 rows per value of (g, k).
+#
+SET @save_no_zero_cardinality = @@global.rocksdb_debug_optimizer_no_zero_cardinality;
+SET @save_cachetime = @@global.rocksdb_force_compute_memtable_stats_cachetime;
+SET GLOBAL rocksdb_debug_optimizer_no_zero_cardinality = OFF;
+SET GLOBAL rocksdb_force_compute_memtable_stats_cachetime = 0;
+CREATE TABLE t2 (a INT PRIMARY KEY, b INT) ENGINE=ROCKSDB;
+INSERT INTO t2 WITH RECURSIVE s (i) AS
+(SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 20)
+SELECT i, i FROM s;
+SET GLOBAL rocksdb_force_flush_memtable_now = ON;
+ANALYZE TABLE t2;
+Table	Op	Msg_type	Msg_text
+test.t2	analyze	status	OK
+# t3: k is unique, g has 100 values.
+CREATE TABLE t3 (pk INT PRIMARY KEY, k INT, g INT, v INT,
+KEY kk (k), KEY kg (g, k)) ENGINE=ROCKSDB;
+# Opened without rows.
+SELECT COUNT(*) FROM t3;
+COUNT(*)
+0
+SET SESSION cte_max_recursion_depth = 3000;
+INSERT INTO t3 WITH RECURSIVE s (i) AS
+(SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 3000)
+SELECT i, i, i % 100, i FROM s;
+SELECT s.INDEX_NAME, s.SEQ_IN_INDEX, t.TABLE_ROWS > 0 AS has_rows, ROUND(t.TABLE_ROWS / s.CARDINALITY) AS rows_per_value FROM INFORMATION_SCHEMA.STATISTICS s JOIN INFORMATION_SCHEMA.TABLES t USING (TABLE_SCHEMA, TABLE_NAME) WHERE s.TABLE_SCHEMA = 'test' AND s.TABLE_NAME = 't3' ORDER BY s.INDEX_NAME, s.SEQ_IN_INDEX;
+INDEX_NAME	SEQ_IN_INDEX	has_rows	rows_per_value
+kg	1	1	1
+kg	2	1	1
+kk	1	1	1
+PRIMARY	1	1	1
+# Opened with rows.
+FLUSH TABLES;
+SELECT s.INDEX_NAME, s.SEQ_IN_INDEX, t.TABLE_ROWS > 0 AS has_rows, ROUND(t.TABLE_ROWS / s.CARDINALITY) AS rows_per_value FROM INFORMATION_SCHEMA.STATISTICS s JOIN INFORMATION_SCHEMA.TABLES t USING (TABLE_SCHEMA, TABLE_NAME) WHERE s.TABLE_SCHEMA = 'test' AND s.TABLE_NAME = 't3' ORDER BY s.INDEX_NAME, s.SEQ_IN_INDEX;
+INDEX_NAME	SEQ_IN_INDEX	has_rows	rows_per_value
+kg	1	1	1
+kg	2	1	1
+kk	1	1	1
+PRIMARY	1	1	1
+# A join reads t3 with the index and not with a scan.
+EXPLAIN SELECT * FROM t2 JOIN t3 ON t3.k = t2.b;
+id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	SIMPLE	t2	NULL	ALL	NULL	NULL	NULL	NULL	#	#	Using where
+1	SIMPLE	t3	NULL	ref	kk	kk	5	test.t2.b	#	#	NULL
+Warnings:
+Note	1003	/* select#1 */ select `test`.`t2`.`a` AS `a`,`test`.`t2`.`b` AS `b`,`test`.`t3`.`pk` AS `pk`,`test`.`t3`.`k` AS `k`,`test`.`t3`.`g` AS `g`,`test`.`t3`.`v` AS `v` from `test`.`t2` join `test`.`t3` where (`test`.`t3`.`k` = `test`.`t2`.`b`)
+FLUSH STATUS;
+SELECT COUNT(*), SUM(t3.v) FROM t2 JOIN t3 ON t3.k = t2.b;
+COUNT(*)	SUM(t3.v)
+20	210
+SHOW SESSION STATUS WHERE Variable_name IN
+('Handler_read_key', 'Handler_read_rnd_next');
+Variable_name	Value
+Handler_read_key	20
+Handler_read_rnd_next	21
+# With the variable ON.
+SET GLOBAL rocksdb_debug_optimizer_no_zero_cardinality = ON;
+SELECT s.INDEX_NAME, s.SEQ_IN_INDEX, t.TABLE_ROWS > 0 AS has_rows, ROUND(t.TABLE_ROWS / s.CARDINALITY) AS rows_per_value FROM INFORMATION_SCHEMA.STATISTICS s JOIN INFORMATION_SCHEMA.TABLES t USING (TABLE_SCHEMA, TABLE_NAME) WHERE s.TABLE_SCHEMA = 'test' AND s.TABLE_NAME = 't3' ORDER BY s.INDEX_NAME, s.SEQ_IN_INDEX;
+INDEX_NAME	SEQ_IN_INDEX	has_rows	rows_per_value
+kg	1	1	4
+kg	2	1	2
+kk	1	1	2
+PRIMARY	1	1	1
+# With index statistics.
+SET GLOBAL rocksdb_force_flush_memtable_now = ON;
+ANALYZE TABLE t3;
+Table	Op	Msg_type	Msg_text
+test.t3	analyze	status	OK
+SELECT INDEX_NAME, CARDINALITY > 2000 AS about_3000
+FROM INFORMATION_SCHEMA.STATISTICS
+WHERE TABLE_SCHEMA = 'test' AND TABLE_NAME = 't3' AND INDEX_NAME <> 'kg'
+  ORDER BY INDEX_NAME;
+INDEX_NAME	about_3000
+kk	1
+PRIMARY	1
+DROP TABLE t2, t3;
+SET SESSION cte_max_recursion_depth = DEFAULT;
+SET GLOBAL rocksdb_force_compute_memtable_stats_cachetime = @save_cachetime;
+SET GLOBAL rocksdb_debug_optimizer_no_zero_cardinality = @save_no_zero_cardinality;

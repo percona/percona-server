@@ -2268,8 +2268,11 @@ static MYSQL_SYSVAR_UINT(
 static MYSQL_SYSVAR_BOOL(
     debug_optimizer_no_zero_cardinality,
     rocksdb_debug_optimizer_no_zero_cardinality, PLUGIN_VAR_RQCMDARG,
-    "In case if cardinality is zero, overrides it with some value", nullptr,
-    nullptr, true);
+    "For an index without statistics, estimate the number of rows per key "
+    "value from the number of key parts and "
+    "rocksdb_debug_cardinality_multiplier. If OFF, assume one row per key "
+    "value",
+    nullptr, nullptr, true);
 
 static MYSQL_SYSVAR_UINT(debug_cardinality_multiplier,
                          rocksdb_debug_cardinality_multiplier,
@@ -14188,6 +14191,29 @@ int ha_rocksdb::info(uint flag) {
         }
 
         // 1 <= x <= records, or x = REC_PER_KEY_UNKNOWN
+        /*
+          The rec_per_key arrays belong to the TABLE_SHARE and are read without
+          synchronization by every session that optimizes a query on this
+          table. Server code calls has_records_per_key() and then
+          records_per_key() or guess_rec_per_key(), so a reader breaks if an
+          element changes between having an estimate and having none, in
+          either direction.
+
+          Therefore never store REC_PER_KEY_UNKNOWN, as InnoDB never does.
+          When there is no estimate (a table or partition without rows, or
+          with rows but without index statistics if
+          rocksdb_debug_optimizer_no_zero_cardinality is OFF), store one row
+          per key value, which is a valid estimate. open() calls this
+          function, and every session opens the table before it optimizes a
+          query, so readers only ever see one estimate replace another.
+
+          As a consequence SHOW INDEX reports a Cardinality (rows /
+          estimate) for such a table and not NULL: 0 for a table without
+          rows, as with InnoDB.
+        */
+        if (x == REC_PER_KEY_UNKNOWN) {
+          x = 1;
+        }
         k->set_records_per_key(j, x);
       }
     }

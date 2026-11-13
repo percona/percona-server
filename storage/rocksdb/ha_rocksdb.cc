@@ -15566,11 +15566,18 @@ static void init_stats(
   number of rows, file size, and cardinality. It adopts an index
   scan approach using rocksdb::Iterator. Sampling is used to
   accelerate the scan.
+
+  The number of rows in stats is the estimate for the memtable, which is
+  approximate. rows_scanned_per_index gets the number of rows that the scan
+  read in each index that it scanned: all rows of the index in the memtable
+  (SCAN_TYPE_MEMTABLE_ONLY), or its rows in the memtable and in the SST
+  files, up to max_num_rows_scanned (SCAN_TYPE_FULL_TABLE).
 **/
 static int calculate_cardinality_table_scan(
     const std::unordered_map<GL_INDEX_ID, std::shared_ptr<const Rdb_key_def>>
         &to_recalc,
     std::unordered_map<GL_INDEX_ID, Rdb_index_stats> *stats,
+    std::unordered_map<GL_INDEX_ID, uint64_t> *rows_scanned_per_index,
     table_cardinality_scan_type scan_type, uint64_t max_num_rows_scanned,
     std::atomic<THD::killed_state> *killed) {
   DBUG_ENTER_FUNC();
@@ -15607,6 +15614,12 @@ static int calculate_cardinality_table_scan(
     uint64_t memtableSize;
     rdb->GetApproximateMemTableStats(kd->get_cf(), r, &memtableCount,
                                      &memtableSize);
+
+    /*
+      Test only: the estimate is approximate and can be 0 for a memtable
+      that has rows of this index.
+    */
+    DBUG_EXECUTE_IF("myrocks_simulate_zero_memtable_count", memtableCount = 0;);
 
     if (scan_type == SCAN_TYPE_MEMTABLE_ONLY &&
         memtableCount < (uint64_t)stat.m_rows / 10) {
@@ -15654,6 +15667,7 @@ static int calculate_cardinality_table_scan(
       cardinality_collector.ProcessKey(key, kd.get(), &stat);
       rows_scanned++;
     }
+    (*rows_scanned_per_index)[index_id] = rows_scanned;
 
     cardinality_collector
         .Reset(); /* reset m_last_key for each key definition */
@@ -15715,13 +15729,9 @@ static void adjust_cardinality(
   for (auto &src : *stats) {
     Rdb_index_stats &stat = src.second;
     if ((uint64_t)stat.m_rows > max_num_rows_scanned) {
-      stat.adjust_cardinality(stat.m_rows / max_num_rows_scanned);
+      stat.adjust_cardinality(static_cast<double>(stat.m_rows) /
+                              max_num_rows_scanned);
     }
-#ifndef NDEBUG
-    for (size_t i = 0; i < stat.m_distinct_keys_per_prefix.size(); i++) {
-      assert(stat.m_distinct_keys_per_prefix[i] <= stat.m_rows);
-    }
-#endif
   }
 }
 
@@ -15807,8 +15817,10 @@ static int calculate_stats(
 
   if (scan_type != SCAN_TYPE_NONE) {
     std::unordered_map<GL_INDEX_ID, Rdb_index_stats> card_stats;
+    std::unordered_map<GL_INDEX_ID, uint64_t> rows_scanned;
     uint64_t max_num_rows_scanned = rocksdb_table_stats_max_num_rows_scanned;
-    ret = calculate_cardinality_table_scan(to_recalc, &card_stats, scan_type,
+    ret = calculate_cardinality_table_scan(to_recalc, &card_stats,
+                                           &rows_scanned, scan_type,
                                            max_num_rows_scanned, killed);
     if (ret != HA_EXIT_SUCCESS) {
       DBUG_RETURN(ret);
@@ -15819,10 +15831,40 @@ static int calculate_stats(
     }
 
     merge_stats(to_recalc, &stats, card_stats);
+    /*
+      An index has at least the rows that the scan read, whatever the row
+      counts of its SST files and the estimate for the memtable add up to.
+      That estimate is approximate and can be 0 for a memtable with rows.
+      Without this, the distinct keys that the scan found would be scaled
+      down to a number of rows that is known to be too low.
+    */
+    for (const auto &it : rows_scanned) {
+      const auto stat = stats.find(it.first);
+      assert(stat != stats.end());
+      if (stat != stats.end()) {
+        stat->second.m_rows =
+            std::max(stat->second.m_rows, static_cast<int64_t>(it.second));
+      }
+    }
     if (scan_type == SCAN_TYPE_FULL_TABLE && max_num_rows_scanned > 0) {
       adjust_cardinality(&stats, scan_type, max_num_rows_scanned);
     }
+    // The table scan does not limit its estimates to the number of rows,
+    // as Rdb_tbl_prop_coll does for the statistics of an SST file.
+    for (auto &it : stats) {
+      it.second.limit_cardinality_to_rows();
+    }
   }
+
+#ifndef NDEBUG
+  // Checked here, and not where the estimates are limited, so that a debug
+  // server notices statistics that were not limited at all.
+  if (scan_type != SCAN_TYPE_NONE) {
+    for (const auto &it : stats) {
+      assert(it.second.cardinality_within_rows());
+    }
+  }
+#endif
 
   // set and persist new stats
   ddl_manager.set_stats(stats);

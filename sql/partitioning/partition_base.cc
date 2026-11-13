@@ -1099,8 +1099,14 @@ void Partition_base::update_create_info(HA_CREATE_INFO *create_info) {
     Archive need this since it flushes in ::info.
     HA_STATUS_AUTO is optimized so it will not always be forwarded
     to all partitions, but HA_STATUS_VARIABLE will.
+
+    HA_STATUS_TIME makes info() report the number of rows it found. Without
+    it, info() reports at least one row, for the optimizer. ANALYZE TABLE
+    stores the statistics of the table after this call
+    (dd::info_schema::update_table_stats()) and would store TABLE_ROWS 1 for
+    a table without rows.
   */
-  info(HA_STATUS_VARIABLE);
+  info(HA_STATUS_VARIABLE | HA_STATUS_TIME);
 
   info(HA_STATUS_AUTO);
 
@@ -2875,6 +2881,17 @@ int Partition_base::info(uint flag) {
     if (stats.records && stats.records < 2 &&
         !(m_file[0]->ha_table_flags() & HA_STATS_RECORDS_IS_EXACT))
       stats.records = 2;
+    /*
+      All used partitions are empty, but the count is only an estimate, and
+      the optimizer may treat 0 rows as exact. So report one row, as
+      ha_innopart does. SHOW TABLE STATUS, INFORMATION_SCHEMA and ANALYZE
+      TABLE pass HA_STATUS_TIME to get the 0. The partitions themselves do
+      not adjust their counts (see ha_rocksdb::info()), otherwise the sum
+      would be one row per partition.
+    */
+    if (stats.records == 0 && !(flag & HA_STATUS_TIME) &&
+        !(m_file[0]->ha_table_flags() & HA_STATS_RECORDS_IS_EXACT))
+      stats.records = 1;
     if (stats.records > 0)
       stats.mean_rec_length = (ulong)(stats.data_file_length / stats.records);
     else

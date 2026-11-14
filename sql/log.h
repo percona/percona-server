@@ -458,6 +458,19 @@ char *make_query_log_name(char *buff, enum_log_table_type log_type);
 bool is_valid_log_name(const char *name, size_t len);
 
 /**
+  Check whether the slow query log can report the sizes of the internal
+  temporary tables of a statement of this session.  They are reported only
+  when the slow query log is on, is written to a file, and the query_plan
+  verbosity level applies to the session, so there is no need to measure the
+  tables otherwise.
+
+  @param[in] thd  thread handle
+
+  @return true if the sizes can be reported
+*/
+bool log_slow_reports_tmp_table_sizes(const THD *thd);
+
+/**
   Check whether we need to write the current statement (or its rewritten
   version if it exists) to the slow query log.
   As a side-effect, a digest of suppressed statements may be written.

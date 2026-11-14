@@ -819,6 +819,7 @@ class Sub_statement_state {
   ulong tmp_tables_used;
   ulong tmp_tables_disk_used;
   ulonglong tmp_tables_size;
+  ulonglong tmp_tables_disk_size;
 
   bool innodb_was_used;
   ulong innodb_io_reads;
@@ -1873,11 +1874,33 @@ class THD : public MDL_context_owner,
   */
   ulonglong bytes_sent_old;
   /*
-    Variables tmp_tables_*** collect statistics about usage of temporary tables
+    Variables tmp_tables_*** collect statistics about the internal temporary
+    tables used by the current statement.
+
+    tmp_tables_size is the sum of the largest size each of those tables
+    reached.  tmp_tables_disk_size is the part of that sum contributed by
+    tables that were on disk, and is therefore always less than or equal to
+    tmp_tables_size.  This mirrors tmp_tables_disk_used, which counts a subset
+    of the tables counted by tmp_tables_used: a table that overflowed from
+    memory to disk is counted by both.
+
+    Both are sums over the life of the statement rather than a measure of the
+    space held at any one moment.  Two tables are added together even if the
+    second was created only after the first was dropped; a table that was
+    emptied and refilled contributes the largest size it reached, once; and a
+    table that overflowed contributes the most it held in memory plus the most
+    it held on disk, since it occupied both in turn.
+
+    They also count storage the engines set aside rather than row payload, in
+    units of the engine's choosing - 64 KiB pages for TempTable, blocks sized
+    from read_buffer_size for MEMORY, whole pages for InnoDB - so even a
+    one-row temporary table contributes its first unit.  See
+    handler::tmp_table_bytes_used().
   */
   ulong tmp_tables_used;
   ulong tmp_tables_disk_used;
   ulonglong tmp_tables_size;
+  ulonglong tmp_tables_disk_size;
   /*
     Following Variables innodb_*** (is |should be) different from
     default values only if (innodb_was_used==true)

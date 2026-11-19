@@ -23,6 +23,7 @@
 #include "components/keyrings/common/data/data.h"
 #include "components/keyrings/common/data/meta.h"
 #include "components/keyrings/common/data/pfs_string.h"
+#include "components/keyrings/common/json_data/json_parse.h"
 
 #include "backend/vault_base64.h"
 #include "backend/vault_keys_container.h"
@@ -325,6 +326,73 @@ TEST_F(Vault_parser_test, ParsePayloadThatsGarbage) {
   EXPECT_EQ(keyring_vault::backend::ParseStatus::Fail,
             Keyring_vault_parser_composer::parse_key_data(
                 payload, &key_data, keyring_vault::config::Vault_version_v1));
+}
+
+namespace {
+/** Vault response with error messages nested inner_depth arrays deep */
+pfs_string nested_errors_payload(std::size_t inner_depth) {
+  pfs_string payload("{\"errors\":[");
+  payload += pfs_string(inner_depth, '[');
+  payload += "\"error\"";
+  payload += pfs_string(inner_depth, ']');
+  payload += "]}";
+  return payload;
+}
+}  // namespace
+
+TEST_F(Vault_parser_test, ParseNestedErrors) {
+  // The response object and the "errors" array add two levels
+  const std::size_t inner_depth = keyring_common::json_data::max_json_depth - 2;
+  pfs_string errors;
+  EXPECT_FALSE(Keyring_vault_parser_composer::parse_errors(
+      nested_errors_payload(inner_depth), &errors));
+  EXPECT_EQ(errors, pfs_string(inner_depth, '[') + "\"error\"" +
+                        pfs_string(inner_depth, ']'));
+
+  errors.clear();
+  EXPECT_TRUE(Keyring_vault_parser_composer::parse_errors(
+      nested_errors_payload(inner_depth + 1), &errors));
+  EXPECT_TRUE(errors.empty());
+}
+
+TEST_F(Vault_parser_test, ParseKeysDepthLimit) {
+  // The response object adds one level
+  const auto payload = [](std::size_t warnings_depth) {
+    return pfs_string("{\"data\":{\"keys\":[]},\"warnings\":") +
+           pfs_string(warnings_depth, '[') + pfs_string(warnings_depth, ']') +
+           "}";
+  };
+  const std::size_t max_depth = keyring_common::json_data::max_json_depth;
+
+  Vault_keys_container keys;
+  EXPECT_FALSE(
+      Keyring_vault_parser_composer::parse_keys(payload(max_depth - 1), &keys));
+  EXPECT_EQ(keys.size(), 0U);
+  EXPECT_TRUE(
+      Keyring_vault_parser_composer::parse_keys(payload(max_depth), &keys));
+}
+
+TEST_F(Vault_parser_test, ParseDeeplyNestedPayload) {
+  // Two million opening brackets
+  const pfs_string payload(2000000, '[');
+
+  pfs_string errors;
+  EXPECT_TRUE(Keyring_vault_parser_composer::parse_errors(payload, &errors));
+
+  Vault_keys_container keys;
+  EXPECT_TRUE(Keyring_vault_parser_composer::parse_keys(payload, &keys));
+  EXPECT_EQ(keys.size(), 0U);
+
+  auto key_data = Data{"key1", "rob"};
+  EXPECT_EQ(keyring_vault::backend::ParseStatus::Fail,
+            Keyring_vault_parser_composer::parse_key_data(
+                payload, &key_data, keyring_vault::config::Vault_version_v2));
+
+  std::size_t max_versions = 0;
+  bool cas_required = false;
+  pfs_optional_string delete_version_after;
+  EXPECT_TRUE(Keyring_vault_parser_composer::parse_mount_point_config(
+      payload, max_versions, cas_required, delete_version_after));
 }
 
 }  // namespace keyring_vault_parser_unittest

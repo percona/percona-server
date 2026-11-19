@@ -26,6 +26,7 @@
 
 #include "mysql/components/library_mysys/my_hex_tools.h"
 
+#include "json_parse.h"
 #include "json_reader.h"
 
 namespace keyring_common::json_data {
@@ -83,7 +84,7 @@ Json_reader::Json_reader(const std::string &schema, const std::string &data,
       valid_(false) {
   rapidjson::Document schema_json;
   if (schema_json.Parse(schema).HasParseError()) return;
-  if (document_.Parse(data).HasParseError()) return;
+  if (parse_json(document_, data.c_str())) return;
 
   const rapidjson::SchemaDocument sd(schema_json);
   rapidjson::SchemaValidator validator(sd);

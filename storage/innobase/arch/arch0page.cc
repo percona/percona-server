@@ -1472,7 +1472,10 @@ bool ArchPageData::init() {
   ut_ad(m_buffer == nullptr);
 
   m_block_size = ARCH_PAGE_BLK_SIZE;
-  m_num_data_blocks = ARCH_PAGE_NUM_BLKS;
+  /* With one block, a writer waits for the archiver after every full block.
+  Tests use it to reach that wait without filling 32 blocks first. */
+  m_num_data_blocks =
+      DBUG_EVALUATE_IF("page_archiver_single_block", 1, ARCH_PAGE_NUM_BLKS);
 
   /* block size and number must be in power of 2 */
   ut_ad(ut_is_2pow(m_block_size));
@@ -1776,18 +1779,14 @@ void Arch_Page_Sys::track_page(buf_page_t *bpage, lsn_t track_lsn,
       break;
 
     } else {
-      bool success;
-
       ut_a(cur_blk->get_state() == ARCH_BLOCK_READY_TO_FLUSH);
 
-      auto cbk = std::bind(&Arch_Block::is_flushable, *cur_blk);
-
-      /* Might release operation mutex temporarily. Need to
-      loop again verifying the state. */
-      success = wait_flush_archiver(cbk);
+      /* Read cur_blk, not a copy: the archiver flushes it while the wait
+      releases m_oper_mutex. Then recheck the write position. */
+      const bool success = wait_flush_archiver([cur_blk] {
+        return cur_blk->get_state() == ARCH_BLOCK_READY_TO_FLUSH;
+      });
       count = success ? 0 : 2;
-
-      continue;
     }
   }
   arch_oper_mutex_exit();

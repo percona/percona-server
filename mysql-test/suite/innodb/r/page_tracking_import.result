@@ -1,0 +1,30 @@
+INSTALL COMPONENT 'file://component_mysqlbackup';
+SELECT mysqlbackup_page_track_set(1) > 0 AS tracking_started;
+tracking_started
+1
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=InnoDB AUTOEXTEND_SIZE = 128M;
+INSERT INTO t1 VALUES (1), (2), (3);
+FLUSH TABLES test.t1 FOR EXPORT;
+UNLOCK TABLES;
+ALTER TABLE test.t1 DISCARD TABLESPACE;
+ALTER TABLE test.t1 IMPORT TABLESPACE;
+CHECK TABLE test.t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+SHOW CREATE TABLE test.t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `a` int NOT NULL,
+  PRIMARY KEY (`a`)
+) /*!80023 AUTOEXTEND_SIZE=134217728 */ ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+SELECT * FROM test.t1;
+a
+1
+2
+3
+SELECT mysqlbackup_page_track_set(0) > 0 AS tracking_stopped;
+tracking_stopped
+1
+DROP TABLE t1;
+UNINSTALL COMPONENT 'file://component_mysqlbackup';
+# restart

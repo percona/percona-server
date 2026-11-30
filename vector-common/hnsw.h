@@ -51,9 +51,10 @@ typedef double vec_dist_func_t(const char *a, const char *b, uint32_t dims);
 
   HNSW_SUCCESS      Operation completed successfully (for nn_search_next():
                     a SearchHit was yielded).
-  HNSW_NOT_FOUND    From load_node_cb: graph references a node that was not
-                    properly persisted (crash / incomplete insert); not
-                    expected on a healthy store; marks the stub NODE_LOST.
+  HNSW_NOT_FOUND    From load_node_cb: graph references a node that has no
+                    persisted row. Persisted neighbor lists only name nodes
+                    with a row, so this means the store was damaged; marks
+                    the stub NODE_LOST.
                     From nn_search_next(): end of the streaming search (no
                     more hits).
   HNSW_CORRUPTED    Graph structure is inconsistent: a reference to a
@@ -136,8 +137,9 @@ enum HnswResult {
         HnswResult to HNSW_SUCCESS. Only return HNSW_SUCCESS after all load_*
         helpers succeeded; HNSW then marks the node NODE_COMPLETE.
         Return HNSW_NOT_FOUND only when the node id is referenced by the graph
-        but was never properly persisted (crash / incomplete insert path).
-        A routine "missing row" in a healthy store should not be possible.
+        but has no persisted row. HNSW persists neighbor lists that only name
+        nodes with a row, so this should not happen unless the store was
+        damaged.
         HNSW marks the stub as NODE_LOST and search/insert skip it.
         Return HNSW_ERROR_CB on other callback failures (e.g. I/O);
         HNSW leaves the stub NODE_DUMMY and propagates the error.
@@ -197,6 +199,7 @@ enum HnswResult {
 
   @tparam RandomEngine
     Uniform random bit generator used for random layer assignment on insert
+    and for ordering exact duplicates in select_neighbors()
     (constructible from the constructor @p seed). HNSW does not synchronize
     access to the engine: if concurrent insert() calls are expected, the
     provided engine must be thread-safe. The default
@@ -277,9 +280,9 @@ class HNSW {
                     a neighbor-slot pointer; search skips it.
                     Cause: load_node_cb returned HNSW_NOT_FOUND — the id
                     is still referenced (e.g. in a persisted neighbor list)
-                    but the node itself was never properly persisted, typically
-                    after a crash mid-insert before insert_cb committed while a
-                    concurrent insert already wrote reverse edges;
+                    but the node itself has no persisted row. Persisted lists
+                    only name nodes with a row (copy_neighbors_to_persist()),
+                    so this means the store was damaged;
       NODE_FAILED   Node is unusable and must not be used by search; layer
                     and vector are set, but neighbors list might be incomplete.
                     Causes: (1) failed insert_cb while NODE_LINKING;
@@ -334,6 +337,13 @@ class HNSW {
         m_rng(seed) {
     assert(dimensions > 0);
     assert(M >= 2);
+    /* The lock stripes, and as a result the whole object, are
+    alignas(64). Plain malloc-based allocators do not honour that. With
+    wide aligned stores (e.g. AVX-512) an optimised build faults in this
+    constructor on a misaligned object; this assert catches the
+    misalignment in debug builds too, whatever instructions the compiler
+    chose. */
+    assert(reinterpret_cast<uintptr_t>(this) % alignof(HNSW) == 0);
   }
   HNSW(const HNSW &) = delete;
   HNSW &operator=(const HNSW &) = delete;
@@ -665,13 +675,20 @@ class HNSW {
       // This is a rare case which results in a slightly worse graph due to
       // missed update. We accept this as a tradeoff to doing I/O under the
       // lock.
+      //
+      // The copy also leaves out neighbors that are still NODE_LINKING
+      // (copy_neighbors_to_persist()), so it can go stale without any change
+      // to the list: such a neighbor completes and persists this list with
+      // itself in it, and our older copy is persisted after it. The edge is
+      // lost on disk until this list is persisted again. If it was the only
+      // edge to that neighbor, the neighbor is unreachable after a reload.
+      //
       // TODO: Possible workaround is to use some versioning scheme to refuse
       // stale updates.
       const size_t all_neighbors_size = neighbor->all_neighbors_size(*this);
       {
         std::scoped_lock neighbor_lock(node_lock(neighbor));
-        std::copy(neighbor->all_neighbors_begin(*this),
-                  neighbor->all_neighbors_end(*this), scratch_buffer.data());
+        copy_neighbors_to_persist(neighbor, scratch_buffer.data());
       }
 
       const HnswResult update_rc = m_persistor.update_neighbors_cb(
@@ -1858,6 +1875,34 @@ class HNSW {
     return NeighborIdRange{begin, end};
   }
 
+  /**
+    Copy a node's neighbor lists to @p out for update_neighbors_cb(), keeping
+    only neighbors the persistor has a row for: NODE_COMPLETE ones, and
+    NODE_DUMMY stubs, which came from a persisted list. A NODE_LINKING
+    neighbor's row is not committed yet, and a NODE_FAILED or NODE_LOST one
+    has none, so persisting their ids would leave a reference that a reload
+    cannot resolve. A LINKING neighbor persists this list itself once it is
+    complete.
+
+    Each layer's list is packed, so the copy stops at its first empty slot,
+    and the copy is packed too, as search stops at the first empty slot.
+    Caller holds the node lock.
+  */
+  void copy_neighbors_to_persist(const Node *node, Node **out) const {
+    Node **const all = node->all_neighbors_begin(*this);
+    for (int l = node->layer(); l >= 0; --l) {
+      Node **src = node->neighbors_begin(*this, l);
+      Node **const end = node->neighbors_end(*this, l);
+      Node **dst = out + (src - all);
+      Node **const dst_end = out + (end - all);
+      for (; src != end && *src != nullptr; ++src) {
+        const NodeState state = (*src)->state();
+        if (state == NODE_COMPLETE || state == NODE_DUMMY) *dst++ = *src;
+      }
+      std::fill(dst, dst_end, nullptr);
+    }
+  }
+
   const size_t m_dimensions;
   vec_dist_func_t *const m_dist_func;
   const size_t m_M;
@@ -1908,7 +1953,7 @@ class HNSW {
   /// are synchronized.
   std::mutex m_entry_point_lock;
 
-  /// Layer-assignment RNG; see @tparam RandomEngine.
+  /// RNG for layer assignment and select_neighbors(); see @tparam RandomEngine.
   RandomEngine m_rng;
 
   /// Stateless callback sink; see @tparam Persistor.
@@ -2307,10 +2352,45 @@ class HNSW {
   }
 
   /**
+    How many exact duplicates of a node (neighbors at distance 0 from it)
+    the neighbor selection heuristic may pick before other candidates.
+    The rest of a group of duplicates can still fill slots left over by
+    keepPrunedConnections. See select_neighbors().
+
+    The value was chosen by experiments with M = 2..8, 16 and 25 and
+    ef_construction = 64 and 200 on data with groups of exact duplicates of
+    different sizes. Higher values keep more duplicates reachable, but take
+    slots from other candidates, so recall@10 for random queries drops.
+    This matters only for M = 3..5 (M = 2 did badly with any value). E.g.
+    for M = 4 and random vectors mixed with groups of 60 duplicates, 3
+    leaves 1.5% of nodes unreachable (9% with 1) at recall 0.99 (0.92 with
+    8). The worst case is M = 3 with 4 copies of each vector: recall is
+    0.72 with 3 and 0.93 with 1.
+  */
+  static constexpr size_t kMaxDupNeighbors = 3;
+  static_assert(kMaxDupNeighbors >= 1);
+
+  /**
     Select up to max_neighbors neighbors of q from candidate set.
 
     Corresponds to SELECT-NEIGHBORS (heuristic, algorithm 4) in the HNSW
     paper, including keepPrunedConnections but excluding extendCandidates.
+
+    Deviates from the paper for candidates which are exact duplicates of q
+    (distance 0). Such a selected neighbor r has dist(e, r) == dist(e, q) for
+    every candidate e, so the paper's check would discard all other
+    candidates because of it. With many duplicates this crowds everything
+    else out of the neighbor list and can split a group of duplicates from
+    the rest of the graph. Instead, duplicates of q are not used to discard
+    other candidates, and at most kMaxDupNeighbors of them are picked by the
+    heuristic; the remaining duplicates are only used to fill free slots by
+    keepPrunedConnections.
+
+    Duplicates are taken in random order. With a fixed order (e.g. one in
+    which the heap yields equal elements), each neighbor list tends to keep
+    the same duplicates every time it is pruned, so duplicates inserted
+    later lose their incoming edges and become unreachable, while a few
+    others turn into hubs.
 
     @param q    Query / base element vector (unused; distances come from
                 candidates; kept for consistency with the paper).
@@ -2328,13 +2408,24 @@ class HNSW {
   */
   template <typename NodeDistRange>
   size_t select_neighbors(const char * /* q */, const NodeDistRange &candidates,
-                          size_t max_neighbors, Node **out) const {
+                          size_t max_neighbors, Node **out) {
     size_t r_size = 0;
     // W in the paper.
     std::priority_queue<NodeDist, std::vector<NodeDist>, NodeDistMinCmp>
         work_queue;
-    // Discarded candidates in nearest-first order (same order as pops from W).
+    // Discarded candidates in nearest-first order (leftover duplicates of q
+    // first, then in the order of pops from W).
     std::vector<Node *> discarded;  // Wd from the paper.
+    /*
+      Duplicates of q. W would yield them in the nearest-first order before
+      all other candidates anyway, so keep them out of W and handle them up
+      front, in random order.
+
+      Distances for all supported metrics are never negative (e.g. cosine
+      distance clamps its result to [0, 2]), so checking for exact 0 is
+      enough.
+    */
+    std::vector<Node *> dups;
 
     for (const NodeDist &entry : candidates) {
       // Candidates must be complete or linking. Since linking candidates
@@ -2349,19 +2440,41 @@ class HNSW {
       assert(entry_state == NODE_COMPLETE || entry_state == NODE_LINKING ||
              entry_state == NODE_FAILED);
 #endif
-      work_queue.push(entry);
+      if (entry.distance == 0) {
+        dups.push_back(entry.node);
+      } else {
+        work_queue.push(entry);
+      }
     }
+
+    std::shuffle(dups.begin(), dups.end(), m_rng);
+
+    /*
+      Selected duplicates occupy out[0 .. dup_selected). Leave at least one
+      slot for other candidates even when max_neighbors <= kMaxDupNeighbors
+      (e.g. M == 2), so duplicates alone can't fill the whole list. If there
+      are no other candidates, keepPrunedConnections fills it with the rest
+      of the duplicates.
+    */
+    assert(max_neighbors >= 2);
+    const size_t dup_selected =
+        std::min({dups.size(), kMaxDupNeighbors, max_neighbors - 1});
+    std::copy_n(dups.begin(), dup_selected, out);
+    r_size = dup_selected;
+    discarded.insert(discarded.end(), dups.begin() + dup_selected, dups.end());
 
     while (!work_queue.empty() && r_size < max_neighbors) {
       const NodeDist e = work_queue.top();
       work_queue.pop();
 
       bool discard = false;
-      for (size_t i = 0; i < r_size; ++i) {
+      for (size_t i = dup_selected; i < r_size; ++i) {
         const double r_dist = dist(e.node->vec(), out[i]);
         /*
           A candidate e is discarded when it is closer or at least as close
           to some already-selected neighbor as it is to the query vector q.
+          Selected duplicates of q (out[0 .. dup_selected)) are skipped, as
+          they don't tell anything about the direction in which e lies.
         */
         if (e.distance >= r_dist) {
           discard = true;

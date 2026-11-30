@@ -33,6 +33,7 @@ The HNSW runtime and the persistence callbacks behind it.
 #include <variant>
 #include "btr0pcur.h"
 #include "current_thd.h"
+#include "debug_sync.h"
 #include "dict0dd.h"
 #include "dict0dict.h"
 #include "ha_prototypes.h"
@@ -56,8 +57,11 @@ The HNSW runtime and the persistence callbacks behind it.
 vec_t::~vec_t() {
   /* Destroying the graph destroys the arena it holds by value, which
   frees every node in one go - the arena has no per-block free and does
-  not need one. */
-  ut::delete_(hnsw);
+  not need one.
+
+  hnsw is null until the graph is first loaded. Unlike ut::delete_,
+  ut::aligned_delete does not accept a null pointer. */
+  if (hnsw != nullptr) ut::aligned_delete(hnsw);
   hnsw = nullptr;
 }
 
@@ -109,7 +113,10 @@ dberr_t vec_persist_insert(Vec_ctx *ctx, uint64_t id, uint64_t base_pk,
   row.neighbors_len = neighbors.size();
 
   const dberr_t err = vec_aux_insert(ctx->trx, ctx->aux, row);
-  if (err == DB_SUCCESS) vec_ctx_step_commit(ctx);
+  if (err != DB_SUCCESS) return err;
+  /* The node's row is written but not yet committed. */
+  DEBUG_SYNC_C("vec_node_row_written");
+  vec_ctx_step_commit(ctx);
   return err;
 }
 
@@ -421,15 +428,8 @@ vec_t *vec_runtime_open(dict_index_t *index, const TABLE *form, THD *thd) {
   return vec;
 }
 
-/** Open the aux table for one DML operation.
-
-No MDL on the aux itself: the caller holds MDL on the BASE table, and every
-DDL that can drop an aux takes exclusive base MDL first. Fast path is the
-dict cache; fall back to the DD only when it has been evicted, and then take
-MDL because the fallback can block. */
-static dict_table_t *vec_aux_open_for_dml(dict_table_t *base,
-                                          space_index_t index_id, THD *thd,
-                                          MDL_ticket **mdl) {
+dict_table_t *vec_aux_open_for_dml(dict_table_t *base, space_index_t index_id,
+                                   THD *thd, MDL_ticket **mdl) {
   char aux_name[MAX_FULL_NAME_LEN];
   vec_aux_get_table_name(base, index_id, Vec_index_type::HNSW, aux_name,
                          sizeof(aux_name));
@@ -444,8 +444,7 @@ static dict_table_t *vec_aux_open_for_dml(dict_table_t *base,
   return aux;
 }
 
-static void vec_aux_close_for_dml(dict_table_t *aux, THD *thd,
-                                  MDL_ticket **mdl) {
+void vec_aux_close_for_dml(dict_table_t *aux, THD *thd, MDL_ticket **mdl) {
   dd_table_close(aux, *mdl != nullptr ? thd : nullptr, mdl, false);
 }
 
@@ -482,9 +481,12 @@ static dberr_t vec_runtime_load(vec_t *vec, dict_table_t *aux, THD *thd) {
   ib::fatal arm. */
   DBUG_EXECUTE_IF("vec_graph_alloc_fail", return DB_VEC_OUT_OF_MEMORY;);
 
-  vec->hnsw =
-      ut::new_withkey<Vec_hnsw>(UT_NEW_THIS_FILE_PSI_KEY, vec->dims, vec->dist,
-                                vec->m, vec->ef_construction);
+  /* Aligned: HNSW's lock stripes, and thus the whole object, are
+  alignas(64), while new_withkey only guarantees malloc alignment.
+  Freed with ut::aligned_delete to match. */
+  vec->hnsw = ut::aligned_new_withkey<Vec_hnsw>(
+      UT_NEW_THIS_FILE_PSI_KEY, alignof(Vec_hnsw), vec->dims, vec->dist, vec->m,
+      vec->ef_construction);
 
   mem_heap_t *heap = mem_heap_create(256, UT_LOCATION_HERE);
   vec_aux_read_t meta;
@@ -501,7 +503,7 @@ static dberr_t vec_runtime_load(vec_t *vec, dict_table_t *aux, THD *thd) {
     return DB_SUCCESS;
   }
   if (err != DB_SUCCESS) {
-    ut::delete_(vec->hnsw);
+    ut::aligned_delete(vec->hnsw);
     vec->hnsw = nullptr;
     return err;
   }
@@ -516,7 +518,7 @@ static dberr_t vec_runtime_load(vec_t *vec, dict_table_t *aux, THD *thd) {
   crashed. Only this vector index's runtime is bad; the base table and
   its other indexes are fine, so this must stay index-scoped. */
   if (entry_point == 0) {
-    ut::delete_(vec->hnsw);
+    ut::aligned_delete(vec->hnsw);
     vec->hnsw = nullptr;
     return DB_INDEX_CORRUPT;
   }
@@ -533,7 +535,7 @@ static dberr_t vec_runtime_load(vec_t *vec, dict_table_t *aux, THD *thd) {
   disagreeing; the instance is unusable either way and must go. */
   const HnswResult irc = vec->hnsw->init_from_entry_point(entry_point, &ctx);
   if (irc != HNSW_SUCCESS) {
-    ut::delete_(vec->hnsw);
+    ut::aligned_delete(vec->hnsw);
     vec->hnsw = nullptr;
     /* A failure that reached our load_node_cb left its reason in ctx->err,
     and for a missing row the callback has already reported it - so that
@@ -903,12 +905,14 @@ struct Vec_build {
             vector_constants::Metric metric_, vec_dist_func_t *dist_,
             dict_index_t *index_)
       : dims(dims_), metric(metric_), index(index_) {
-    graph = ut::new_withkey<Vec_build_hnsw>(UT_NEW_THIS_FILE_PSI_KEY, dims_,
-                                            dist_, m_, ef_construction_);
+    /* Over-aligned, like vec_t::hnsw: see vec_runtime_load(). */
+    graph = ut::aligned_new_withkey<Vec_build_hnsw>(
+        UT_NEW_THIS_FILE_PSI_KEY, alignof(Vec_build_hnsw), dims_, dist_, m_,
+        ef_construction_);
   }
 
   ~Vec_build() {
-    if (graph != nullptr) ut::delete_(graph);
+    if (graph != nullptr) ut::aligned_delete(graph);
   }
 
   Vec_build(const Vec_build &) = delete;
@@ -1051,16 +1055,14 @@ dberr_t vec_build_add_row(Vec_build *b, dict_table_t *table,
   return DB_SUCCESS;
 }
 
-dberr_t vec_build_write_aux(Vec_build *b, trx_t *trx, dict_table_t *table,
-                            THD *thd, Flush_observer *observer) {
+dberr_t vec_build_write_aux(Vec_build *b, trx_t *trx, dict_table_t *aux,
+                            Flush_observer *observer) {
   ut_ad(b != nullptr && b->graph != nullptr);
-  ut_ad(trx != nullptr);
+  ut_ad(trx != nullptr && aux != nullptr);
+  /* Opened by the caller, which closes it after this returns. */
+  ut_ad(aux->get_ref_count() > 0);
 
   if (b->graph->size() == 0) return DB_SUCCESS;
-
-  MDL_ticket *mdl = nullptr;
-  dict_table_t *aux = vec_aux_open_for_dml(table, b->index->id, thd, &mdl);
-  if (aux == nullptr) return DB_TABLE_NOT_FOUND;
 
   /* Record 0 first, then one row per node in ascending id order. The aux
   table is keyed by id, so the whole sequence is an append and the tree is
@@ -1084,10 +1086,7 @@ dberr_t vec_build_write_aux(Vec_build *b, trx_t *trx, dict_table_t *table,
 
   Vec_aux_bulk *bulk = vec_aux_bulk_start(trx, aux, observer);
 
-  if (bulk == nullptr) {
-    vec_aux_close_for_dml(aux, thd, &mdl);
-    return DB_VEC_OUT_OF_MEMORY;
-  }
+  if (bulk == nullptr) return DB_VEC_OUT_OF_MEMORY;
 
   dberr_t err = vec_aux_bulk_insert(bulk, meta);
   std::vector<byte> neighbors;
@@ -1146,10 +1145,7 @@ dberr_t vec_build_write_aux(Vec_build *b, trx_t *trx, dict_table_t *table,
     err = DB_ERROR;
   }
 
-  err = vec_aux_bulk_finish(bulk, err);
-
-  vec_aux_close_for_dml(aux, thd, &mdl);
-  return err;
+  return vec_aux_bulk_finish(bulk, err);
 }
 
 void vec_build_free(Vec_build *b) {

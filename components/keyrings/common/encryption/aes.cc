@@ -144,22 +144,13 @@ aes_return_status aes_evp_encrypt(const unsigned char *source,
                                   const unsigned char *raw_key,
                                   const unsigned char *iv, bool padding,
                                   size_t *encrypted_length) {
-#if OPENSSL_VERSION_NUMBER < 0x10100000L
-  EVP_CIPHER_CTX stack_ctx;
-  EVP_CIPHER_CTX *ctx = &stack_ctx;
-#else  /* OPENSSL_VERSION_NUMBER < 0x10100000L */
   EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
   if (ctx == nullptr) return AES_CTX_ALLOCATION_ERROR;
-#endif /* OPENSSL_VERSION_NUMBER < 0x10100000L */
 
   auto cleanup_guard = create_scope_guard([&] {
     /* need to explicitly clean up the error if we want to ignore it */
     ERR_clear_error();
-#if OPENSSL_VERSION_NUMBER < 0x10100000L
-    EVP_CIPHER_CTX_cleanup(ctx);
-#else  /* OPENSSL_VERSION_NUMBER < 0x10100000L */
     EVP_CIPHER_CTX_free(ctx);
-#endif /* OPENSSL_VERSION_NUMBER < 0x10100000L */
   });
 
   if (EVP_CIPHER_iv_length(cipher) > 0 && !iv) return AES_IV_EMPTY;
@@ -186,22 +177,13 @@ aes_return_status aes_evp_decrypt(const unsigned char *source,
                                   const unsigned char *raw_key,
                                   const unsigned char *iv, bool padding,
                                   size_t *decrypted_length) {
-#if OPENSSL_VERSION_NUMBER < 0x10100000L
-  EVP_CIPHER_CTX stack_ctx;
-  EVP_CIPHER_CTX *ctx = &stack_ctx;
-#else  /* OPENSSL_VERSION_NUMBER < 0x10100000L */
   EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
   if (ctx == nullptr) return AES_CTX_ALLOCATION_ERROR;
-#endif /* OPENSSL_VERSION_NUMBER < 0x10100000L */
 
   auto cleanup_guard = create_scope_guard([&] {
     /* need to explicitly clean up the error if we want to ignore it */
     ERR_clear_error();
-#if OPENSSL_VERSION_NUMBER < 0x10100000L
-    EVP_CIPHER_CTX_cleanup(ctx);
-#else  /* OPENSSL_VERSION_NUMBER < 0x10100000L */
     EVP_CIPHER_CTX_free(ctx);
-#endif /* OPENSSL_VERSION_NUMBER < 0x10100000L */
   });
 
   if (EVP_CIPHER_iv_length(cipher) > 0 && !iv) return AES_IV_EMPTY;

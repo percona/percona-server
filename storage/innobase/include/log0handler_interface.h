@@ -131,8 +131,15 @@ class Handler_interface {
   In case get_capabilities().atomic_write is true, if the caller has called
   create(lsn), it should return Status::WRONG_START_LSN if lsn!=start_lsn.
 
-  If the function return SUCCESS the caller may assume that the `start_lsn` is
-  the most recently written and persisted position.
+  If the function returns SUCCESS, the caller may assume that `start_lsn` is a
+  written and persisted position. For the first start_writing() following a
+  successful create(start_lsn), the handler must not append records, and
+  `start_lsn` remains the current end of the log.
+
+  Otherwise, the handler may append implementation-specific records after
+  `start_lsn` before returning, so callers should use
+  peek_first_unassigned_lsn() and peek_first_nonpersisted_lsn() to learn the
+  resulting positions.
 
   @param[in]  start_lsn  The lsn the caller believes to be the current end of
                          the log and thus the position at which the next write
@@ -512,7 +519,9 @@ class Handler_interface {
 
   /** @} */
 
-  /** @name Log Write (only used after calling start_writing(...)) */
+  /** @name Log Write (only used after calling start_writing(...), except
+  peek_first_nonpersisted_lsn(), which may also be called earlier, see its
+  description) */
   /** @{ */
 
   /** Request an asynchronous append of the mtr's body's bytes to the log.
@@ -656,10 +665,11 @@ class Handler_interface {
       guarantees similar to those described for trx_flush_log_if_needed_low().
 
 
-  Calling it with end_lsn larger than the end_lsn returned by the most recent
-  successful write_mtr(..,start_lsn,end_lsn) (or start_lsn passed to create()
-  or start_writing() in case no write_mtr() was performed yet) should fail with
-  Status::NOT_WRITTEN_YET.
+  Calling it with end_lsn larger than the handler's current log end should fail
+  with Status::NOT_WRITTEN_YET. Usually the current end is the end_lsn returned
+  by the most recent successful write_mtr(..,start_lsn,end_lsn), or the
+  start_lsn passed to create() or start_writing() if no data was appended. A
+  handler may append implementation-specific records in start_writing().
 
   The caller must call start_writing(lsn) before calling this function,
   otherwise it may return Status::WRONG_STATE.
@@ -714,11 +724,17 @@ class Handler_interface {
   happened-before the call to this function, then the return value must be at
   least end_lsn.
 
-  The caller must call start_writing(lsn) before calling this function,
-  otherwise it may return Status::WRONG_STATE. This is because at least in some
-  possible implementations, the exact lsn at which persisted fragment of the log
-  ends can only be established by performing recovery (reading through whole log
-  til its end), and this is expensive, and requires cooperation with the caller.
+  The function may be called after a successful create(lsn) or
+  start_reading(), but before start_writing(lsn), and then returns 0. It must
+  not be called before create(lsn) or start_reading() has succeeded. This is
+  because at least in some possible implementations, the exact lsn at
+  which persisted fragment of the log ends can only be established by
+  performing recovery (reading through whole log til its end), and this is
+  expensive, and requires cooperation with the caller. Once start_writing(lsn)
+  has returned, the function never returns 0, so callers can use 0 to recognize
+  that writing has not started yet: for example, a page modified only by crash
+  recovery can then be written without persisting the redo, which is already
+  durable.
 
   */
   [[nodiscard]] virtual Lsn peek_first_nonpersisted_lsn() = 0;

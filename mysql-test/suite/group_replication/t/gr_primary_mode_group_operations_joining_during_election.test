@@ -163,6 +163,15 @@ SET @@SESSION.group_replication_consistency= @group_replication_consistency_save
 
 --source include/gr_assert_primary_member.inc
 
+# The election stage ends on server 2 when its own "queue applied" message
+# is delivered, but server 1 joined during the election and only marks the
+# election as finished when it processes that same message.
+# Commit a transaction on the new primary and wait for all members to apply it:
+# group messages are delivered in the same order everywhere, so once server 1
+# has applied it, it has also processed the earlier "queue applied" message.
+INSERT INTO t1 VALUES (2);
+--source include/rpl/sync.inc
+
 --let $rpl_connection_name= server1
 --source include/connection.inc
 

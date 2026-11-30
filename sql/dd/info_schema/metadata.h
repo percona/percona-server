@@ -303,9 +303,15 @@ namespace info_schema {
   Changes:
   - PS-11264: Vector index support in Data Dictionary
   Changed definition of I_S.STATISTICS view to correctly display vector indexes.
+
+  261000:
+  ----------------------------------------------------------------------------
+  Changes:
+  - WL#17054 Introduce Support for CHECK/NO CHECK at Table and Column Level,
+  and UPDATE/NO UPDATE at Column Level in JSON Duality View
 */
 
-static const uint IS_DD_VERSION = 260700;
+static const uint IS_DD_VERSION = 261000;
 static_assert((IS_DD_VERSION <= MYSQL_VERSION_ID) ||
                   ((IS_DD_VERSION == 800201) && (MYSQL_VERSION_ID >= 80020)),
               "This release can not use a version number from the future");

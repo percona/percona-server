@@ -32,7 +32,6 @@
 #include <cstdarg>
 
 #include "debugger/EventLogger.hpp"
-#include "my_compiler.h"
 #include "ndb_init.h"
 #include "portlib/NdbDir.hpp"
 #include "portlib/NdbTCP.h"
@@ -295,16 +294,8 @@ class Session : public SocketServer::Session {
   NdbSocket m_socket;
 
  public:
-  // GCC 16 emits a false-positive -Wmaybe-uninitialized warning here when
-  // the base SocketServer::Session is initialized with a reference to the
-  // not-yet-initialized m_socket member.
-  MY_COMPILER_DIAGNOSTIC_PUSH()
-  MY_COMPILER_GCC_DIAGNOSTIC_IGNORE("-Wmaybe-uninitialized")
   Session(NdbSocket &&socket, class Service *server)
-      : SocketServer::Session(m_socket),
-        m_server(server),
-        m_socket(std::move(socket)) {}
-  MY_COMPILER_DIAGNOSTIC_POP()
+      : m_server(server), m_socket(std::move(socket)) {}
   void runSession() override;
 };
 
@@ -860,8 +851,6 @@ int main(int argc, char **argv) {
   int r = opts.handle_options();
   if (r) return r;
 
-#if OPENSSL_VERSION_NUMBER >= NDB_TLS_MINIMUM_OPENSSL
-
   Test::CertAuthority ca;
   ca.sign(ca);  // self-signed
 
@@ -886,12 +875,6 @@ int main(int argc, char **argv) {
   test_key_replace(ca);
 
   test_trust_store(ca);
-
-#else
-
-  printf("Test disabled: OpenSSL version too old.\n");
-
-#endif
 
   ndb_end(0);
   return exit_status();

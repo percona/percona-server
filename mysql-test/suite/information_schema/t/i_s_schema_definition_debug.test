@@ -368,6 +368,12 @@ INSERT INTO I_S_published_schema
 INSERT INTO I_S_published_schema
   VALUES ('260700', '260700', 1,
         'c943d84c996bd25f9a91cf214904664eca164e44f6a8abee0cc38b4e767158a4');
+INSERT INTO I_S_published_schema
+  VALUES ('261000', '261000', 0,
+        '97ba60de49ad81a8dd2ebc33d7fbb496cc61bba6e8380ca2cf64e7ed0b36f452');
+INSERT INTO I_S_published_schema
+  VALUES ('261000', '261000', 1,
+        'ffb4e07f29c6c778e09b74e185f3b96300c193bb3c2e343a25a79f79a9555d9f');
 
 LET $checksum_version = `SELECT IF(ISNULL(mysqld_version), "0", i_s_version)
                   FROM I_S_published_schema i RIGHT OUTER JOIN whole_schema w

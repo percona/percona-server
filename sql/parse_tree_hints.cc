@@ -604,7 +604,10 @@ bool PT_hint_resource_group::do_contextualize(Parse_context *pc) {
     Extra safety - treat empty group name as no hint.
   */
   pc->thd->lex->switch_resource_group =
-      m_resource_group_name.length ? m_resource_group_name.str : nullptr;
+      m_resource_group_name.length
+          ? pc->thd->strmake(m_resource_group_name.str,
+                             m_resource_group_name.length)
+          : nullptr;
 
   return false;
 }

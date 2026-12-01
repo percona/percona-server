@@ -499,10 +499,10 @@ jobs:
 
         # Formulae already on the image are kept as they are: with no Intel
         # bottle for the new version, an upgrade (openssl@3, for one) would be
-        # another source build.
+        # another source build. Protobuf comes from the bundled copy: Homebrew
+        # has disabled protobuf@21 and refuses to install it.
         brew update
-        HOMEBREW_NO_INSTALL_UPGRADE=1 brew install protobuf@21 lz4 openssl@3 bison || exit 1
-        brew link --force protobuf@21 || exit 1
+        HOMEBREW_NO_INSTALL_UPGRADE=1 brew install lz4 openssl@3 bison || exit 1
       fi
 
       UPDATE_TIME=$SECONDS
@@ -572,7 +572,7 @@ jobs:
         OPENSSL_PREFIX=$(brew --prefix openssl@3)
         CMAKE_OPT+="
           -DMYSQL_MAINTAINER_MODE=OFF
-          -DWITH_PROTOBUF=system
+          -DWITH_PROTOBUF=bundled
           -DWITH_SYSTEM_LIBS=ON
           -DWITH_ICU=bundled
           -DWITH_SSL=$OPENSSL_PREFIX

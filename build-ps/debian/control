@@ -136,6 +136,8 @@ Package: percona-server-client-plugins
 Architecture: any
 Depends: ${shlibs:Depends}, ${misc:Depends}
 Provides: mysql-client-plugins
+Breaks: percona-server-server (<< 9.7.0)
+Replaces: percona-server-server (<< 9.7.0)
 Description: Percona Server - Client Plugins
  This package contains shared plugins for Percona Server client applications,
  including authentication plugins for LDAP, Kerberos, WebAuthn, OpenID Connect,
@@ -146,6 +148,8 @@ Architecture: any
 Depends: percona-server-client-plugins,
          ${shlibs:Depends}, ${misc:Depends}
 Provides: virtual-mysql-client-core
+Breaks: percona-server-client (<< 9.7.0)
+Replaces: percona-server-client (<< 9.7.0)
 Description: Percona Server database core client binaries
  Percona Server is a fast, stable and true multi-user, multi-threaded SQL
  database server.
@@ -213,7 +217,9 @@ Package: percona-server-server-core
 Architecture: any
 Depends: ${shlibs:Depends}, ${misc:Depends}
 Provides: virtual-mysql-server-core
-Replaces: mysql-server-core-8.0, mysql-community-server-core
+Breaks: percona-server-server (<< 9.7.0)
+Replaces: mysql-server-core-8.0, mysql-community-server-core,
+          percona-server-server (<< 9.7.0)
 Description: Percona Server database core server binaries
  Percona Server is a fast, stable and true multi-user, multi-threaded SQL
  database server.

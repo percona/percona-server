@@ -103,6 +103,10 @@ constexpr uint ARCH_PAGE_FILE_HEADER_RESET_LSN_SIZE = 8;
 /** Serialized Reset ID: Reset block number size */
 constexpr uint ARCH_PAGE_FILE_HEADER_RESET_BLOCK_NUM_SIZE = 2;
 
+/** Serialized Reset ID: Mask of the block number bits that are stored */
+constexpr uint64_t ARCH_PAGE_FILE_HEADER_RESET_BLOCK_NUM_MASK =
+    (1ULL << (8 * ARCH_PAGE_FILE_HEADER_RESET_BLOCK_NUM_SIZE)) - 1;
+
 /** Serialized Reset ID: Reset block offset size */
 constexpr uint ARCH_PAGE_FILE_HEADER_RESET_BLOCK_OFFSET_SIZE = 2;
 

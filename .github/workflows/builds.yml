@@ -318,6 +318,7 @@ jobs:
     with:
       arch: amd64
       hetzner_server_types: cpx62
+      hetzner_location_offset: ${{ strategy.job-index }}
       aws_instance_type: c7i.4xlarge
       compiler:          ${{ matrix.compiler }}
       compiler_ver:      ${{ matrix.compiler_ver }}

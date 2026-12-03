@@ -22,6 +22,7 @@
 #include "components/audit_log_filter/log_writer/base.h"
 #include "components/audit_log_filter/log_writer/file_name.h"
 #include "components/audit_log_filter/sys_vars.h"
+#include "mysql/components/services/mysql_current_thread_reader.h"
 
 #include "rapidjson/document.h"
 #include "rapidjson/reader.h"
@@ -41,6 +42,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <tuple>
 #include <unordered_set>
@@ -57,6 +59,9 @@ class AuditJsonFirstTimestampHandler
     : public rapidjson::BaseReaderHandler<rapidjson::UTF8<>,
                                           AuditJsonFirstTimestampHandler> {
  public:
+  explicit AuditJsonFirstTimestampHandler(bool current) : m_current(current) {}
+  bool incomplete_event() const { return m_in_event; }
+
   bool Default() {
     m_expect_timestamp = false;
 
@@ -69,13 +74,13 @@ class AuditJsonFirstTimestampHandler
               [[maybe_unused]] bool copy) {
     if (m_expect_timestamp) {
       timestamp.assign(str, length);
-      return false;
+      if (m_current) return false;
     }
     return Default();
   }
 
   bool StartObject() {
-    ++m_depth;
+    if (++m_depth == 2 && m_array_open) m_in_event = true;
     return Default();
   }
 
@@ -88,7 +93,10 @@ class AuditJsonFirstTimestampHandler
   }
 
   bool EndObject([[maybe_unused]] rapidjson::SizeType memberCount) {
-    --m_depth;
+    if (m_depth-- == 2) {
+      m_in_event = false;
+      if (!timestamp.empty()) return false;
+    }
     return Default();
   }
 
@@ -106,6 +114,8 @@ class AuditJsonFirstTimestampHandler
   std::string timestamp;
 
  private:
+  bool m_current;
+  bool m_in_event{false};
   int m_depth = 0;
   bool m_expect_timestamp = false;
   bool m_array_open = false;
@@ -163,13 +173,17 @@ std::shared_ptr<FileInfo> read_file_info(
     const std::string &name, bool current,
     json_reader::AuditJsonReadStream &stream,
     std::shared_ptr<json_reader::PinnedFile> pinned = {}) {
+  DBUG_EXECUTE_IF("audit_log_filter_archive_read_failure", {
+    if (!current) return nullptr;
+  });
   auto info = make_file_info(name, current);
   if (!info || !stream.open(info.get(), std::move(pinned))) return nullptr;
   auto close_stream = create_scope_guard([&] { stream.close(); });
   rapidjson::Reader parser;
-  AuditJsonFirstTimestampHandler handler;
+  AuditJsonFirstTimestampHandler handler(current);
   parser.Parse(stream, handler);
-  if (stream.has_error()) return nullptr;
+  if (stream.has_error() || (!current && handler.incomplete_event()))
+    return nullptr;
   info->first_timestamp = std::move(handler.timestamp);
   return info;
 }
@@ -181,6 +195,15 @@ std::string local_rotation_label(std::time_t time) {
       !std::strftime(label, sizeof(label), "%Y%m%dT%H%M%S", &local))
     return {};
   return label;
+}
+
+// The rotation time in a log file name, YYYYMMDDTHHMMSS, in the format of
+// the timestamp of a record. Both are local time.
+std::string rotation_label_as_timestamp(const std::string &label) {
+  if (label.length() != 15) return {};
+  return label.substr(0, 4) + '-' + label.substr(4, 2) + '-' +
+         label.substr(6, 2) + ' ' + label.substr(9, 2) + ':' +
+         label.substr(11, 2) + ':' + label.substr(13, 2);
 }
 
 // A backward clock step can put the highest ID before the latest timestamp.
@@ -286,7 +309,7 @@ std::optional<LogBookmark> AuditLogReader::recent_bookmark(
 }
 
 void AuditLogReader::set_files_to_read_list(
-    AuditLogReaderContext *const reader_context) noexcept {
+    AuditLogReaderContext *const reader_context) {
   if (reader_context == nullptr) {
     return;
   }
@@ -294,26 +317,41 @@ void AuditLogReader::set_files_to_read_list(
   const auto &timestamp = reader_context->next_event_bookmark.timestamp;
   std::lock_guard lock(m_archive_bounds_mutex);
   const auto end = m_timestamp_to_file_map.cend();
+  // The records of a rotated log were written before its rotation, so a
+  // log which could not be indexed has no record to return when it was
+  // rotated before the requested time
+  const auto rotated_before_start = [&](const auto &entry) {
+    const auto rotation_time =
+        rotation_label_as_timestamp(std::get<0>(entry.first).label);
+    return !rotation_time.empty() && rotation_time < timestamp;
+  };
+  // Seek by indexed file starts, and by the rotation times of the logs
+  // which could not be indexed. Keep the preceding file when its successor
+  // starts in the requested second, or has no known start. An exact
+  // bookmark may precede a clock rollback, so it must also be able to
+  // search earlier files.
+  const auto ends_before_start = [&](auto it) {
+    const auto &file_info = it->second;
+    if (!file_info) return rotated_before_start(*it);
+    const auto next = std::next(it);
+    if (file_info->first_timestamp >= timestamp || next == end) return false;
+    if (!next->second) return rotated_before_start(*next);
+    return !next->second->first_timestamp.empty() &&
+           next->second->first_timestamp < timestamp;
+  };
   for (auto it = m_timestamp_to_file_map.cbegin(); it != end; ++it) {
     const auto &file_info = it->second;
     if (reader_context->files_to_read.empty()) {
       if (reader_context->exact_bookmark) {
-        if (!file_info->max_timestamp.empty() &&
+        if (file_info && !file_info->max_timestamp.empty() &&
             file_info->max_timestamp < timestamp)
           continue;
-      } else {
-        // Seek by indexed file starts. Keep the preceding file when its
-        // successor starts in the requested second, or has no known start.
-        // An exact bookmark may precede a clock rollback, so it must also
-        // be able to search earlier files.
-        const auto next = std::next(it);
-        if (file_info->first_timestamp < timestamp && next != end &&
-            !next->second->first_timestamp.empty() &&
-            next->second->first_timestamp < timestamp)
-          continue;
+      } else if (ends_before_start(it)) {
+        continue;
       }
     }
-    if (reader_context->exact_bookmark && !file_info->first_timestamp.empty() &&
+    if (file_info && reader_context->exact_bookmark &&
+        !file_info->first_timestamp.empty() &&
         file_info->first_timestamp <= timestamp)
       reader_context->bookmark_hint = reader_context->files_to_read.size();
     reader_context->files_to_read.push_back(file_info);
@@ -381,7 +419,9 @@ bool AuditLogReader::start_session_on_loaded_files(
   return true;
 }
 
-bool AuditLogReader::init(AuditLogReaderContext *const session) noexcept {
+bool AuditLogReader::init(AuditLogReaderContext *const session) noexcept try {
+  DBUG_EXECUTE_IF("audit_log_filter_reader_alloc_failure",
+                  { throw std::bad_alloc(); });
   if (SysVars::get_format_type() != AuditLogFormatType::Json &&
       SysVars::get_format_type() != AuditLogFormatType::Jsonl)
     return true;
@@ -453,7 +493,9 @@ bool AuditLogReader::init(AuditLogReaderContext *const session) noexcept {
     return true;
   }
   DBUG_EXECUTE_IF("audit_log_filter_change_key_during_reload", {
-    if (!audit_keyring::set_encryption_options("reload_test_key")) return false;
+    if (!get_audit_log_filter_instance()->set_encryption_password(
+            "reload_test_key"))
+      return false;
   });
   DBUG_EXECUTE_IF("audit_log_filter_rotate_during_reader_init", {
     get_audit_log_filter_instance()->on_audit_log_rotate_requested();
@@ -465,6 +507,9 @@ bool AuditLogReader::init(AuditLogReaderContext *const session) noexcept {
   decltype(m_timestamp_to_file_map) files;
   const bool syslog =
       SysVars::get_handler_type() == AuditLogHandlerType::Syslog;
+  // Files sharing a rotation field are ordered by their first timestamp.
+  // An unreadable member makes the order of that entire group unknown.
+  std::set<LogFileTimestamp> unreadable;
   bool current_ready = syslog;
   const auto &configured = SysVars::get_file_name();
   // The base name, which the name of every log file begins with
@@ -501,7 +546,7 @@ bool AuditLogReader::init(AuditLogReaderContext *const session) noexcept {
                  ? make_file_info(name, true)
                  : read_file_info(name, true, stream,
                                   name == current_name ? pinned : nullptr);
-      if (!info) continue;
+      if (!info) return false;
       current_ready |= !info->first_timestamp.empty();
     } else {
       if (cached != m_archives.end()) {
@@ -511,14 +556,25 @@ bool AuditLogReader::init(AuditLogReaderContext *const session) noexcept {
           std::fprintf(stderr, "Audit archive probe: %s\n", name.c_str());
         });
         info = read_file_info(name, false, stream);
-        if (!info || info->first_timestamp.empty()) continue;
-        m_archives.emplace(name, info);
+        if (!info) {
+          unreadable.insert(rotation);
+        } else {
+          if (info->first_timestamp.empty()) continue;
+          m_archives.emplace(name, info);
+        }
       }
     }
     files.emplace(
-        std::make_tuple(rotation,
-                        current ? std::string{} : info->first_timestamp, name),
+        std::make_tuple(
+            rotation, current || !info ? std::string{} : info->first_timestamp,
+            name),
         std::move(info));
+  }
+  if (!unreadable.empty()) {
+    for (auto &[key, info] : files)
+      if (unreadable.contains(std::get<0>(key))) info.reset();
+    // Retry missing metadata on the next session, including a restored key.
+    reset();
   }
   m_timestamp_to_file_map.swap(files);
   m_current_log_empty = current_log.empty;
@@ -530,6 +586,8 @@ bool AuditLogReader::init(AuditLogReaderContext *const session) noexcept {
   start_session(session, pinned);
   set_current_handle(std::move(pinned), rotation_count);
   return true;
+} catch (...) {
+  return false;
 }
 
 bool AuditLogReader::read(AuditLogReaderContext *reader_context) noexcept try {
@@ -544,6 +602,9 @@ bool AuditLogReader::read(AuditLogReaderContext *reader_context) noexcept try {
   while (!reader_context->is_batch_end) {
     if (reader_context->current_file == nullptr) {
       if (reader_context->files_to_read.empty()) {
+        if (reader_context->skipped_unreadable &&
+            !reader_context->audit_json_handler->reading_started())
+          return false;
         reader_context->is_session_end = true;
         reader_context->audit_json_handler->iterative_parse_close(true);
         return true;
@@ -552,6 +613,15 @@ bool AuditLogReader::read(AuditLogReaderContext *reader_context) noexcept try {
       auto &files = reader_context->files_to_read;
       reader_context->current_file = files[reader_context->bookmark_hint];
       if (!reader_context->bookmark_hint) files.pop_front();
+      if (!reader_context->current_file) {
+        // An exact match in a later rotation proves this gap precedes
+        // the requested range. Without a match we cannot report success.
+        if (!reader_context->exact_bookmark ||
+            reader_context->audit_json_handler->reading_started())
+          return false;
+        reader_context->skipped_unreadable = true;
+        continue;
+      }
       if (skip_empty && reader_context->current_file->first_timestamp.empty()) {
         reader_context->current_file.reset();
         continue;
@@ -590,6 +660,11 @@ bool AuditLogReader::read(AuditLogReaderContext *reader_context) noexcept try {
         reader_context->reader = std::make_unique<rapidjson::Reader>();
       }
 
+      // The previous log can end inside its top-level array or inside an
+      // event: the current log, or a log which the log writer did not
+      // close, as after a crash of the server. Its unfinished event is
+      // dropped, and this log starts with a top-level array again.
+      reader_context->audit_json_handler->restart_file();
       reader_context->current_file_max_timestamp.clear();
       reader_context->reader->IterativeParseInit();
     } else if (reader_context->reader == nullptr) {
@@ -628,13 +703,12 @@ bool AuditLogReader::read(AuditLogReaderContext *reader_context) noexcept try {
 
     if (reader_context->bookmark_hint) {
       // The first timestamp is only a hint. Commit to this suffix once
-      // the parser finds the exact bookmark. Otherwise retry in file order.
+      // the parser finds the exact bookmark. Otherwise retry in file order:
+      // the handler starts again with the file which is opened next.
       if (reader_context->audit_json_handler->reading_started()) {
         auto &files = reader_context->files_to_read;
         files.erase(files.begin(),
                     files.begin() + reader_context->bookmark_hint + 1);
-      } else {
-        reader_context->audit_json_handler->restart_file();
       }
       reader_context->bookmark_hint = 0;
     }
@@ -663,12 +737,8 @@ bool AuditLogReader::read(AuditLogReaderContext *reader_context) noexcept try {
 }
 
 AuditLogReaderContext *AuditLogReader::init_reader_session(
-    MYSQL_THD thd, const AuditLogReaderArgs *reader_args) noexcept {
+    MYSQL_THD thd, const AuditLogReaderArgs *reader_args) noexcept try {
   auto reader_context = std::make_unique<AuditLogReaderContext>();
-
-  if (reader_context == nullptr) {
-    return nullptr;
-  }
 
   reader_context->exact_bookmark =
       reader_args->command == AuditLogReaderArgs::Command::ReadFromBookmark;
@@ -703,6 +773,8 @@ AuditLogReaderContext *AuditLogReader::init_reader_session(
   reader_context->audit_json_read_stream.swap(json_reader_stream);
 
   return reader_context.release();
+} catch (...) {
+  return nullptr;
 }
 
 void AuditLogReader::close_reader_session(AuditLogReaderContext *reader_context

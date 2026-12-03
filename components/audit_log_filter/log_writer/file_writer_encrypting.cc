@@ -17,7 +17,6 @@
 
 #include "components/audit_log_filter/audit_error_log.h"
 #include "components/audit_log_filter/audit_keyring.h"
-#include "components/audit_log_filter/sys_vars.h"
 
 #include "my_dbug.h"
 
@@ -63,18 +62,17 @@ FileWriterEncrypting::~FileWriterEncrypting() {
   }
 }
 
-bool FileWriterEncrypting::open() noexcept {
+bool FileWriterEncrypting::open(const std::string &key_id) noexcept {
   assert(m_key != nullptr && m_iv != nullptr && m_out_buff != nullptr);
 
-  std::string keyring_key_id = SysVars::get_encryption_options_id();
-  auto options = audit_keyring::get_encryption_options(keyring_key_id);
+  auto options = audit_keyring::get_encryption_options(key_id);
 
   DBUG_EXECUTE_IF("audit_log_filter_encryption_options_fetch_failure",
                   { options.reset(); });
 
   if (options == nullptr || !options->check_valid()) {
     LogComponentErr(ERROR_LEVEL, ER_AUDIT_ENCRYPTION_OPTIONS_FETCH_FAILURE,
-                    keyring_key_id.c_str());
+                    key_id.c_str());
     return false;
   }
 
@@ -84,19 +82,19 @@ bool FileWriterEncrypting::open() noexcept {
 
   if (keyring_password.empty()) {
     LogComponentErr(ERROR_LEVEL, ER_AUDIT_ENCRYPTION_EMPTY_PASSWORD,
-                    keyring_key_id.c_str());
+                    key_id.c_str());
     return false;
   }
 
   if (keyring_iterations < 1) {
     LogComponentErr(ERROR_LEVEL, ER_AUDIT_ENCRYPTION_BAD_ITERATIONS,
-                    keyring_key_id.c_str());
+                    key_id.c_str());
     return false;
   }
 
   if (keyring_salt.empty()) {
     LogComponentErr(ERROR_LEVEL, ER_AUDIT_ENCRYPTION_EMPTY_SALT,
-                    keyring_key_id.c_str());
+                    key_id.c_str());
     return false;
   }
 
@@ -136,7 +134,7 @@ bool FileWriterEncrypting::open() noexcept {
     return false;
   }
 
-  if (!FileWriterDecoratorBase::open()) {
+  if (!FileWriterDecoratorBase::open(key_id)) {
     EVP_CIPHER_CTX_free(m_ctx);
     m_ctx = nullptr;
     return false;

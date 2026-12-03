@@ -21,6 +21,7 @@
 #include <openssl/evp.h>
 
 #include <memory>
+#include <string>
 
 namespace audit_log_filter::json_reader {
 
@@ -44,6 +45,9 @@ class FileReaderDecrypting final : public FileReaderDecoratorBase {
   std::unique_ptr<unsigned char[]> m_in_buff;
   const size_t m_in_buf_size;
   bool m_is_rotated = false;
+  // The current log has no complete header yet
+  bool m_has_no_data = false;
+  std::string m_file_name;
 };
 
 }  // namespace audit_log_filter::json_reader

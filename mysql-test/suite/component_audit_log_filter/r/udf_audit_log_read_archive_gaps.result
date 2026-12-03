@@ -1,0 +1,14 @@
+after_gap
+["e"]
+time_after_gap
+["e"]
+time_after_rotation
+["e"]
+ERROR HY000: audit_log_read UDF failed; Could not read log
+ERROR HY000: audit_log_read UDF failed; Could not read log
+distinct_rotation
+["peer", "e"]
+after_repair
+["b", "restored", "peer", "e"]
+from_peer
+["peer", "e"]

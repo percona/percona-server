@@ -307,13 +307,14 @@ bool AuditJsonHandler::check_reading_start_reached() {
 }
 
 void AuditJsonHandler::update_bookmark(uint64_t id) {
-  if (!m_current_key_name.empty() && m_current_key_name == "id") {
+  if (m_obj_level == 1 && m_arr_level == 1 && m_current_key_name == "id") {
     m_current_event_bookmark.id = id;
   }
 }
 
 void AuditJsonHandler::update_bookmark(const std::string &timestamp) {
-  if (!m_current_key_name.empty() && m_current_key_name == "timestamp") {
+  if (m_obj_level == 1 && m_arr_level == 1 &&
+      m_current_key_name == "timestamp") {
     m_current_event_bookmark.timestamp = timestamp;
   }
 }

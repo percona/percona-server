@@ -20,6 +20,7 @@
 #include <optional>
 #include <string>
 #include "components/audit_log_filter/log_file_timestamp.h"
+#include "my_dbug.h"
 
 namespace audit_log_filter::log_writer {
 
@@ -35,6 +36,15 @@ class FileName {
         m_rotation_time{rotation_time} {}
 
  public:
+  // Directory entries may have an unreadable target.
+  static bool is_regular_file(const std::filesystem::directory_entry &entry) {
+    std::error_code ec;
+    DBUG_EXECUTE_IF("audit_log_filter_symlink_status_error", {
+      if (entry.is_symlink(ec)) return false;
+    });
+    return entry.is_regular_file(ec);
+  }
+
   /**
    * @brief Parse the name of a log file.
    *

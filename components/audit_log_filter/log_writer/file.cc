@@ -49,6 +49,31 @@ namespace {
 constexpr std::chrono::seconds kReopenMinDelay{1};
 constexpr std::chrono::seconds kReopenMaxDelay{60};
 
+/**
+ * @brief Get the path of the file that the log is written to with the
+ *        current settings: audit_log_filter.file with the suffixes of a
+ *        compressed and of an encrypted log.
+ */
+std::filesystem::path get_log_file_path() {
+  auto file_path = std::filesystem::path{SysVars::get_file_dir()} /
+                   std::filesystem::path{SysVars::get_file_name()};
+  if (SysVars::get_compression_type() != AuditLogCompressionType::None) {
+    file_path += ".gz";
+  }
+
+  if (SysVars::get_log_encryption_enabled()) {
+    std::stringstream suffix;
+    suffix << "."
+           << audit_keyring::get_options_id_timestamp(
+                  SysVars::get_encryption_options_id())
+                  .c_str()
+           << ".enc";
+    file_path += suffix.str();
+  }
+
+  return file_path;
+}
+
 FileWriterPtr get_file_writer(FileHandle &file_handle) {
   /*
    * ASYNCHRONOUS - (default) log using memory buffer, do not drop messages
@@ -102,9 +127,9 @@ LogWriter<AuditLogHandlerType::File>::~LogWriter() {
   do_close_file();
 
   std::filesystem::path current_log_path;
-  if (!FileHandle::get_not_rotated_file_path(SysVars::get_file_dir(),
-                                             SysVars::get_file_name(),
-                                             current_log_path)) {
+  if (!FileHandle::get_not_rotated_file_path(
+          SysVars::get_file_dir(), SysVars::get_file_name(),
+          get_log_file_path().filename().string(), current_log_path)) {
     LogComponentErr(ERROR_LEVEL, ER_AUDIT_LOG_DIR_LIST_FAILURE,
                     SysVars::get_file_dir().c_str());
     return;
@@ -130,9 +155,9 @@ bool LogWriterFile::open() noexcept {
   assert(m_file_writer != nullptr);
 
   std::filesystem::path current_log_path;
-  if (!FileHandle::get_not_rotated_file_path(SysVars::get_file_dir(),
-                                             SysVars::get_file_name(),
-                                             current_log_path)) {
+  if (!FileHandle::get_not_rotated_file_path(
+          SysVars::get_file_dir(), SysVars::get_file_name(),
+          get_log_file_path().filename().string(), current_log_path)) {
     LogComponentErr(ERROR_LEVEL, ER_AUDIT_LOG_DIR_LIST_FAILURE,
                     SysVars::get_file_dir().c_str());
     return false;
@@ -159,21 +184,7 @@ bool LogWriterFile::close() noexcept {
 }
 
 bool LogWriterFile::do_open_file() noexcept {
-  auto file_path = std::filesystem::path{SysVars::get_file_dir()} /
-                   std::filesystem::path{SysVars::get_file_name()};
-  if (SysVars::get_compression_type() != AuditLogCompressionType::None) {
-    file_path += ".gz";
-  }
-
-  if (SysVars::get_log_encryption_enabled()) {
-    std::stringstream suffix;
-    suffix << "."
-           << audit_keyring::get_options_id_timestamp(
-                  SysVars::get_encryption_options_id())
-                  .c_str()
-           << ".enc";
-    file_path += suffix.str();
-  }
+  const auto file_path = get_log_file_path();
 
   std::error_code ec;
   const bool file_exists = std::filesystem::exists(file_path, ec);

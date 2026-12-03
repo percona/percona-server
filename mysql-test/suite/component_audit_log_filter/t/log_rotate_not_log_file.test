@@ -1,0 +1,93 @@
+--echo #
+--echo # PS-11934: on component install and uninstall the not rotated log file is
+--echo # found by its full name, and a file named like audit_filter.log.bak is not
+--echo # renamed
+--echo #
+
+--source include/have_component_audit_log.inc
+--source ../inc/audit_tables_init.inc
+
+--let $datadir = `SELECT @@global.datadir`
+# Logs left by other tests
+--remove_files_wildcard $datadir audit_filter.*
+
+--echo # Files that are not the log file: .bak is not a key ID of an encrypted log
+--write_file $datadir/audit_filter.log.bak
+Not an audit log
+EOF
+--write_file $datadir/audit_filter.log.bak.enc
+Not an audit log
+EOF
+--echo # A compressed log left by a server that was not shut down is a log file
+--write_file $datadir/audit_filter.log.gz
+A compressed audit log
+EOF
+
+--echo #
+--echo # Install renames the log file left behind only
+--source ../inc/audit_comp_install.inc
+SELECT @@global.audit_log_filter.file;
+--replace_regex /\d{8}T\d{6}/<timestamp>/
+--list_files $datadir audit_filter.*
+
+--echo #
+--echo # Uninstall renames the log file
+--source ../inc/audit_comp_uninstall.inc
+# The files are sorted before their timestamps are replaced, so the two
+# rotated logs are listed one by one
+--replace_regex /\d{8}T\d{6}/<timestamp>/
+--list_files $datadir audit_filter.*.log
+--replace_regex /\d{8}T\d{6}/<timestamp>/
+--list_files $datadir audit_filter.*.log.gz
+--list_files $datadir audit_filter.log*
+
+--echo #
+--echo # An encrypted log left behind is a log file as well
+--remove_files_wildcard $datadir audit_filter.*.log*
+--write_file $datadir/audit_filter.log.20260101T000000-1.enc
+Salted__12345678
+EOF
+--source ../inc/audit_comp_install.inc
+--replace_regex /\d{8}T\d{6}-\d+/<key_id>/ /\d{8}T\d{6}/<timestamp>/
+--list_files $datadir audit_filter.*
+--source ../inc/audit_comp_uninstall.inc
+--remove_files_wildcard $datadir audit_filter.*
+
+--echo #
+--echo # A log file named with .gz is renamed although the log is not compressed
+--let $restart_parameters = restart: --loose-audit_log_filter.file=audit_filter.log.gz
+--source include/restart_mysqld.inc
+--source ../inc/audit_comp_install.inc
+SELECT @@global.audit_log_filter.file, @@global.audit_log_filter.compression;
+--list_files $datadir audit_filter.*
+--source ../inc/audit_comp_uninstall.inc
+--replace_regex /\d{8}T\d{6}/<timestamp>/
+--list_files $datadir audit_filter.*
+
+--echo #
+--echo # A log rotated in the same second as another one gets a sequence number
+--echo # after the rotation time. When the log file was named audit_filter.enc,
+--echo # such a log looks like an encrypted log left behind for the file name
+--echo # audit_filter. Only a file with the header of an encrypted log is one.
+--remove_files_wildcard $datadir audit_filter.*
+--write_file $datadir/audit_filter.20200101T000000-1.enc
+A rotated audit log
+EOF
+--write_file $datadir/audit_filter.20200102T000000-1.enc
+Salted__12345678
+EOF
+--let $restart_parameters = restart: --loose-audit_log_filter.file=audit_filter
+--source include/restart_mysqld.inc
+--source ../inc/audit_comp_install.inc
+SELECT @@global.audit_log_filter.file;
+# Only a rotation time is followed by a dot
+--replace_regex /audit_filter\.\d{8}T\d{6}\./audit_filter.<timestamp>./
+--list_files $datadir audit_filter*
+--source ../inc/audit_comp_uninstall.inc
+
+--echo #
+--echo # Cleanup
+--remove_files_wildcard $datadir audit_filter*
+--let $restart_parameters = restart:
+--source include/restart_mysqld.inc
+--source ../inc/audit_tables_cleanup.inc

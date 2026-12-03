@@ -40,6 +40,38 @@
 namespace {
 const std::string kRotationTimeFormat{"%Y%m%dT%H%M%S"};
 
+/**
+ * @brief Check if a file is named as the not rotated log file.
+ *
+ * The log file is named as audit_log_filter.file, followed by .gz when it is
+ * compressed and by .<key id>.enc when it is encrypted. The key ID is the
+ * timestamp and the sequence number of the encryption options. The log
+ * settings may have changed since the file was written, so the name is taken
+ * with any of these suffixes. Every other file that only starts with the same
+ * name is not the log file, such as a copy with one more extension.
+ *
+ * @param file_name Name of the file
+ * @param log_file_name Value of audit_log_filter.file
+ * @param[out] has_key_id true in case the name has a key ID, the file has to
+ *                        be an encrypted one then
+ * @return true in case the file is named as the not rotated log file
+ */
+bool is_not_rotated_log_file_name(const std::string &file_name,
+                                  const std::string &log_file_name,
+                                  bool &has_key_id) noexcept {
+  static const std::regex suffixes_regex{R"((\.gz)?(\.\d{8}T\d{6}-\d+\.enc)?)"};
+  std::smatch suffixes;
+
+  if (file_name.compare(0, log_file_name.length(), log_file_name) != 0 ||
+      !std::regex_match(file_name.cbegin() + log_file_name.length(),
+                        file_name.cend(), suffixes, suffixes_regex)) {
+    return false;
+  }
+
+  has_key_id = suffixes[2].matched;
+  return true;
+}
+
 bool is_regular_file(const std::filesystem::directory_entry &entry) noexcept {
   std::error_code ec;
   return entry.is_regular_file(ec) && !ec;
@@ -498,11 +530,13 @@ bool FileHandle::fallback_to_buffered_io(uint64_t offset,
 
 bool FileHandle::get_not_rotated_file_path(
     const std::string &working_dir_name, const std::string &file_name,
+    const std::string &current_file_name,
     std::filesystem::path &file_path) noexcept {
   file_path.clear();
-  const auto base_file_name = FileName::from_path(file_name).get_base_name();
+  const auto log_file_name =
+      std::filesystem::path{file_name}.filename().string();
 
-  if (base_file_name.empty()) {
+  if (log_file_name.empty()) {
     return true;
   }
 
@@ -511,18 +545,38 @@ bool FileHandle::get_not_rotated_file_path(
           return true;
         }
 
-        if (entry.path().filename().string().find(base_file_name) ==
-            std::string::npos) {
-          return true;
-        }
+        const auto entry_file_name = entry.path().filename().string();
 
-        const auto parsed_file_name =
-            FileName::from_path(entry.path().filename());
-        if (parsed_file_name.get_base_name() == base_file_name &&
-            !parsed_file_name.is_rotated()) {
+        // The file that the log is written to is the one to rotate, whatever
+        // is in it: the log cannot be opened while a compressed or encrypted
+        // file has this name. It may have no header of an encrypted log when
+        // the server was stopped right after the file was created.
+        if (entry_file_name == current_file_name) {
           file_path = entry.path();
           return false;
         }
+
+        bool has_key_id = false;
+
+        if (!file_path.empty() ||
+            !is_not_rotated_log_file_name(entry_file_name, log_file_name,
+                                          has_key_id)) {
+          return true;
+        }
+
+        // A log rotated in the same second as another one has a sequence
+        // number after the rotation time. Before .enc of an earlier
+        // audit_log_filter.file that looks like a key ID, so the file also
+        // has to begin with the header of an encrypted log. A file that
+        // cannot be read is taken for one.
+        if (has_key_id &&
+            !FileName::has_encryption_header(entry.path()).value_or(true)) {
+          return true;
+        }
+
+        // Left under other compression or encryption settings. It is
+        // rotated unless the file that the log is written to exists too.
+        file_path = entry.path();
         return true;
       })) {
     return false;

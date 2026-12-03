@@ -35,6 +35,18 @@ SELECT JSON_EXTRACT(audit_log_read('{"start": {"timestamp": "2000-01-01 00:00:00
 --echo # The current log is rotated, and session B starts a read sequence,
 --echo # which reads the file list again
 connection default;
+if ($change_reader_key) {
+  --disable_query_log
+  --disable_result_log
+  --let $restore_old_name = `SELECT @@global.audit_log_filter.encryption = 'AES'`
+  if ($restore_old_name) {
+    --let $old_current = `SELECT CONCAT(@@datadir,'audit_filter.log.',SUBSTRING(KEY_ID,LENGTH('audit_log-')+1),'.enc') FROM performance_schema.keyring_keys WHERE KEY_ID LIKE 'audit_log-%' ORDER BY KEY_ID DESC LIMIT 1`
+    --copy_file $old_current $MYSQLTEST_VARDIR/tmp/queued-current.enc
+  }
+  SELECT audit_log_encryption_password_set('new_reader_key');
+  --enable_result_log
+  --enable_query_log
+}
 --replace_column 1 <file_name>
 SELECT audit_log_rotate();
 INSERT INTO t1 VALUES (7);
@@ -45,9 +57,17 @@ disconnect conn_b;
 
 --echo # Session A fails, events 4-6 are in the rotated log
 connection conn_a;
+# Keep the old pathname readable so the generation check alone rejects it.
+if ($restore_old_name) {
+  --copy_file $MYSQLTEST_VARDIR/tmp/queued-current.enc $old_current
+}
 --error ER_UDF_ERROR
 SELECT audit_log_read('{"max_array_length": 10}');
 
+if ($restore_old_name) {
+  --remove_file $old_current
+  --remove_file $MYSQLTEST_VARDIR/tmp/queued-current.enc
+}
 --echo # Without another read sequence in between, it fails the same way
 SELECT JSON_EXTRACT(audit_log_read('{"start": {"timestamp": "2000-01-01 00:00:00"}, "max_array_length": 1}'), '$[*].table_access_data.query') AS queries;
 connection default;

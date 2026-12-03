@@ -1,5 +1,5 @@
 # PS-11078: GitHub Actions build for percona-server 9.7 on Hetzner cax* arm64,
-# plus a nightly x86_64 gcc-16 build on Hetzner cpx62 (PS-11298).
+# plus nightly x86_64 gcc-16 and clang-23 builds on Hetzner cpx62 (PS-11298).
 # Replaces the Cirrus arm64 tasks before Cirrus shuts down 2026-06-01.
 #
 # PS-11179 (2026-05-28): AWS Graviton fallback path added. Hetzner remains the
@@ -258,10 +258,17 @@ jobs:
   amd64:
     needs: dispatch
     if: github.event_name == 'workflow_dispatch' && inputs.build_type == 'RelWithDebInfo'
-    name: amd64 ${{ matrix.name }}
+    # GitHub names each leg "amd64 (<name>)" from the name vector, and the
+    # skipped job on pull requests shows as "amd64".
     strategy:
       fail-fast: false
       matrix:
+        name:
+          - gcc-16 RelWithDebInfo
+          - gcc-16 Debug
+          - gcc-16 Debug INVERTED
+          - clang-23 Debug
+          - clang-23 RelWithDebInfo
         include:
           - name: gcc-16 RelWithDebInfo
             compiler: gcc

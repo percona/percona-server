@@ -25,7 +25,7 @@ FileWriterCompressing::FileWriterCompressing(
 
 FileWriterCompressing::~FileWriterCompressing() { deflateEnd(&m_strm); }
 
-bool FileWriterCompressing::open() noexcept {
+bool FileWriterCompressing::open(const std::string &key_id) noexcept {
   m_strm.zalloc = Z_NULL;
   m_strm.zfree = Z_NULL;
   m_strm.opaque = Z_NULL;
@@ -38,7 +38,7 @@ bool FileWriterCompressing::open() noexcept {
     return false;
   }
 
-  if (!FileWriterDecoratorBase::open()) {
+  if (!FileWriterDecoratorBase::open(key_id)) {
     deflateEnd(&m_strm);
     return false;
   }

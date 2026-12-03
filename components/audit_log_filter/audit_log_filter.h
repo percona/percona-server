@@ -125,6 +125,8 @@ class AuditLogFilter {
   void on_audit_log_rotate_requested(
       log_writer::FileRotationResult *result = nullptr) noexcept;
 
+  bool set_encryption_password(const std::string &password);
+
   /**
    * @brief Handle encryption password pruning request.
    */

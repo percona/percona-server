@@ -7,4 +7,21 @@ SET SESSION DEBUG='-d,audit_log_filter_fail_next_prune_remove';
 SELECT CAST(variable_value AS UNSIGNED)<@before_size AS reflects_removal FROM performance_schema.global_status WHERE variable_name='Audit_log_filter_total_size';
 reflects_removal
 1
+SET GLOBAL audit_log_filter.max_size=0;
+# The name of a rotated log is reserved before the log is removed. When
+# the log cannot be removed, the reservation is dropped: the next log
+# rotated in that second gets the name once the file is gone.
+SET SESSION DEBUG='+d,audit_log_filter_debug_timestamp';
+SET SESSION DEBUG='+d,audit_log_filter_reset_log_bookmark';
+SET @first=audit_log_rotate();
+SET SESSION DEBUG='+d,audit_log_filter_prune_remove_failure';
+SET GLOBAL audit_log_filter.prune_seconds=1;
+SET SESSION DEBUG='-d,audit_log_filter_prune_remove_failure';
+SET GLOBAL audit_log_filter.prune_seconds=0;
+SET SESSION DEBUG='+d,audit_log_filter_reset_log_bookmark';
+SET @second=audit_log_rotate();
+SELECT @first, @first = @second AS name_is_not_reserved;
+@first	name_is_not_reserved
+audit_filter.20220809T100100.log	1
+SET SESSION DEBUG='-d,audit_log_filter_debug_timestamp';
 SET GLOBAL audit_log_filter.max_size=@saved_max;

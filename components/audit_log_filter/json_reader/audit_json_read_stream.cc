@@ -57,7 +57,7 @@ AuditJsonReadStream::AuditJsonReadStream()
       m_eof{false},
       m_error{false} {}
 
-bool AuditJsonReadStream::init() noexcept {
+bool AuditJsonReadStream::init() {
   assert(kStreamBufferSize >= 4);
   // One extra byte for the '\0' appended after the last chunk
   m_buffer = std::make_unique<Ch[]>(kStreamBufferSize + 1);
@@ -70,7 +70,7 @@ bool AuditJsonReadStream::init() noexcept {
 }
 
 bool AuditJsonReadStream::open(FileInfo *file_info,
-                               std::shared_ptr<PinnedFile> pinned) noexcept {
+                               std::shared_ptr<PinnedFile> pinned) {
   assert(m_buffer != nullptr);
 
   m_file_reader = get_file_reader(file_info, std::move(pinned));

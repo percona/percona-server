@@ -19,6 +19,9 @@
 #include "components/audit_log_filter/audit_error_log.h"
 #include "components/audit_log_filter/audit_log_reader.h"
 
+#include <cstdio>
+#include <new>
+
 #include <openssl/err.h>
 #include <openssl/evp.h>
 
@@ -47,7 +50,7 @@ FileReaderDecrypting::~FileReaderDecrypting() {
   }
 }
 
-bool FileReaderDecrypting::init() noexcept {
+bool FileReaderDecrypting::init() noexcept try {
   if (m_cipher == nullptr) {
     LogComponentErr(ERROR_LEVEL, ER_LOG_PRINTF_MSG,
                     "EVP_aes_256_cbc init failed");
@@ -71,9 +74,11 @@ bool FileReaderDecrypting::init() noexcept {
   }
 
   return FileReaderDecoratorBase::init();
+} catch (const std::bad_alloc &) {
+  return false;
 }
 
-bool FileReaderDecrypting::open(FileInfo *file_info) noexcept {
+bool FileReaderDecrypting::open(FileInfo *file_info) noexcept try {
   assert(m_key != nullptr && m_iv != nullptr && m_in_buff != nullptr);
 
   const auto *encryption_options = file_info->encryption_options.get();
@@ -152,6 +157,19 @@ bool FileReaderDecrypting::open(FileInfo *file_info) noexcept {
   auto status = FileReaderDecoratorBase::read(m_in_buff.get(), file_salt_size,
                                               &actual_file_salt_size);
 
+  m_is_rotated = !file_info->is_current;
+  m_has_no_data = false;
+  m_file_name = file_info->name;
+
+  if (status == ReadStatus::Eof && actual_file_salt_size < file_salt_size &&
+      file_info->is_current) {
+    // The log writer has not written the header to the file yet. With
+    // direct I/O it stays in the buffer of the writer until a block is
+    // full. The current log has no data to read, like an empty one.
+    m_has_no_data = true;
+    return true;
+  }
+
   if (status != ReadStatus::Ok || file_salt_size != actual_file_salt_size ||
       memcmp(m_in_buff.get() + 8, keyring_salt.data(), keyring_salt.size()) !=
           0) {
@@ -160,9 +178,10 @@ bool FileReaderDecrypting::open(FileInfo *file_info) noexcept {
     return false;
   }
 
-  m_is_rotated = !file_info->is_current;
-
   return true;
+} catch (const std::bad_alloc &) {
+  close();
+  return false;
 }
 
 void FileReaderDecrypting::close() noexcept {
@@ -178,6 +197,11 @@ void FileReaderDecrypting::close() noexcept {
 ReadStatus FileReaderDecrypting::read(unsigned char *out_buffer,
                                       const size_t out_buffer_size,
                                       size_t *read_size) noexcept {
+  if (m_has_no_data) {
+    *read_size = 0;
+    return ReadStatus::Eof;
+  }
+
   size_t in_buff_data_size = 0;
   auto status = FileReaderDecoratorBase::read(m_in_buff.get(), m_in_buf_size,
                                               &in_buff_data_size);
@@ -207,9 +231,19 @@ ReadStatus FileReaderDecrypting::read(unsigned char *out_buffer,
 
     if (EVP_DecryptFinal(m_ctx, out_buffer + decrypted_size, &final_size) !=
         1) {
-      LogComponentErr(ERROR_LEVEL, ER_AUDIT_ENCRYPTION_DECRYPT_FINAL_ERROR,
-                      ERR_error_string(ERR_peek_error(), nullptr));
-      return ReadStatus::Error;
+      // A log which the log writer did not close, as after a crash of the
+      // server, has no final block. Return what could be decrypted, as the
+      // decompressing reader does for a log without the gzip trailer. The
+      // padding after each record keeps the records before the end complete.
+      char message[512];
+      std::snprintf(message, sizeof(message),
+                    "The encrypted audit log file %s has no valid final "
+                    "block, it was not closed by the log writer. Its records "
+                    "are read up to the last complete block",
+                    m_file_name.c_str());
+      LogComponentErr(WARNING_LEVEL, ER_LOG_PRINTF_MSG, message);
+      ERR_clear_error();
+      return status;
     }
 
     *read_size += final_size;

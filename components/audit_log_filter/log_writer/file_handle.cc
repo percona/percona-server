@@ -37,6 +37,7 @@
 #include <regex>
 #include <sstream>
 #include <string>
+#include "my_systime.h"
 
 namespace {
 const std::string kRotationTimeFormat{"%Y%m%dT%H%M%S"};
@@ -86,7 +87,7 @@ bool get_entry_file_size(const std::filesystem::directory_entry &entry,
 
 template <typename Callback>
 bool for_each_directory_entry(const std::string &working_dir_name,
-                              const Callback &callback) noexcept {
+                              const Callback &callback) noexcept try {
   std::error_code ec;
   auto it = std::filesystem::directory_iterator(working_dir_name, ec);
   const auto end = std::filesystem::directory_iterator{};
@@ -111,6 +112,8 @@ bool for_each_directory_entry(const std::string &working_dir_name,
   }
 
   return true;
+} catch (...) {
+  return false;
 }
 
 class FileHandleLockGuard {
@@ -141,6 +144,12 @@ static PSI_mutex_info mutex_list[] = {
 
 namespace audit_log_filter::log_writer {
 
+const char *FileRotationResult::reason(char *buffer,
+                                       size_t size) const noexcept {
+  return status_string.empty() ? my_strerror(buffer, size, error_code)
+                               : status_string.c_str();
+}
+
 FileHandle::~FileHandle() noexcept {
   if (m_lock_initialized) {
     mysql_mutex_destroy(&m_lock);
@@ -153,9 +162,16 @@ bool FileHandle::open_file(const std::filesystem::path &file_path,
 
   DBUG_EXECUTE_IF("audit_log_filter_file_open_failure", { return false; });
 
-  m_path = std::move(file_path);
+  std::string path_str;
+  try {
+    path_str = file_path.string();
+    m_path = file_path;
+  } catch (const std::bad_alloc &) {
+    m_path.clear();
+    errno = ENOMEM;
+    return false;
+  }
   m_flush_on_write = false;
-  const auto path_str = m_path.string();
 
 #ifdef O_DIRECT
   if (direct_io) {
@@ -316,7 +332,7 @@ uint64_t FileHandle::get_file_size() const noexcept {
   return size == MY_FILEPOS_ERROR ? 0 : static_cast<uint64_t>(size);
 }
 
-std::filesystem::path FileHandle::get_file_path() const noexcept {
+std::filesystem::path FileHandle::get_file_path() const {
   FileHandleLockGuard lock_guard{&m_lock};
   if (m_file < 0) {
     return {};
@@ -527,7 +543,7 @@ bool FileHandle::fallback_to_buffered_io(uint64_t offset,
 bool FileHandle::get_not_rotated_file_path(
     const std::string &working_dir_name, const std::string &file_name,
     const std::string &current_file_name,
-    std::filesystem::path &file_path) noexcept {
+    std::filesystem::path &file_path) noexcept try {
   file_path.clear();
   const auto log_file_name =
       std::filesystem::path{file_name}.filename().string();
@@ -579,11 +595,13 @@ bool FileHandle::get_not_rotated_file_path(
   }
 
   return true;
+} catch (...) {
+  return false;
 }
 
 bool FileHandle::get_total_log_size(const std::string &working_dir_name,
                                     const std::string &file_name,
-                                    uint64_t &total_size) noexcept {
+                                    uint64_t &total_size) noexcept try {
   total_size = 0;
   auto base_name = std::filesystem::path{file_name}.filename();
   while (base_name.has_extension()) {
@@ -615,6 +633,8 @@ bool FileHandle::get_total_log_size(const std::string &working_dir_name,
 
   total_size = size;
   return true;
+} catch (...) {
+  return false;
 }
 
 bool FileHandle::remove_file(const std::filesystem::path &path) noexcept {
@@ -622,14 +642,19 @@ bool FileHandle::remove_file(const std::filesystem::path &path) noexcept {
   return std::filesystem::remove(path, ec);
 }
 
-bool FileHandle::remove_file(const PruneFileInfo &entry) noexcept {
+bool FileHandle::remove_file(const PruneFileInfo &entry) noexcept try {
+  auto [it, inserted] = m_pruned_sequences.try_emplace(entry.rotation.label, 0);
   std::error_code ec;
-  if (!std::filesystem::remove(entry.path, ec)) return false;
-
-  auto &sequence = m_pruned_sequences[entry.rotation.label];
-  sequence = std::max(sequence, entry.rotation.seq);
+  if (DBUG_EVALUATE_IF("audit_log_filter_prune_remove_failure", true, false) ||
+      !std::filesystem::remove(entry.path, ec)) {
+    if (inserted) m_pruned_sequences.erase(it);
+    return false;
+  }
+  it->second = std::max(it->second, entry.rotation.seq);
   compact_pruned_sequences();
   return true;
+} catch (...) {
+  return false;
 }
 
 void FileHandle::compact_pruned_sequences() noexcept {
@@ -718,7 +743,9 @@ bool FileHandle::append_file_footer(const std::filesystem::path &file_path,
 }
 
 void FileHandle::rotate(const std::filesystem::path &current_file_path,
-                        FileRotationResult *result) noexcept {
+                        FileRotationResult *result) noexcept try {
+  DBUG_EXECUTE_IF("audit_log_filter_rotate_alloc_failure",
+                  { throw std::bad_alloc(); });
   std::error_code ec;
   if (!std::filesystem::exists(current_file_path, ec)) {
     result->error_code = ec.value();
@@ -751,8 +778,14 @@ void FileHandle::rotate(const std::filesystem::path &current_file_path,
     extensions_str = filename_str.substr(first_ext_pos);
   }
 
+  std::tm local_time{};
+  if (!localtime_r(&t, &local_time)) {
+    result->error_code = EOVERFLOW;
+    result->status_string.clear();
+    return;
+  }
   std::ostringstream time_field;
-  time_field << std::put_time(std::localtime(&t), kRotationTimeFormat.c_str());
+  time_field << std::put_time(&local_time, kRotationTimeFormat.c_str());
   const auto label = time_field.str();
   const auto rotation_prefix = base_file_name_str + "." + label;
   const auto reserved = m_pruned_sequences.find(label);
@@ -822,15 +855,21 @@ void FileHandle::rotate(const std::filesystem::path &current_file_path,
   result->error_code = ec.value();
 
   if (result->error_code == 0) {
-    result->status_string = new_file_name_str;
+    result->status_string = std::move(new_file_name_str);
   } else {
     result->status_string = ec.message();
   }
+} catch (const std::bad_alloc &) {
+  result->error_code = ENOMEM;
+  result->status_string.clear();
+} catch (...) {
+  result->error_code = EIO;
+  result->status_string.clear();
 }
 
 bool FileHandle::get_prune_files(const std::string &working_dir_name,
                                  const std::string &file_name,
-                                 PruneFilesList &prune_files) noexcept {
+                                 PruneFilesList &prune_files) noexcept try {
   prune_files.clear();
 
   const auto base_file_name = FileName::from_path(file_name).get_base_name();
@@ -849,6 +888,8 @@ bool FileHandle::get_prune_files(const std::string &working_dir_name,
   });
 
   if (!for_each_directory_entry(working_dir_name, [&](const auto &entry) {
+        DBUG_EXECUTE_IF("audit_log_filter_prune_list_alloc_failure",
+                        { throw std::bad_alloc(); });
         if (FileName::is_regular_file(entry) &&
             entry.path().filename().string().find(base_file_name) !=
                 std::string::npos) {
@@ -892,6 +933,8 @@ bool FileHandle::get_prune_files(const std::string &working_dir_name,
   }
 
   return true;
+} catch (...) {
+  return false;
 }
 
 bool FileHandle::get_encrypted_log_names(

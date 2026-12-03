@@ -1,0 +1,33 @@
+--source include/have_component_audit_log.inc
+--source include/have_component_keyring_file.inc
+--source suite/component_keyring_file/inc/setup_component.inc
+--source ../inc/audit_tables_init.inc
+--source ../inc/audit_comp_install.inc
+--let $dir = `SELECT @@datadir`
+--let $archive = `SELECT audit_log_rotate()`
+# Restore a genuine encrypted archive whose named key is unavailable.
+--let $missing = audit_filter.20000101T010000.log.20000101T010000-777.enc
+--move_file $dir/$archive $dir/$missing
+--source ../inc/audit_comp_uninstall.inc
+--source ../inc/audit_comp_install.inc
+--disable_query_log
+--disable_result_log
+CALL mtr.add_suppression("No data found for key 'audit_log-20000101T010000-777'");
+SET @bookmark = audit_log_read_bookmark();
+SET @events = audit_log_read(@bookmark);
+if (`SELECT JSON_EXTRACT(@bookmark,'$.id') IS NULL OR NOT (JSON_EXTRACT(@events,'$[0].id') <=> JSON_EXTRACT(@bookmark,'$.id')) OR NOT (JSON_EXTRACT(@events,'$[0].timestamp') <=> JSON_EXTRACT(@bookmark,'$.timestamp'))`) {
+  --die Failed to read the latest bookmark with an unavailable earlier key
+}
+SELECT audit_log_read('null');
+--error ER_UDF_ERROR
+SELECT audit_log_read('{"start":{"timestamp":"1999-01-01 00:00:00"}}');
+--move_file $dir/$missing $dir/$archive
+SET @restored = audit_log_read('{"start":{"timestamp":"1999-01-01 00:00:00"}}');
+if (`SELECT COALESCE(JSON_LENGTH(JSON_EXTRACT(@restored,'$[*].timestamp')),0) < 2`) {
+  --die Restoring the archive did not restore the full read
+}
+SELECT audit_log_read('null');
+--source ../inc/audit_comp_uninstall.inc
+--remove_files_wildcard $dir audit_filter*
+--source ../inc/audit_tables_cleanup.inc
+--source suite/component_keyring_file/inc/teardown_component.inc

@@ -1187,19 +1187,20 @@ char *AuditUdf::audit_log_rotate_udf(AuditUdf *udf [[maybe_unused]],
                                      char *result, unsigned long *length,
                                      unsigned char *is_null,
                                      unsigned char *error) noexcept {
-  auto rotation_result = std::make_unique<log_writer::FileRotationResult>();
+  log_writer::FileRotationResult rotation_result{};
 
   get_audit_log_filter_instance()->on_audit_log_rotate_requested(
-      rotation_result.get());
+      &rotation_result);
 
-  if (rotation_result->error_code == 0) {
+  if (rotation_result.error_code == 0) {
     std::snprintf(result, MYSQL_ERRMSG_SIZE, "%s",
-                  rotation_result->status_string.c_str());
+                  rotation_result.status_string.c_str());
   } else {
-    LogComponentErr(ERROR_LEVEL, ER_AUDIT_LOG_ROTATE_UDF_FAIL,
-                    rotation_result->status_string.c_str());
+    char message[MYSQL_ERRMSG_SIZE];
+    const char *reason = rotation_result.reason(message, sizeof(message));
+    LogComponentErr(ERROR_LEVEL, ER_AUDIT_LOG_ROTATE_UDF_FAIL, reason);
     std::snprintf(result, MYSQL_ERRMSG_SIZE, "ERROR: Log rotation failed: '%s'",
-                  rotation_result->status_string.c_str());
+                  reason);
   }
 
   *is_null = 0;
@@ -1380,7 +1381,8 @@ char *AuditUdf::audit_log_encryption_password_set_udf(
   *is_null = 0;
   *error = 0;
 
-  if (!audit_keyring::set_encryption_options(udf_args->args[0])) {
+  if (!get_audit_log_filter_instance()->set_encryption_password(
+          udf_args->args[0])) {
     my_error(ER_UDF_ERROR, MYF(0), "audit_log_encryption_password_set_udf",
              "ERROR: Could not set password");
     *error = 1;
@@ -1396,7 +1398,9 @@ char *AuditUdf::audit_log_encryption_password_set_udf(
     // The password is stored and is used for the next log. When the
     // previous log could not be renamed, that log is open already, and a
     // later rotation renames the file left behind.
-    const char *reason = rotation_result.status_string.c_str();
+    char reason_buffer[MYSQL_ERRMSG_SIZE];
+    const char *reason =
+        rotation_result.reason(reason_buffer, sizeof(reason_buffer));
     LogComponentErr(ERROR_LEVEL, ER_AUDIT_LOG_ROTATE_UDF_FAIL, reason);
     char message[MYSQL_ERRMSG_SIZE];
     std::snprintf(message, sizeof(message),

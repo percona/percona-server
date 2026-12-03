@@ -63,7 +63,9 @@ struct AuditLogReaderContext {
   std::unique_ptr<rapidjson::Reader> reader;
   // Shared with AuditLogReader, which may drop a file that was removed from
   // disk while the session still refers to it
+  // A null entry marks a rotation that could not be indexed.
   std::deque<std::shared_ptr<FileInfo>> files_to_read;
+  bool skipped_unreadable{false};
   bool exact_bookmark{false};
   // Position of the most likely starting file for an exact bookmark.
   size_t bookmark_hint{0};
@@ -130,7 +132,7 @@ class AuditLogReader {
   void close_reader_session(AuditLogReaderContext *reader_context) noexcept;
 
  private:
-  void set_files_to_read_list(AuditLogReaderContext *reader_context) noexcept;
+  void set_files_to_read_list(AuditLogReaderContext *reader_context);
 
   // Starts a read sequence on the loaded list of log files, with the
   // descriptor of the current log which belongs to the list. The caller

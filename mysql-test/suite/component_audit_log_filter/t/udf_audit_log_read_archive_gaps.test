@@ -1,0 +1,58 @@
+--source include/have_component_audit_log.inc
+--source ../inc/audit_tables_init.inc
+--let $dir = `SELECT @@datadir`
+--remove_files_wildcard $dir audit_filter*
+--write_file $dir/audit_filter.20200101T010000.log
+[{"timestamp":"2020-01-01 01:00:00","id":1,"marker":"a"},{"timestamp":"2020-01-01 01:00:00","id":2,"marker":"b"}]
+EOF
+--write_file $dir/audit_filter.20200102T010000.log
+[{"timestamp":"2020-01-02 01:00:00","id":3
+EOF
+--write_file $dir/audit_filter.20200102T010000.other
+[{"timestamp":"2020-01-02 02:00:00","id":4,"marker":"peer"}]
+EOF
+--write_file $dir/audit_filter.20200103T010000.log
+[{"timestamp":"2020-01-03 01:00:00","id":5,"marker":"e"}]
+EOF
+--source ../inc/audit_comp_install.inc
+--disable_query_log
+--disable_result_log
+SET @before_gap='{"timestamp":"2020-01-01 01:00:00","id":2}';
+SET @same_rotation='{"timestamp":"2020-01-02 02:00:00","id":4}';
+SET @after_gap='{"timestamp":"2020-01-03 01:00:00","id":5}';
+# A match before the gap requires continuing through the damaged archive.
+--error ER_UDF_ERROR
+SELECT audit_log_read(@before_gap);
+# The missing first timestamp also makes the peer's position ambiguous.
+--error ER_UDF_ERROR
+SELECT audit_log_read(@same_rotation);
+--enable_result_log
+SELECT JSON_EXTRACT(audit_log_read(@after_gap),'$[*].marker') AS after_gap;
+--let $closed = `SELECT audit_log_read('null')`
+# A read by time which starts after the rotation of the damaged archive does
+# not need it: its records were written before it was rotated.
+SELECT JSON_EXTRACT(audit_log_read('{"start":{"timestamp":"2020-01-03 00:00:00"}}'),'$[*].marker') AS time_after_gap;
+--let $closed = `SELECT audit_log_read('null')`
+SELECT JSON_EXTRACT(audit_log_read('{"start":{"timestamp":"2020-01-02 01:00:01"}}'),'$[*].marker') AS time_after_rotation;
+--let $closed = `SELECT audit_log_read('null')`
+# A read by time from the second of the rotation, or from before it, does.
+--error ER_UDF_ERROR
+SELECT audit_log_read('{"start":{"timestamp":"2020-01-02 01:00:00"}}');
+--error ER_UDF_ERROR
+SELECT audit_log_read('{"start":{"timestamp":"2020-01-01 00:00:00"}}');
+# Move only the healthy peer to a distinct rotation. Its exact bookmark now
+# proves that the still-damaged file is outside the requested range.
+--move_file $dir/audit_filter.20200102T010000.other $dir/audit_filter.20200102T010001.other
+SELECT JSON_EXTRACT(audit_log_read(@same_rotation),'$[*].marker') AS distinct_rotation;
+--let $closed = `SELECT audit_log_read('null')`
+--move_file $dir/audit_filter.20200102T010001.other $dir/audit_filter.20200102T010000.other
+--remove_file $dir/audit_filter.20200102T010000.log
+--write_file $dir/audit_filter.20200102T010000.log
+[{"timestamp":"2020-01-02 01:00:00","id":3,"marker":"restored"}]
+EOF
+SELECT JSON_EXTRACT(audit_log_read(@before_gap),'$[*].marker') AS after_repair;
+SELECT JSON_EXTRACT(audit_log_read(@same_rotation),'$[*].marker') AS from_peer;
+--let $closed = `SELECT audit_log_read('null')`
+--source ../inc/audit_comp_uninstall.inc
+--remove_files_wildcard $dir audit_filter*
+--source ../inc/audit_tables_cleanup.inc

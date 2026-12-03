@@ -25,7 +25,7 @@ namespace audit_log_filter::log_writer {
 
 FileName FileName::from_path(std::filesystem::path filename,
                              const std::string &log_file_name,
-                             const bool may_be_encrypted) noexcept {
+                             const bool may_be_encrypted) {
   LogFileTimestamp timestamp;
   try {
     // From the whole name: LogFileTimestamp knows the suffixes removed below

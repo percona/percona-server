@@ -1093,9 +1093,17 @@ void AuditLogFilter::on_audit_log_rotate_requested(
   }
 }
 
+bool AuditLogFilter::set_encryption_password(const std::string &password) {
+  // A file open uses the active ID for both the pathname and the cipher.
+  // Keep the key stable from the start of the open until its header is written.
+  auto lock = m_log_writer->lock_file_snapshot();
+  return audit_keyring::set_encryption_options(password);
+}
+
 void AuditLogFilter::on_encryption_password_prune_requested() noexcept try {
   if (m_is_active && SysVars::get_password_history_keep_days() > 0 &&
       audit_keyring::check_keyring_initialized()) {
+    auto lock = m_log_writer->lock_file_snapshot();
     std::vector<std::string> log_names;
     if (log_writer::FileHandle::get_encrypted_log_names(SysVars::get_file_dir(),
                                                         log_names)) {

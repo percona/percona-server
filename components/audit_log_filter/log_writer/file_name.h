@@ -57,7 +57,7 @@ class FileName {
    */
   static FileName from_path(std::filesystem::path filename,
                             const std::string &log_file_name = {},
-                            bool may_be_encrypted = true) noexcept;
+                            bool may_be_encrypted = true);
 
   /**
    * @brief Check if a file begins with the header of an encrypted log.

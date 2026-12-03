@@ -41,6 +41,7 @@
 
 #include <syslog.h>
 #include <atomic>
+#include <cstdio>
 #include <filesystem>
 #include <iomanip>
 #include <mutex>
@@ -102,6 +103,7 @@ bool has_system_variables_privilege(MYSQL_THD thd) {
  */
 std::atomic<uint64_t> record_id{0};
 LogBookmark log_bookmark;
+std::mutex encryption_options_id_mutex;
 std::string encryption_options_id;
 bool log_encryption_enabled{false};
 comp_registry_srv_container_t comp_registry_srv;
@@ -1561,12 +1563,16 @@ void SysVars::init_record_id(uint64_t initial_record_id) noexcept {
   record_id.store(initial_record_id);
 }
 
-void SysVars::set_encryption_options_id(
-    const std::string &options_id) noexcept {
-  encryption_options_id = options_id;
+void SysVars::set_encryption_options_id(std::string options_id) noexcept {
+  std::lock_guard lock(encryption_options_id_mutex);
+  encryption_options_id = std::move(options_id);
 }
 
-std::string SysVars::get_encryption_options_id() noexcept {
+std::string SysVars::get_encryption_options_id() {
+  DBUG_EXECUTE_IF("audit_log_filter_trace_active_key_read", {
+    std::fprintf(stderr, "Audit active encryption key read\n");
+  });
+  std::lock_guard lock(encryption_options_id_mutex);
   return encryption_options_id;
 }
 

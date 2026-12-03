@@ -1,8 +1,8 @@
 # ==== Purpose ====
 #
-# Check that a failed reopen of the log file on rotation closes the log
-# instead of using the closed writers, and that the next rotation opens it
-# again. The log format has to be JSON.
+# Check that a failed reopen of the log file on rotation closes the log, and
+# that a rotation or, after a delay, an event opens it again. The log format
+# has to be JSON.
 #
 # ==== Usage ====
 #
@@ -21,9 +21,10 @@
 --source ../inc/audit_comp_install.inc
 
 call mtr.add_suppression("Component audit_log_filter reported: 'Failed to fetch options for id");
-call mtr.add_suppression("Component audit_log_filter reported: 'Failed to open audit log file after rotation");
+call mtr.add_suppression("Component audit_log_filter reported: 'Failed to open audit log file, events are not logged");
 call mtr.add_suppression("Component audit_log_filter reported: 'Log rotation failed");
 call mtr.add_suppression("Component audit_log_filter reported: 'Failed to rotate audit filter log");
+call mtr.add_suppression("Component audit_log_filter reported: 'Cannot append to the compressed or encrypted audit log file");
 
 SELECT audit_log_filter_set_filter('log_all', '{"filter": {"log": true}}');
 SELECT audit_log_filter_set_user('%', 'log_all');
@@ -39,7 +40,7 @@ SET GLOBAL DEBUG = '+d,audit_log_filter_file_open_failure';
 SELECT audit_log_rotate();
 --echo # A rotation while the file still cannot be created does not rotate
 SELECT audit_log_rotate();
-SET GLOBAL DEBUG = '-d,audit_log_filter_file_open_failure';
+--let $reopen_failure = audit_log_filter_file_open_failure
 --let $reopen_failure_step = 1
 --source log_rotate_reopen_failure_step.inc
 
@@ -48,7 +49,7 @@ SET GLOBAL DEBUG = '-d,audit_log_filter_file_open_failure';
 --echo # writers above it release their state
 SET GLOBAL DEBUG = '+d,audit_log_filter_file_writer_open_failure';
 SELECT audit_log_rotate();
-SET GLOBAL DEBUG = '-d,audit_log_filter_file_writer_open_failure';
+--let $reopen_failure = audit_log_filter_file_writer_open_failure
 --let $reopen_failure_step = 2
 --source log_rotate_reopen_failure_step.inc
 
@@ -63,9 +64,6 @@ if (`SELECT @@global.audit_log_filter.encryption = 'AES'`) {
 --eval SET GLOBAL DEBUG = '+d,$reopen_failure'
 --enable_query_log
 SELECT audit_log_rotate();
---disable_query_log
---eval SET GLOBAL DEBUG = '-d,$reopen_failure'
---enable_query_log
 --let $reopen_failure_step = 3
 --source log_rotate_reopen_failure_step.inc
 
@@ -74,17 +72,18 @@ SELECT audit_log_rotate();
 --echo # opened: the file keeps its footer and the next rotation renames it
 SET GLOBAL DEBUG = '+d,audit_log_filter_rotate_rename_failure,audit_log_filter_file_writer_open_failure';
 SELECT audit_log_rotate();
-SET GLOBAL DEBUG = '-d,audit_log_filter_rotate_rename_failure,audit_log_filter_file_writer_open_failure';
+--let $reopen_failure = audit_log_filter_rotate_rename_failure,audit_log_filter_file_writer_open_failure
 --let $reopen_failure_file_left = 1
 --let $reopen_failure_step = 4
 --source log_rotate_reopen_failure_step.inc
 
 --echo #
---echo # 5. The log file cannot be renamed and then not opened
+--echo # 5. The log file cannot be renamed and then not opened: the event that
+--echo # opens the log renames the file first
 SET GLOBAL DEBUG = '+d,audit_log_filter_rotate_rename_failure,audit_log_filter_file_open_failure';
 SELECT audit_log_rotate();
-SET GLOBAL DEBUG = '-d,audit_log_filter_rotate_rename_failure,audit_log_filter_file_open_failure';
---let $reopen_failure_file_left = 1
+--let $reopen_failure = audit_log_filter_rotate_rename_failure,audit_log_filter_file_open_failure
+--let $reopen_failure_by_event = 1
 --let $reopen_failure_step = 5
 --source log_rotate_reopen_failure_step.inc
 
@@ -108,7 +107,8 @@ while ($i) {
 --let $wait_condition = SELECT VARIABLE_VALUE = 0 FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Audit_log_filter_current_size'
 --source include/wait_condition.inc
 SET GLOBAL audit_log_filter.rotate_on_size = 0;
-SET GLOBAL DEBUG = '-d,audit_log_filter_file_writer_open_failure';
+--let $reopen_failure = audit_log_filter_file_writer_open_failure
+--let $reopen_failure_by_event = 1
 --let $reopen_failure_step = 6
 --source log_rotate_reopen_failure_step.inc
 
@@ -131,9 +131,21 @@ SELECT 7 AS written_step;
 --remove_file $datadir/audit_filter.log.bak
 
 --echo #
+--echo # 8. The log file cannot be renamed. A plain log goes on in that file. A
+--echo # compressed or encrypted file is finished when it is closed, so the log
+--echo # stays closed until the file is renamed, here by the event that opens it.
+SET GLOBAL DEBUG = '+d,audit_log_filter_rotate_rename_failure';
+SELECT audit_log_rotate();
+SET GLOBAL DEBUG = '-d,audit_log_filter_rotate_rename_failure';
+--let $wait_timeout = 120
+--let $wait_condition = SELECT VARIABLE_VALUE > 0 FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Audit_log_filter_current_size'
+--source include/wait_condition.inc
+SELECT 8 AS written_step;
+
+--echo #
 --echo # The events written after the log was opened again can be read from the
 --echo # logs, the events lost while it was closed are not there
---let $reopen_failure_steps = 7
+--let $reopen_failure_steps = 8
 --source log_rotate_reopen_failure_read.inc
 
 --echo #

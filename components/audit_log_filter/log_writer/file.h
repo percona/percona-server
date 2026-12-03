@@ -19,6 +19,7 @@
 #include "base.h"
 #include "file_handle.h"
 
+#include <chrono>
 #include <filesystem>
 #include <mutex>
 #include <string>
@@ -84,11 +85,23 @@ class LogWriter<AuditLogHandlerType::File> : public LogWriterBase {
   /**
    * @brief Check if the log file is open, called with m_write_mutex held.
    *        The file stays closed after a failed reopen on rotation until a
-   *        later rotation opens it.
+   *        later rotation or @ref try_reopen opens it.
    *
    * @return true in case the log file is open, false otherwise
    */
   [[nodiscard]] bool is_opened() const noexcept override;
+
+  /**
+   * @brief Open the log file again after a failed reopen on rotation, called
+   *        with m_write_mutex held before a record is written. An attempt is
+   *        made only when the delay since the last failed one has passed. The
+   *        delay doubles with every failed attempt, so a log that cannot be
+   *        opened for long does not slow down every event and does not flood
+   *        the error log.
+   *
+   * @return true in case the log file is open now, false otherwise
+   */
+  [[nodiscard]] bool try_reopen() noexcept override;
 
  private:
   /**
@@ -162,6 +175,11 @@ class LogWriter<AuditLogHandlerType::File> : public LogWriterBase {
   /// Log file that the last rotation closed and could not rename, empty if
   /// there is none
   std::filesystem::path m_not_rotated_file_path;
+  /// Delay of the next reopen attempt after the last failed one, zero when
+  /// the last open succeeded
+  std::chrono::seconds m_reopen_delay{0};
+  /// Earliest time of the next reopen attempt made by @ref try_reopen
+  std::chrono::steady_clock::time_point m_next_reopen_time{};
   bool m_sync_on_write;
   FileWriterPtr m_file_writer{};
   FileHandle m_file_handle;

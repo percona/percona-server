@@ -1,0 +1,41 @@
+--echo #
+--echo # PS-11934: with audit_log_filter.encryption=AES and no keyring the log is
+--echo # not encrypted and has no padding of an encrypted log. When the file is
+--echo # opened again after a failed rename, the next events go on in its JSON
+--echo # array.
+--echo #
+
+--source include/have_component_audit_log.inc
+--source include/have_debug.inc
+--source ../inc/audit_tables_init.inc
+--source ../inc/audit_comp_install.inc
+
+call mtr.add_suppression("Component audit_log_filter reported: 'Log rotation failed");
+call mtr.add_suppression("Component audit_log_filter reported: 'Failed to rotate audit filter log");
+
+SELECT @@global.audit_log_filter.encryption;
+SELECT audit_log_filter_set_filter('log_all', '{"filter": {"log": true}}');
+SELECT audit_log_filter_set_user('%', 'log_all');
+--source clean_all_audit_logs.inc
+
+--echo #
+--echo # The log file cannot be renamed, the log goes on in that file
+SELECT 1 AS written_step;
+SET GLOBAL DEBUG = '+d,audit_log_filter_rotate_rename_failure';
+SELECT audit_log_rotate();
+SET GLOBAL DEBUG = '-d,audit_log_filter_rotate_rename_failure';
+SELECT 2 AS written_step;
+
+--echo #
+--echo # The rotated log is a complete JSON document with both events
+SELECT audit_log_rotate() <> '' AS is_file_rotated;
+--source log_rotate_reopen_failure_files.inc
+--let $reopen_failure_steps = 2
+--source log_rotate_reopen_failure_read.inc
+
+--echo #
+--echo # Cleanup
+--source ../inc/audit_comp_uninstall.inc
+--let $datadir = `SELECT @@global.datadir`
+--remove_files_wildcard $datadir audit_filter.*
+--source ../inc/audit_tables_cleanup.inc

@@ -91,8 +91,8 @@ class LogWriterBase {
    * @param record Audit record represented as an instance of
    *               @ref AuditRecordVariant
    * @return false if the log is not open, for example after a failed reopen
-   *         on rotation. Nothing is written in that case, and the caller
-   *         counts the event as lost.
+   *         on rotation, and cannot be opened now. Nothing is written in that
+   *         case, and the caller counts the event as lost.
    * @throw std::exception if the record cannot be formatted, for example
    *        when memory cannot be allocated. Nothing is written in that case,
    *        and the caller counts the event as lost.
@@ -152,6 +152,14 @@ class LogWriterBase {
    * @return true in case records can be written, false otherwise
    */
   [[nodiscard]] virtual bool is_opened() const noexcept { return true; }
+
+  /**
+   * @brief Try to open a log that is not open, called with m_write_mutex
+   *        held before a record is written.
+   *
+   * @return true in case the log is open now, false otherwise
+   */
+  [[nodiscard]] virtual bool try_reopen() noexcept { return false; }
 
   /**
    * @brief Mutex serializing record formatting with writer state changes.

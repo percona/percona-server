@@ -767,6 +767,33 @@ void FileHandle::rotate(const std::filesystem::path &current_file_path,
     advance_sequence = true;
     seq = std::max(seq, m_compacted_sequence);
   }
+  // A change of compression, of the encryption key or of the extensions of
+  // audit_log_filter.file changes the pathname but belongs to the same
+  // sequence of rotations: audit_log_read() reads all these logs in the
+  // order of their rotation times and sequence numbers.
+  const auto &configured = SysVars::get_file_name();
+  std::filesystem::directory_iterator it(current_file_path.parent_path(), ec);
+  for (; !ec && it != std::filesystem::directory_iterator{}; it.increment(ec)) {
+    const auto name = it->path().filename().string();
+    if (!name.starts_with(rotation_prefix)) continue;
+    // Only a regular file is a log, and only one is opened below
+    std::error_code type_ec;
+    if (!it->is_regular_file(type_ec) || type_ec) continue;
+    // A rotation time with a sequence number before .enc looks like a key
+    // ID, the data tells if the file is encrypted
+    const LogFileTimestamp rotation{
+        name, configured,
+        FileName::has_encryption_header(it->path()).value_or(true)};
+    if (rotation.timestamp && rotation.is_log_file) {
+      seq = std::max(seq, rotation.seq);
+      advance_sequence = true;
+    }
+  }
+  if (ec) {
+    result->error_code = ec.value();
+    result->status_string = ec.message();
+    return;
+  }
   auto new_file_path = current_file_path;
   std::string new_file_name_str;
   do {
@@ -872,23 +899,16 @@ bool FileHandle::get_prune_files(const std::string &working_dir_name,
   return true;
 }
 
-bool FileHandle::get_log_names_list(
-    const std::string &working_dir_name, const std::string &file_name,
+bool FileHandle::get_encrypted_log_names(
+    const std::string &working_dir_name,
     std::vector<std::string> &log_names) noexcept {
   log_names.clear();
-
-  auto base_file_name =
-      std::filesystem::path{file_name}.replace_extension().string();
-
-  if (base_file_name.empty()) {
-    return true;
-  }
 
   if (!for_each_directory_entry(working_dir_name, [&](const auto &entry) {
         const auto name = entry.path().filename().string();
 
-        if (is_regular_file(entry) &&
-            name.find(base_file_name) != std::string::npos) {
+        if (name.ends_with(".enc") && is_regular_file(entry) &&
+            FileName::has_encryption_header(entry.path()).value_or(true)) {
           log_names.push_back(name);
         }
         return true;

@@ -1,0 +1,23 @@
+--source include/have_component_audit_log.inc
+--source include/have_debug.inc
+--source ../inc/audit_tables_init.inc
+--source ../inc/audit_comp_install.inc
+--let $audit_dir = `SELECT @@global.datadir`
+--write_file $audit_dir/audit_filter.20200101T000000.log
+[{"timestamp":"2020-01-01 00:00:00","id":0,"marker":"configured"}]
+EOF
+--write_file $audit_dir/old_audit_filter.20200102T000000.log
+[{"timestamp":"2020-01-01 00:00:00","id":0,"marker":"different_family"}]
+EOF
+SELECT JSON_EXTRACT(audit_log_read('{"start":{"timestamp":"2000-01-01 00:00:00"}}'),'$[*].marker') AS returned_markers;
+SELECT audit_log_read('null');
+SET @saved_max=@@global.audit_log_filter.max_size;
+SET GLOBAL audit_log_filter.prune_seconds=1;
+--file_exists $audit_dir/old_audit_filter.20200102T000000.log
+--error 1
+--file_exists $audit_dir/audit_filter.20200101T000000.log
+SET GLOBAL audit_log_filter.prune_seconds=0;
+SET GLOBAL audit_log_filter.max_size=@saved_max;
+--remove_file $audit_dir/old_audit_filter.20200102T000000.log
+--source ../inc/audit_comp_uninstall.inc
+--source ../inc/audit_tables_cleanup.inc

@@ -1,0 +1,72 @@
+--echo #
+--echo # PS-11934: logs rotated in the same second before and after a change of
+--echo # audit_log_filter.file get different sequence numbers, and
+--echo # audit_log_read() returns their records in the order they were written
+--echo #
+
+--source include/have_component_audit_log.inc
+--source include/have_debug.inc
+--source ../inc/audit_tables_init.inc
+--source ../inc/audit_comp_install.inc
+
+CREATE TABLE t1 (c1 INT);
+
+SELECT audit_log_filter_set_filter('log_inserts', '{"filter": {"class": {"name": "table_access", "event": {"name": "insert", "log": true}}}}');
+SELECT audit_log_filter_set_user('%', 'log_inserts');
+
+--source clean_all_audit_logs.inc
+
+--let $log_dir = `SELECT @@global.datadir`
+SELECT @@global.audit_log_filter.file;
+
+--echo # A directory with the name of a rotated log does not take part in the
+--echo # numbering
+--mkdir $log_dir/audit_filter.20220809T100100-9.zzz
+
+INSERT INTO t1 VALUES (1);
+SET SESSION DEBUG = '+d,audit_log_filter_debug_timestamp';
+SELECT audit_log_rotate();
+SET SESSION DEBUG = '-d,audit_log_filter_debug_timestamp';
+--rmdir $log_dir/audit_filter.20220809T100100-9.zzz
+
+--echo #
+--echo # The debug rotation time is the same after a restart
+--let $restart_parameters = restart: --loose-audit_log_filter.file=audit_filter.log
+--source include/restart_mysqld.inc
+SELECT @@global.audit_log_filter.file;
+
+INSERT INTO t1 VALUES (2);
+SET SESSION DEBUG = '+d,audit_log_filter_debug_timestamp';
+SELECT audit_log_rotate();
+SET SESSION DEBUG = '-d,audit_log_filter_debug_timestamp';
+INSERT INTO t1 VALUES (3);
+
+SELECT JSON_EXTRACT(audit_log_read('{"start": {"timestamp": "2000-01-01 00:00:00"}}'), '$[*].table_access_data.query') AS queries;
+SELECT audit_log_read('null');
+
+--echo #
+--echo # Two logs which have the rotation time and the sequence number in
+--echo # common are read in the order of their first records
+--write_file $log_dir/audit_filter.20220809T100200.log
+[
+{"timestamp": "2022-08-09 10:01:59", "id": 0, "marker": "second"}
+]
+EOF
+--write_file $log_dir/audit_filter.20220809T100200.zzz
+[
+{"timestamp": "2022-08-09 10:01:58", "id": 0, "marker": "first"}
+]
+EOF
+SELECT audit_log_rotate() IS NOT NULL AS rotated;
+SELECT JSON_EXTRACT(audit_log_read('{"start": {"timestamp": "2000-01-01 00:00:00"}}'), '$[*].marker') AS markers;
+SELECT audit_log_read('null');
+
+--echo #
+--echo # Cleanup
+DROP TABLE t1;
+
+--source ../inc/audit_comp_uninstall.inc
+--remove_files_wildcard $log_dir audit_filter.*
+--source ../inc/audit_tables_cleanup.inc
+--let $restart_parameters = restart:
+--source include/restart_mysqld.inc

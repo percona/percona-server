@@ -34,8 +34,9 @@ SELECT @@global.audit_log_filter.file;
 --echo # Uninstall renames the log file
 --source ../inc/audit_comp_uninstall.inc
 # The files are sorted before their timestamps are replaced, so the two
-# rotated logs are listed one by one
---replace_regex /\d{8}T\d{6}/<timestamp>/
+# rotated logs are listed one by one. A log rotated in the same second as the
+# compressed one gets a sequence number.
+--replace_regex /\d{8}T\d{6}(-1)?/<timestamp>/
 --list_files $datadir audit_filter.*.log
 --replace_regex /\d{8}T\d{6}/<timestamp>/
 --list_files $datadir audit_filter.*.log.gz

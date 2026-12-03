@@ -320,7 +320,8 @@ bool AuditLogReader::init(AuditLogReaderContext *const session) noexcept {
       const bool has_timestamp = !info->first_timestamp.empty();
       DBUG_EXECUTE_IF("audit_log_filter_fail_current_insert",
                       { return false; });
-      m_timestamp_to_file_map[LogFileTimestamp{}] = std::move(info);
+      m_timestamp_to_file_map[{LogFileTimestamp{}, std::string{},
+                               current_name}] = std::move(info);
       m_current_log_has_timestamp = has_timestamp;
       m_current_log_empty = current_log.empty;
     }
@@ -342,17 +343,18 @@ bool AuditLogReader::init(AuditLogReaderContext *const session) noexcept {
   const bool syslog =
       SysVars::get_handler_type() == AuditLogHandlerType::Syslog;
   bool current_ready = syslog;
-  auto stem = std::filesystem::path{SysVars::get_file_name()};
-  while (stem.has_extension()) stem.replace_extension();
+  const auto &configured = SysVars::get_file_name();
+  // The base name, which the name of every log file begins with
+  const auto base = configured.substr(0, configured.find('.'));
   for (const auto &name : names) {
-    if (name.find(stem) == std::string::npos) continue;
+    if (!name.starts_with(base)) continue;
     // The file which the log writer has open has no rotation time, whatever
     // is in its name
     const bool open = name == current_name;
     const auto cached = open ? m_archives.end() : m_archives.find(name);
     LogFileTimestamp rotation;
     if (!open) {
-      rotation = LogFileTimestamp{name, SysVars::get_file_name(),
+      rotation = LogFileTimestamp{name, configured,
                                   cached != m_archives.end()
                                       ? cached->second->is_encrypted
                                       : is_encrypted_log(name, false)};
@@ -390,7 +392,10 @@ bool AuditLogReader::init(AuditLogReaderContext *const session) noexcept {
         m_archives.emplace(name, info);
       }
     }
-    files.emplace(rotation, std::move(info));
+    files.emplace(
+        std::make_tuple(rotation,
+                        current ? std::string{} : info->first_timestamp, name),
+        std::move(info));
   }
   m_timestamp_to_file_map.swap(files);
   m_current_log_empty = current_log.empty;

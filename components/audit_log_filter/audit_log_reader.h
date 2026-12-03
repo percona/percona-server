@@ -29,6 +29,7 @@
 #include <mutex>
 #include <shared_mutex>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -138,7 +139,11 @@ class AuditLogReader {
 
  private:
   const log_writer::LogWriterBase &m_writer;
-  std::map<LogFileTimestamp, std::shared_ptr<FileInfo>> m_timestamp_to_file_map;
+  // Ordered by the rotation time with its sequence number. Logs which have
+  // these in common are ordered by their first record, then by name.
+  std::map<std::tuple<LogFileTimestamp, std::string, std::string>,
+           std::shared_ptr<FileInfo>>
+      m_timestamp_to_file_map;
   // Immutable archives stay cached even if a concurrent rotation invalidates
   // the directory snapshot. Only complete entries with a known first timestamp
   // are cached.

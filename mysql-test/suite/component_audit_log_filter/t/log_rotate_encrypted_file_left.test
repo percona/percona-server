@@ -1,0 +1,67 @@
+--echo #
+--echo # PS-11934: on component install and uninstall the file that the log is
+--echo # written to is rotated, also when it is an encrypted log without the
+--echo # header of one and when another log file is left
+--echo #
+
+--source include/have_component_audit_log.inc
+--source include/have_component_keyring_file.inc
+--source suite/component_keyring_file/inc/setup_component.inc
+--source ../inc/audit_tables_init.inc
+
+--let $datadir = `SELECT @@global.datadir`
+--let AUDIT_LOG_DATADIR = $datadir
+# Logs left by other tests
+--remove_files_wildcard $datadir audit_filter.*
+
+--echo # The name of the rotated log has the key ID that the log is written with
+--source ../inc/audit_comp_install.inc
+SELECT @@global.audit_log_filter.encryption;
+--source ../inc/audit_comp_uninstall.inc
+
+--echo # An empty file with that key ID, as left by a server stopped right after
+--echo # it created the log, and a log left with an earlier key ID
+--perl
+  my $dir = $ENV{'AUDIT_LOG_DATADIR'};
+  opendir(my $dh, $dir) or die "opendir: $!";
+  my @rotated = grep { /^audit_filter\.\d{8}T\d{6}\.log\.\d{8}T\d{6}-\d+\.enc$/ } readdir($dh);
+  closedir($dh);
+  die "One rotated log expected, found: @rotated" unless @rotated == 1;
+  my ($key_id) = $rotated[0] =~ /\.log\.(\d{8}T\d{6}-\d+)\.enc$/;
+  unlink("$dir/$rotated[0]") or die "unlink: $!";
+  open(my $fh, '>', "$dir/audit_filter.log.$key_id.enc") or die "create: $!";
+  close($fh);
+  open($fh, '>', "$dir/audit_filter.log.20200101T000000-1.enc") or die "create: $!";
+  print $fh "Salted__12345678\n";
+  close($fh);
+EOF
+
+--echo #
+--echo # Install rotates the file that the log is written to. One file is rotated,
+--echo # so the other log stays.
+--source ../inc/audit_comp_install.inc
+SELECT COUNT(*) AS installed FROM mysql.component WHERE component_urn = 'file://component_audit_log_filter';
+--replace_regex /20200101T000000-1/<earlier_key_id>/ /\d{8}T\d{6}-\d+/<key_id>/ /\d{8}T\d{6}/<timestamp>/
+--list_files $datadir audit_filter.*
+
+--echo #
+--echo # Uninstall rotates the log that was written to
+--remove_files_wildcard $datadir audit_filter.2*
+--source ../inc/audit_comp_uninstall.inc
+--replace_regex /20200101T000000-1/<earlier_key_id>/ /\d{8}T\d{6}-\d+/<key_id>/ /\d{8}T\d{6}/<timestamp>/
+--list_files $datadir audit_filter.*
+
+--echo #
+--echo # With no file under the name that the log is written to, install rotates
+--echo # the log left with the earlier key ID
+--remove_files_wildcard $datadir audit_filter.2*
+--source ../inc/audit_comp_install.inc
+--replace_regex /20200101T000000-1/<earlier_key_id>/ /\d{8}T\d{6}-\d+/<key_id>/ /\d{8}T\d{6}/<timestamp>/
+--list_files $datadir audit_filter.*
+
+--echo #
+--echo # Cleanup
+--source ../inc/audit_comp_uninstall.inc
+--remove_files_wildcard $datadir audit_filter.*
+--source ../inc/audit_tables_cleanup.inc
+--source suite/component_keyring_file/inc/teardown_component.inc

@@ -72,6 +72,22 @@ if (`SELECT audit_log_rotate() NOT LIKE '%-13.log'`) {
 SET SESSION DEBUG='-d,audit_log_filter_first_dst_hour,audit_log_filter_small_reservation_cache';
 --enable_query_log
 --enable_result_log
+--disable_query_log
+--disable_result_log
+CALL mtr.add_suppression("Component audit_log_filter reported: .*rotat");
+SET SESSION DEBUG='+d,audit_log_filter_reset_log_bookmark';
+SET @name=audit_log_rotate();
+--let $maxfile=`SELECT CONCAT('audit_filter.',REGEXP_SUBSTR(@name,'[0-9]{8}T[0-9]{6}'),'-18446744073709551615.log')`
+--write_file $dir/$maxfile
+[]
+EOF
+SET SESSION DEBUG='+d,audit_log_filter_reset_log_bookmark';
+if (`SELECT audit_log_rotate() NOT LIKE 'ERROR:%'`) {
+  --die Wrapped an exhausted archive sequence
+}
+--remove_file $dir/$maxfile
+--enable_query_log
+--enable_result_log
 SET GLOBAL audit_log_filter.max_size=@saved_max;
 SET GLOBAL audit_log_filter.prune_seconds=@saved_age;
 SET GLOBAL DEBUG='-d,audit_log_filter_debug_timestamp';

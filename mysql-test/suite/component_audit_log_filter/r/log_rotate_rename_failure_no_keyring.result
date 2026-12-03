@@ -1,0 +1,40 @@
+#
+# PS-11934: with audit_log_filter.encryption=AES and no keyring the log is
+# not encrypted and has no padding of an encrypted log. When the file is
+# opened again after a failed rename, the next events go on in its JSON
+# array.
+#
+call mtr.add_suppression("Component audit_log_filter reported: 'Log rotation failed");
+call mtr.add_suppression("Component audit_log_filter reported: 'Failed to rotate audit filter log");
+SELECT @@global.audit_log_filter.encryption;
+@@global.audit_log_filter.encryption
+AES
+SELECT audit_log_filter_set_filter('log_all', '{"filter": {"log": true}}');
+audit_log_filter_set_filter('log_all', '{"filter": {"log": true}}')
+OK
+SELECT audit_log_filter_set_user('%', 'log_all');
+audit_log_filter_set_user('%', 'log_all')
+OK
+#
+# The log file cannot be renamed, the log goes on in that file
+SELECT 1 AS written_step;
+written_step
+1
+SET GLOBAL DEBUG = '+d,audit_log_filter_rotate_rename_failure';
+SELECT audit_log_rotate();
+audit_log_rotate()
+ERROR: Log rotation failed: 'Permission denied'
+SET GLOBAL DEBUG = '-d,audit_log_filter_rotate_rename_failure';
+SELECT 2 AS written_step;
+written_step
+2
+#
+# The rotated log is a complete JSON document with both events
+SELECT audit_log_rotate() <> '' AS is_file_rotated;
+is_file_rotated
+1
+rotated logs: 1, current log: 1
+step 1: written event read: 1, lost event read: 0
+step 2: written event read: 1, lost event read: 0
+#
+# Cleanup

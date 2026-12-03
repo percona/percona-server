@@ -33,6 +33,7 @@
 #include <cstring>
 #include <ctime>
 #include <iomanip>
+#include <limits>
 #include <regex>
 #include <sstream>
 #include <string>
@@ -626,6 +627,29 @@ bool FileHandle::remove_file(const std::filesystem::path &path) noexcept {
   return std::filesystem::remove(path, ec);
 }
 
+bool FileHandle::remove_file(const PruneFileInfo &entry) noexcept {
+  std::error_code ec;
+  if (!std::filesystem::remove(entry.path, ec)) return false;
+
+  auto &sequence = m_pruned_sequences[entry.rotation.label];
+  sequence = std::max(sequence, entry.rotation.seq);
+  compact_pruned_sequences();
+  return true;
+}
+
+void FileHandle::compact_pruned_sequences() noexcept {
+  // At most two days of distinct rotation seconds at full rotation rate.
+  constexpr size_t max_labels = 2 * 24 * 60 * 60;
+  const size_t limit = DBUG_EVALUATE_IF(
+      "audit_log_filter_small_reservation_cache", 2, max_labels);
+  while (m_pruned_sequences.size() > limit) {
+    auto oldest = m_pruned_sequences.extract(m_pruned_sequences.begin());
+    if (oldest.key() > m_compacted_through)
+      m_compacted_through = std::move(oldest.key());
+    m_compacted_sequence = std::max(m_compacted_sequence, oldest.mapped());
+  }
+}
+
 bool FileHandle::remove_file_footer(const std::filesystem::path &file_path,
                                     const std::string &expected_footer,
                                     bool &is_removed) noexcept {
@@ -717,6 +741,8 @@ void FileHandle::rotate(const std::filesystem::path &current_file_path,
         SysVars::get_debug_time_point_for_rotation());
   });
 
+  DBUG_EXECUTE_IF("audit_log_filter_first_dst_hour", { t = 1351383300; });
+  DBUG_EXECUTE_IF("audit_log_filter_second_dst_hour", { t = 1351386900; });
   const auto filename_str = current_file_path.filename().string();
   auto first_ext_pos = filename_str.find_first_of('.');
 
@@ -730,26 +756,32 @@ void FileHandle::rotate(const std::filesystem::path &current_file_path,
     extensions_str = filename_str.substr(first_ext_pos);
   }
 
-  std::filesystem::path new_file_path;
+  std::ostringstream time_field;
+  time_field << std::put_time(std::localtime(&t), kRotationTimeFormat.c_str());
+  const auto label = time_field.str();
+  const auto rotation_prefix = base_file_name_str + "." + label;
+  const auto reserved = m_pruned_sequences.find(label);
+  bool advance_sequence = reserved != m_pruned_sequences.end();
+  std::size_t seq = advance_sequence ? reserved->second : 0;
+  if (label <= m_compacted_through) {
+    advance_sequence = true;
+    seq = std::max(seq, m_compacted_sequence);
+  }
+  auto new_file_path = current_file_path;
   std::string new_file_name_str;
-  std::size_t seq = 0;
-
   do {
-    std::string seq_str;
-    if (seq != 0) {
-      seq_str = "-" + std::to_string(seq);
+    if (advance_sequence) {
+      if (seq == std::numeric_limits<std::size_t>::max()) {
+        ec = std::make_error_code(std::errc::value_too_large);
+        break;
+      }
+      ++seq;
     }
-    seq++;
-
-    std::stringstream new_file_name;
-    new_file_name << base_file_name_str << "."
-                  << std::put_time(std::localtime(&t),
-                                   kRotationTimeFormat.c_str())
-                  << seq_str << extensions_str;
-    new_file_name_str = new_file_name.str();
-
-    new_file_path = current_file_path;
+    new_file_name_str = rotation_prefix;
+    if (seq != 0) new_file_name_str += "-" + std::to_string(seq);
+    new_file_name_str += extensions_str;
     new_file_path.replace_filename(new_file_name_str);
+    advance_sequence = true;
   } while (std::filesystem::exists(new_file_path, ec));
 
   if (ec) {
@@ -826,9 +858,10 @@ bool FileHandle::get_prune_files(const std::string &working_dir_name,
           }
 
           if (is_rotated_log() && has_size) {
-            auto timestamp =
-                parsed_file_name.get_rotation_time().timestamp.value();
-            prune_files.push_back({entry.path(), fsize, time_now - timestamp});
+            const auto &rotation = parsed_file_name.get_rotation_time();
+            prune_files.push_back({entry.path(), fsize,
+                                   time_now - rotation.timestamp.value(),
+                                   rotation});
           }
         }
         return true;

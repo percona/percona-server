@@ -1,0 +1,26 @@
+SET GLOBAL DEBUG='+d,audit_log_filter_debug_timestamp';
+SET SESSION DEBUG='+d,audit_log_filter_reset_log_bookmark';
+SET @first=audit_log_rotate();
+SET @saved_max=@@global.audit_log_filter.max_size;
+SET @saved_age=@@global.audit_log_filter.prune_seconds;
+SET GLOBAL audit_log_filter.prune_seconds=1;
+SET GLOBAL audit_log_filter.prune_seconds=0;
+SET SESSION DEBUG='+d,audit_log_filter_reset_log_bookmark';
+SET @same=audit_log_rotate();
+SELECT @first <> @same AS distinct_names;
+distinct_names
+1
+SET @later=audit_log_rotate();
+SELECT REGEXP_SUBSTR(@later,'[0-9]{8}T[0-9]{6}') > REGEXP_SUBSTR(@first,'[0-9]{8}T[0-9]{6}') AS later_time,
+REGEXP_LIKE(@later,'[0-9]{8}T[0-9]{6}-[0-9]+[.]') AS has_sequence;
+later_time	has_sequence
+1	0
+SET GLOBAL audit_log_filter.max_size=8192;
+SET GLOBAL audit_log_filter.max_size=0;
+SET @other_time=audit_log_rotate();
+SELECT REGEXP_LIKE(@other_time,'[0-9]{8}T[0-9]{6}[.]log$') AS starts_at_zero;
+starts_at_zero
+1
+SET GLOBAL audit_log_filter.max_size=@saved_max;
+SET GLOBAL audit_log_filter.prune_seconds=@saved_age;
+SET GLOBAL DEBUG='-d,audit_log_filter_debug_timestamp';

@@ -1,0 +1,2 @@
+--loose-audit_log_filter.format=JSON
+--loose-audit_log_filter.file=audit_filter.20010101T000000.log

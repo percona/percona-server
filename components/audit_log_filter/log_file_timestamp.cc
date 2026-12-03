@@ -46,6 +46,8 @@ void set_timestamp(const std::smatch &match, const size_t first,
   tm.tm_sec = std::stoi(match[first + 5]);
   tm.tm_isdst = -1;
 
+  // YYYYMMDDTHHMMSS
+  ts.label.assign(match[first].first, match[first].first + 15);
   ts.timestamp = std::chrono::system_clock::from_time_t(std::mktime(&tm));
   ts.seq = match[first + 7].length() != 0 ? std::stoul(match[first + 7]) : 0;
 }
@@ -145,6 +147,7 @@ LogFileTimestamp::LogFileTimestamp(const std::filesystem::path &path,
     set_timestamp(match, 1, *this);
   } catch (...) {
     timestamp.reset();
+    label.clear();
     seq = 0;
     is_log_file = false;
     is_named_after_log_file = false;

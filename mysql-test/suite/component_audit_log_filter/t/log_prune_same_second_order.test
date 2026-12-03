@@ -1,0 +1,33 @@
+--disable_query_log
+--disable_result_log
+--source include/have_component_audit_log.inc
+--source ../inc/audit_tables_init.inc
+--source ../inc/audit_comp_install.inc
+--source clean_all_audit_logs.inc
+--disable_query_log
+--disable_result_log
+SET @saved=@@global.audit_log_filter.max_size;
+SET GLOBAL audit_log_filter.max_size=0;
+--let AUDIT_DIR = `SELECT @@datadir`
+--perl
+for my $seq (5,1,7,3,6,0,4,2) {
+  my $suffix=$seq ? "-$seq" : "";
+  open(my $f, '>', "$ENV{AUDIT_DIR}/audit_filter.20000101T010000$suffix.log") or die $!;
+  print {$f} ' ' x 4800;
+  close $f or die $!;
+}
+EOF
+SET GLOBAL audit_log_filter.max_size=20480;
+--perl
+my @files=sort glob("$ENV{AUDIT_DIR}/audit_filter.20000101T010000*.log");
+my @suffixes=map { /T010000(-[0-9]+)?[.]log$/; $1 // "0" } @files;
+die "retained @suffixes" unless "@suffixes" eq "-4 -5 -6 -7";
+EOF
+SET GLOBAL audit_log_filter.max_size=@saved;
+--source ../inc/audit_comp_uninstall.inc
+--let $cleanup_dir = `SELECT @@datadir`
+--remove_files_wildcard $cleanup_dir audit_filter*
+--source ../inc/audit_tables_cleanup.inc
+--enable_result_log
+--enable_query_log
+--echo log_prune_same_second_order OK

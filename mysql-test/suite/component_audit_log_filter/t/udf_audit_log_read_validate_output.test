@@ -5,11 +5,7 @@
 
 --source include/have_component_audit_log.inc
 
-# Remove audit log files left by previous tests. Event ids restart from 0 in
-# every log file and timestamps have one-second resolution, so the "shutdown"
-# event logged by a previous test's UNINSTALL COMPONENT may get the same
-# {timestamp, id} bookmark as the "startup" event logged below. audit_log_read()
-# would then start reading from the old "shutdown" event.
+# Start with an isolated audit history.
 --let $audit_filter_log_path = `SELECT @@global.datadir`
 --remove_files_wildcard $audit_filter_log_path audit_filter.*
 
@@ -34,6 +30,10 @@ SELECT audit_log_filter_set_user('user1@localhost', 'filter_que_gen_com_tab');
 # Rotate to get rid of fixed "class": "audit" event at plugin start
 --let $audit_filter_rotate_name=`SELECT audit_log_rotate()`
 SET @start_bookmark := audit_log_read_bookmark();
+# This test checks the exact record IDs from the new log. Start its first
+# event in a later second so the ID sequence starts at zero.
+--let $wait_condition = SELECT NOW() > CAST(JSON_UNQUOTE(JSON_EXTRACT(@start_bookmark,'$.timestamp')) AS DATETIME)
+--source include/wait_condition.inc
 
 --source include/count_sessions.inc
 connect (con1,localhost,user1,pass,,,,);

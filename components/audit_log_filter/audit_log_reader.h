@@ -27,6 +27,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <string>
 #include <tuple>
@@ -111,6 +112,9 @@ class AuditLogReader {
   // reload or a rotation can change what the list and the descriptor of the
   // current log refer to.
   bool init(AuditLogReaderContext *session = nullptr) noexcept;
+  // Recover the highest retained bookmark that could overlap the new writer.
+  static std::optional<LogBookmark> recent_bookmark(
+      const std::string &startup_archive);
 
   bool read(AuditLogReaderContext *reader_context) noexcept;
 

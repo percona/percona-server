@@ -41,6 +41,10 @@ on:
         description: 'Space-separated Hetzner server types, probed in order (first = preferred)'
         type: string
         required: true
+      hetzner_location_offset:
+        description: 'Index of the first Hetzner location to probe, so parallel legs start in different locations'
+        type: number
+        default: 0
       aws_instance_type:
         description: 'EC2 instance type for the fallback runner'
         type: string
@@ -161,6 +165,7 @@ jobs:
           FORCE_PROVIDER: ${{ inputs.force_provider }}
           ARCH: ${{ inputs.arch }}
           NAME_SUFFIX: ${{ inputs.name_suffix }}
+          LOCATION_OFFSET: ${{ inputs.hetzner_location_offset }}
         run: |
           set -euo pipefail
 
@@ -202,7 +207,11 @@ jobs:
 
           read -r -a TYPES <<< "$HETZNER_SERVER_TYPES"
           [ "${#TYPES[@]}" -gt 0 ] || { echo "::error::hetzner_server_types is empty"; exit 1; }
-          DCS=(fsn1 hel1 nbg1)
+          # A probe reserves nothing, so legs that start together would all pick the same
+          # location. Each leg starts the rotation at its own offset.
+          ALL_DCS=(fsn1 hel1 nbg1)
+          FIRST_DC=$(( LOCATION_OFFSET % ${#ALL_DCS[@]} ))
+          DCS=("${ALL_DCS[@]:FIRST_DC}" "${ALL_DCS[@]:0:FIRST_DC}")
           COMBOS=$(( ${#TYPES[@]} * ${#DCS[@]} ))
 
           # PS-11179: backoff curve in minutes between sweep attempts.

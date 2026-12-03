@@ -5,7 +5,7 @@
 # Chain: pick-target -> create-runner-{hetzner,aws} -> build -> delete-runner-*.
 # Provider history: PS-11078 (Hetzner cax* arm64, replaces Cirrus), PS-11179
 # (AWS EC2 fallback when Hetzner is exhausted), PS-11254 (fork-PR gating,
-# shorter sweep curve), PS-11298 (x86_64 gcc-16 nightly on Hetzner cpx62 /
+# shorter sweep curve), PS-11298 (x86_64 nightlies on Hetzner cpx62 /
 # EC2 c7i.4xlarge, and this reusable split so both arches share one copy).
 #
 # Arch-intrinsic values (runner tarball + SHA256, Canonical AMI SSM path,

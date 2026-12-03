@@ -744,16 +744,37 @@ bool FileHandle::get_prune_files(const std::string &working_dir_name,
         if (is_regular_file(entry) &&
             entry.path().filename().string().find(base_file_name) !=
                 std::string::npos) {
-          auto parsed_file_name = FileName::from_path(entry.path().filename());
+          // A rotation time with a sequence number before .enc looks like
+          // a key ID, the data tells if the file is encrypted. A file that
+          // cannot be read may be encrypted, it is not removed for a name
+          // that may be a key ID.
+          auto parsed_file_name = FileName::from_path(
+              entry.path().filename(), file_name,
+              FileName::has_encryption_header(entry.path()).value_or(true));
 
-          if (parsed_file_name.is_rotated()) {
+          // Only a log named after file_name is certainly written by the
+          // component. A rotated log with other extensions may be one
+          // written under another audit_log_filter.file or a copy of a
+          // log, the name does not tell. Such a file is not removed.
+          const auto is_rotated_log = [&parsed_file_name] {
+            return parsed_file_name.is_rotated() &&
+                   parsed_file_name.is_named_after_log_file();
+          };
+          uintmax_t fsize = 0;
+          const bool has_size = get_entry_file_size(entry, fsize);
+
+          // An empty file has no header, also when it is an encrypted log
+          // which was rotated before anything was written to it. It is a
+          // rotated log when its name is one of an encrypted log as well.
+          if (!is_rotated_log() && has_size && fsize == 0) {
+            parsed_file_name =
+                FileName::from_path(entry.path().filename(), file_name, true);
+          }
+
+          if (is_rotated_log() && has_size) {
             auto timestamp =
                 parsed_file_name.get_rotation_time().timestamp.value();
-            uintmax_t fsize = 0;
-            if (get_entry_file_size(entry, fsize)) {
-              prune_files.push_back(
-                  {entry.path(), fsize, time_now - timestamp});
-            }
+            prune_files.push_back({entry.path(), fsize, time_now - timestamp});
           }
         }
         return true;

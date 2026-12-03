@@ -1,0 +1,54 @@
+#
+# PS-11934: audit_log_read() reads the logs when the name set with
+# audit_log_filter.file has .gz, .enc or a timestamp in it
+#
+SELECT audit_log_filter_set_filter('log_all', '{"filter": {"log": true}}');
+audit_log_filter_set_filter('log_all', '{"filter": {"log": true}}')
+OK
+SELECT audit_log_filter_set_user('%', 'log_all');
+audit_log_filter_set_user('%', 'log_all')
+OK
+SELECT 1 AS written_step;
+written_step
+1
+SELECT audit_log_rotate();
+# A log rotated in the same second as another one gets a sequence number
+# after the rotation time. Before .enc that looks like a key ID.
+SELECT 3 AS written_step;
+written_step
+3
+#
+# The events are read from the rotated and from the current log
+step 1: written event read: 1, lost event read: 0
+step 2: written event read: 1, lost event read: 0
+step 3: written event read: 1, lost event read: 0
+#
+# The events are read from these logs after audit_log_filter.file is changed
+# restart: --loose-audit_log_filter.file=audit_filter.log
+SELECT @@global.audit_log_filter.file;
+@@global.audit_log_filter.file
+audit_filter.log
+SELECT 4 AS written_step;
+written_step
+4
+step 1: written event read: 1, lost event read: 0
+step 2: written event read: 1, lost event read: 0
+step 3: written event read: 1, lost event read: 0
+step 4: written event read: 1, lost event read: 0
+#
+# And after it is changed to a name without an extension
+# restart: --loose-audit_log_filter.file=audit_filter
+SELECT @@global.audit_log_filter.file;
+@@global.audit_log_filter.file
+audit_filter
+SELECT 5 AS written_step;
+written_step
+5
+step 1: written event read: 1, lost event read: 0
+step 2: written event read: 1, lost event read: 0
+step 3: written event read: 1, lost event read: 0
+step 4: written event read: 1, lost event read: 0
+step 5: written event read: 1, lost event read: 0
+#
+# Cleanup
+# restart:

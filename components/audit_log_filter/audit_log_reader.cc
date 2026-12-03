@@ -27,15 +27,20 @@
 #include "rapidjson/reader.h"
 
 #include "my_dbug.h"
+#include "my_systime.h"
 #include "mysql/components/library_mysys/my_memory.h"
 
 #include <scope_guard.h>
 #include <algorithm>
+#include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
+#include <tuple>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -153,12 +158,11 @@ std::shared_ptr<FileInfo> make_file_info(const std::string &name,
 }
 
 std::shared_ptr<FileInfo> read_file_info(
-    const std::string &name, bool is_current,
+    const std::string &name, bool current,
     json_reader::AuditJsonReadStream &stream,
     std::shared_ptr<json_reader::PinnedFile> pinned = {}) {
-  auto info = make_file_info(name, is_current);
-  if (!info) return nullptr;
-  if (!stream.open(info.get(), std::move(pinned))) return nullptr;
+  auto info = make_file_info(name, current);
+  if (!info || !stream.open(info.get(), std::move(pinned))) return nullptr;
   auto close_stream = create_scope_guard([&] { stream.close(); });
   rapidjson::Reader parser;
   AuditJsonFirstTimestampHandler handler;
@@ -168,7 +172,116 @@ std::shared_ptr<FileInfo> read_file_info(
   return info;
 }
 
+std::string local_rotation_label(std::time_t time) {
+  std::tm local{};
+  char label[32];
+  if (!localtime_r(&time, &local) ||
+      !std::strftime(label, sizeof(label), "%Y%m%dT%H%M%S", &local))
+    return {};
+  return label;
+}
+
+// A backward clock step can put the highest ID before the latest timestamp.
+void include_bookmark(LogBookmark &high_water, const LogBookmark &event) {
+  high_water.timestamp = std::max(high_water.timestamp, event.timestamp);
+  high_water.id = std::max(high_water.id, event.id);
+}
+
+// Only completely parsed top-level records can have been returned to a reader.
+class LastBookmarkHandler
+    : public rapidjson::BaseReaderHandler<rapidjson::UTF8<>,
+                                          LastBookmarkHandler> {
+ public:
+  bool StartObject() {
+    if (++depth == 1) {
+      event = {};
+      has_id = false;
+    }
+    return true;
+  }
+  bool EndObject(rapidjson::SizeType) {
+    if (depth-- == 1 && has_id && !event.timestamp.empty())
+      include_bookmark(latest, event);
+    return true;
+  }
+  bool Key(const char *s, rapidjson::SizeType len, bool) {
+    const std::string_view key(s, len);
+    id_key = depth == 1 && key == "id";
+    ts_key = depth == 1 && key == "timestamp";
+    return true;
+  }
+  bool String(const char *s, rapidjson::SizeType len, bool) {
+    if (ts_key) event.timestamp.assign(s, len);
+    return true;
+  }
+  bool Uint(unsigned id) { return Uint64(id); }
+  bool Uint64(uint64_t id) {
+    if (id_key) {
+      event.id = id;
+      has_id = true;
+    }
+    return true;
+  }
+  LogBookmark latest{};
+
+ private:
+  int depth{0};
+  bool ts_key{false}, id_key{false}, has_id{false};
+  LogBookmark event{};
+};
 }  // namespace
+
+std::optional<LogBookmark> AuditLogReader::recent_bookmark(
+    const std::string &startup_archive) {
+  auto now =
+      std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+  DBUG_EXECUTE_IF("audit_log_filter_second_dst_hour", { now = 1351386900; });
+  const auto current_label = local_rotation_label(now);
+  LogBookmark latest{};
+  json_reader::AuditJsonReadStream stream;
+  const auto &configured = SysVars::get_file_name();
+  const auto base = configured.substr(0, configured.find('.'));
+  std::error_code dir_error;
+  std::filesystem::directory_iterator it(SysVars::get_file_dir(), dir_error),
+      end;
+  for (; !dir_error && it != end; it.increment(dir_error)) {
+    const auto &entry = *it;
+    const auto name = entry.path().filename().string();
+    if (!name.starts_with(base)) continue;
+    LogFileTimestamp rotation{name, configured};
+    if (rotation.timestamp && rotation.label < current_label) continue;
+    // Only a regular file is a log, and only one is opened below
+    std::error_code ec;
+    if (!log_writer::FileName::is_regular_file(entry)) continue;
+    if (name == startup_archive) {
+      // Renaming the previous current log preserves its last write time.
+      const auto written = entry.last_write_time(ec);
+      if (!ec) {
+        const auto mtime = std::chrono::system_clock::to_time_t(
+            std::chrono::time_point_cast<std::chrono::system_clock::duration>(
+                std::chrono::file_clock::to_sys(written)));
+        const auto last_write_label = local_rotation_label(mtime);
+        if (mtime < now && !last_write_label.empty() &&
+            last_write_label < current_label)
+          continue;
+      }
+    }
+    // The data tells a key ID from a rotation time with a sequence number
+    rotation =
+        LogFileTimestamp{name, configured, is_encrypted_log(name, false)};
+    if (!rotation.timestamp || rotation.label < current_label) continue;
+    auto info = make_file_info(name, false);
+    if (!info || !stream.init() || !stream.open(info.get())) continue;
+    auto close_stream = create_scope_guard([&] { stream.close(); });
+    LastBookmarkHandler file;
+    rapidjson::Reader parser;
+    parser.Parse(stream, file);
+    include_bookmark(latest, file.latest);
+  }
+  if (dir_error) throw std::system_error(dir_error);
+  if (latest.timestamp.empty()) return std::nullopt;
+  return latest;
+}
 
 void AuditLogReader::set_files_to_read_list(
     AuditLogReaderContext *const reader_context) noexcept {

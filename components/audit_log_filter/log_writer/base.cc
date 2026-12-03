@@ -31,7 +31,7 @@ LogWriterBase::LogWriterBase(
 
 LogWriterBase::~LogWriterBase() = default;
 
-void LogWriterBase::init_formatter() noexcept { SysVars::init_record_id(0); }
+void LogWriterBase::init_formatter() noexcept { m_formatter->begin_log_file(); }
 
 bool LogWriterBase::write(const AuditRecordVariant &record) {
   std::lock_guard<std::mutex> write_guard{m_write_mutex};

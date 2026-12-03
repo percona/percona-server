@@ -23,6 +23,7 @@
 #include "components/audit_log_filter/audit_error_log.h"
 #include "components/audit_log_filter/audit_keyring.h"
 #include "components/audit_log_filter/audit_log_filter.h"
+#include "components/audit_log_filter/audit_log_reader.h"
 #include "components/audit_log_filter/log_record_formatter/base.h"
 #include "components/audit_log_filter/sys_vars.h"
 
@@ -185,6 +186,18 @@ bool LogWriterFile::open() noexcept {
     return false;
   }
 
+  if (SysVars::get_format_type() == AuditLogFormatType::Json ||
+      SysVars::get_format_type() == AuditLogFormatType::Jsonl) {
+    try {
+      if (auto bookmark =
+              AuditLogReader::recent_bookmark(rotation_result->status_string))
+        get_formatter()->resume_record_ids(std::move(bookmark->timestamp),
+                                           bookmark->id);
+    } catch (const std::exception &e) {
+      LogComponentErr(ERROR_LEVEL, ER_LOG_PRINTF_MSG, e.what());
+      return false;
+    }
+  }
   return do_open_file();
 }
 

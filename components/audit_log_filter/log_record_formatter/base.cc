@@ -134,7 +134,33 @@ void LogRecordFormatterBase::publish_pending_bookmark() {
   }
 }
 
-uint64_t LogRecordFormatterBase::make_record_id() const noexcept {
+void LogRecordFormatterBase::begin_log_file() noexcept {
+  m_new_file = true;
+  if (SysVars::get_format_type() != AuditLogFormatType::Json &&
+      SysVars::get_format_type() != AuditLogFormatType::Jsonl)
+    SysVars::init_record_id(0);
+}
+
+void LogRecordFormatterBase::resume_record_ids(std::string timestamp,
+                                               uint64_t last_id) {
+  m_latest_timestamp = std::move(timestamp);
+  SysVars::init_record_id(last_id + 1);
+}
+
+uint64_t LogRecordFormatterBase::make_record_id(
+    const std::string &timestamp) const {
+#ifndef NDEBUG
+  // The deterministic test clock has its own epoch.
+  const bool debug_clock =
+      DBUG_EVALUATE_IF("audit_log_filter_debug_timestamp", true, false);
+  if (m_debug_clock != debug_clock) {
+    m_latest_timestamp.clear();
+    m_debug_clock = debug_clock;
+  }
+#endif
+  if (m_new_file && timestamp > m_latest_timestamp) SysVars::init_record_id(0);
+  m_new_file = false;
+  if (timestamp > m_latest_timestamp) m_latest_timestamp = timestamp;
   return SysVars::get_next_record_id();
 }
 

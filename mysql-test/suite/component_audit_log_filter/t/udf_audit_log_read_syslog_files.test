@@ -10,10 +10,19 @@ EOF
 [{"timestamp":"2020-01-01 00:00:00","id":0,"marker":"unrotated"}]
 EOF
 --write_file $audit_dir/audit_filter.20200101T000000.log
-[{"timestamp":"2020-01-01 00:00:00","id":0,"marker":"archive1"}]
+[{"timestamp":"2020-01-01 00:00:00","id":4294967300,"marker":"archive1","map":{"id":7,"timestamp":"2019-01-01 01:01:01"}}]
 EOF
 SELECT JSON_EXTRACT(audit_log_read('{"start":{"timestamp":"2000-01-01 00:00:00"}}'),'$[*].marker') AS returned_markers;
 SELECT audit_log_read('null');
+--disable_query_log
+--disable_result_log
+SET @record = audit_log_read('{"timestamp":"2020-01-01 00:00:00","id":4294967300,"max_array_length":1}');
+if (`SELECT NOT (JSON_UNQUOTE(JSON_EXTRACT(@record,'$[0].marker')) <=> 'archive1')`) {
+  --die Could not read the event by its top-level bookmark
+}
+SELECT audit_log_read('null');
+--enable_query_log
+--enable_result_log
 --write_file $audit_dir/audit_filter.20200102T000000.log
 [{"timestamp":"2020-01-01 00:00:00","id":0,"marker":"archive2"}]
 EOF

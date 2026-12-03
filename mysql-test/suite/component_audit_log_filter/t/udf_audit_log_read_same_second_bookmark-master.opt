@@ -1,0 +1,2 @@
+--timezone=Europe/Warsaw
+--loose-audit_log_filter.format=JSON

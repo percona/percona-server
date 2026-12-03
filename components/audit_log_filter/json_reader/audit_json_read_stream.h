@@ -41,9 +41,8 @@ class AuditJsonReadStream {
 
   AuditJsonReadStream();
 
-  bool init() noexcept;
-  bool open(FileInfo *file_info,
-            std::shared_ptr<PinnedFile> pinned = {}) noexcept;
+  bool init();
+  bool open(FileInfo *file_info, std::shared_ptr<PinnedFile> pinned = {});
   void close() noexcept;
   [[nodiscard]] bool check_eof_reached() const noexcept;
   [[nodiscard]] bool has_error() const noexcept;

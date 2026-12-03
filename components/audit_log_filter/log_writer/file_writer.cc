@@ -23,7 +23,7 @@ namespace audit_log_filter::log_writer {
 
 FileWriter::FileWriter(FileHandle &file_handle) : m_file_handle{file_handle} {}
 
-bool FileWriter::open() noexcept {
+bool FileWriter::open(const std::string &) noexcept {
   DBUG_EXECUTE_IF("audit_log_filter_file_writer_open_failure",
                   { return false; });
   return true;  // nothing to do

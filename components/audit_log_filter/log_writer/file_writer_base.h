@@ -31,7 +31,7 @@ class FileWriterBase {
    *
    * @return true in case of success, false otherwise
    */
-  virtual bool open() noexcept = 0;
+  virtual bool open(const std::string &key_id) noexcept = 0;
 
   /**
    * @brief Finish working with currently active log file before

@@ -1,0 +1,4 @@
+--loose-audit_log_filter.format=JSON
+--loose-audit_log_filter.encryption=AES
+--loose-audit_log_filter.read_buffer_size=1048576
+--loose-audit_log_filter.key_derivation_iterations_count_mean=1000

@@ -79,8 +79,8 @@ FileWriterBuffering::FileWriterBuffering(
 
 FileWriterBuffering::~FileWriterBuffering() { shutdown(); }
 
-bool FileWriterBuffering::open() noexcept {
-  return FileWriterDecoratorBase::open();
+bool FileWriterBuffering::open(const std::string &key_id) noexcept {
+  return FileWriterDecoratorBase::open(key_id);
 }
 
 void FileWriterBuffering::close() noexcept {

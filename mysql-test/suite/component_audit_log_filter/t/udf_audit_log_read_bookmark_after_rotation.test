@@ -75,6 +75,7 @@ SELECT audit_log_read('null');
 --let $rotated_log = `SELECT audit_log_rotate()`
 INSERT INTO t1 VALUES (8);
 --copy_file $audit_filter_log_path/$rotated_log $audit_filter_log_path/audit_filter.log.bak
+--exec gzip -c "$audit_filter_log_path/$rotated_log" > "$audit_filter_log_path/audit_filter.log.gz"
 --move_file $audit_filter_log_path/audit_filter.log $audit_filter_log_path/hidden.log
 SELECT JSON_EXTRACT(audit_log_read(@bookmark_current), '$[*].table_access_data.query') AS queries;
 SELECT audit_log_read('null');
@@ -82,6 +83,7 @@ SELECT audit_log_read('null');
 SELECT JSON_EXTRACT(audit_log_read(@bookmark_current), '$[*].table_access_data.query') AS queries;
 SELECT audit_log_read('null');
 --remove_file $audit_filter_log_path/audit_filter.log.bak
+--remove_file $audit_filter_log_path/audit_filter.log.gz
 
 --echo #
 --echo # Cleanup

@@ -17,9 +17,17 @@
 
 #include "components/audit_log_filter/audit_error_log.h"
 
+#include <algorithm>
+#include <cstring>
 #include <string>
 
 namespace audit_log_filter::json_reader {
+namespace {
+
+// A gzip stream begins with these bytes
+constexpr unsigned char kGzipMagic[] = {0x1f, 0x8b};
+
+}  // namespace
 
 FileReaderDecompressing::FileReaderDecompressing(
     std::unique_ptr<FileReaderBase> file_reader)
@@ -43,6 +51,8 @@ bool FileReaderDecompressing::open(FileInfo *file_info) noexcept {
   m_strm.avail_in = 0;
   m_in_eof = false;
   m_stream_end = false;
+  m_is_format_detected = false;
+  m_is_gzip = false;
 
   auto ret = inflateInit2(&m_strm, MAX_WBITS + 16);
 
@@ -81,6 +91,57 @@ bool FileReaderDecompressing::read_input() noexcept {
   return true;
 }
 
+bool FileReaderDecompressing::detect_format() noexcept {
+  // Nothing is consumed yet, so the input read so far begins the buffer
+  while (m_strm.avail_in < sizeof(kGzipMagic) && !m_in_eof) {
+    size_t in_size = 0;
+    const auto status = FileReaderDecoratorBase::read(
+        m_in_buff + m_strm.avail_in, kInBufferSize - m_strm.avail_in, &in_size);
+
+    if (status == ReadStatus::Error) {
+      return false;
+    }
+
+    m_in_eof = status == ReadStatus::Eof;
+    m_strm.avail_in += static_cast<uInt>(in_size);
+  }
+
+  m_strm.next_in = m_in_buff;
+  m_is_gzip = m_strm.avail_in >= sizeof(kGzipMagic) &&
+              std::memcmp(m_in_buff, kGzipMagic, sizeof(kGzipMagic)) == 0;
+  m_is_format_detected = true;
+
+  return true;
+}
+
+ReadStatus FileReaderDecompressing::read_plain(unsigned char *out_buffer,
+                                               const size_t out_buffer_size,
+                                               size_t *read_size) noexcept {
+  while (*read_size < out_buffer_size) {
+    if (m_strm.avail_in == 0) {
+      if (m_in_eof) {
+        m_stream_end = true;
+        break;
+      }
+
+      if (!read_input()) {
+        return ReadStatus::Error;
+      }
+
+      continue;
+    }
+
+    const auto size = std::min(static_cast<size_t>(m_strm.avail_in),
+                               out_buffer_size - *read_size);
+    std::memcpy(out_buffer + *read_size, m_strm.next_in, size);
+    m_strm.next_in += size;
+    m_strm.avail_in -= static_cast<uInt>(size);
+    *read_size += size;
+  }
+
+  return m_stream_end ? ReadStatus::Eof : ReadStatus::Ok;
+}
+
 ReadStatus FileReaderDecompressing::read(unsigned char *out_buffer,
                                          const size_t out_buffer_size,
                                          size_t *read_size) noexcept {
@@ -88,6 +149,14 @@ ReadStatus FileReaderDecompressing::read(unsigned char *out_buffer,
 
   if (m_stream_end) {
     return ReadStatus::Eof;
+  }
+
+  if (!m_is_format_detected && !detect_format()) {
+    return ReadStatus::Error;
+  }
+
+  if (!m_is_gzip) {
+    return read_plain(out_buffer, out_buffer_size, read_size);
   }
 
   m_strm.next_out = out_buffer;

@@ -15,11 +15,24 @@
 
 #include "components/audit_log_filter/log_writer/file_name.h"
 
+#include <cstdio>
+#include <filesystem>
+#include <optional>
 #include <regex>
+#include <string_view>
 
 namespace audit_log_filter::log_writer {
 
-FileName FileName::from_path(std::filesystem::path filename) noexcept {
+FileName FileName::from_path(std::filesystem::path filename,
+                             const std::string &log_file_name,
+                             const bool may_be_encrypted) noexcept {
+  LogFileTimestamp timestamp;
+  try {
+    // From the whole name: LogFileTimestamp knows the suffixes removed below
+    timestamp = LogFileTimestamp(filename, log_file_name, may_be_encrypted);
+  } catch (...) {
+  }
+
   bool is_compressed{false};
   bool is_encrypted{false};
   std::string key_id_str;
@@ -36,12 +49,6 @@ FileName FileName::from_path(std::filesystem::path filename) noexcept {
     filename.replace_extension();
   }
 
-  LogFileTimestamp timestamp;
-  try {
-    timestamp = LogFileTimestamp(filename);
-  } catch (...) {
-  }
-
   while (filename.has_extension()) {
     filename.replace_extension();
   }
@@ -50,12 +57,38 @@ FileName FileName::from_path(std::filesystem::path filename) noexcept {
                   std::move(key_id_str), std::move(timestamp)};
 }
 
+std::optional<bool> FileName::has_encryption_header(
+    const std::filesystem::path &path) noexcept {
+  static constexpr std::string_view kEncryptionMagic{"Salted__"};
+  char magic[kEncryptionMagic.size()];
+
+  auto *file = std::fopen(path.c_str(), "rb");
+
+  if (file == nullptr) {
+    return std::nullopt;
+  }
+
+  const auto size = std::fread(magic, 1, sizeof(magic), file);
+  const bool is_read = std::ferror(file) == 0;
+  std::fclose(file);
+
+  if (!is_read) {
+    return std::nullopt;
+  }
+
+  return std::string_view{magic, size} == kEncryptionMagic;
+}
+
 bool FileName::is_compressed() const noexcept { return m_is_compressed; }
 
 bool FileName::is_encrypted() const noexcept { return m_is_encrypted; }
 
 bool FileName::is_rotated() const noexcept {
   return m_rotation_time.timestamp.has_value();
+}
+
+bool FileName::is_named_after_log_file() const noexcept {
+  return m_rotation_time.is_named_after_log_file;
 }
 
 const std::string &FileName::get_base_name() const noexcept {

@@ -39,11 +39,29 @@ class FileReaderDecompressing final : public FileReaderDecoratorBase {
  private:
   bool read_input() noexcept;
 
+  /**
+   * @brief Read the beginning of the input and check if it is a gzip stream.
+   *        Data that is not is returned as it is: a log is given to this
+   *        reader when it has .gz in its name, which the name set with
+   *        audit_log_filter.file may have as well.
+   *
+   * @return true in case of success, false on a read error
+   */
+  bool detect_format() noexcept;
+
+  /**
+   * @brief Return input data that is not compressed.
+   */
+  ReadStatus read_plain(unsigned char *out_buffer, size_t out_buffer_size,
+                        size_t *read_size) noexcept;
+
   z_stream m_strm{};
   unsigned char m_in_buff[kInBufferSize] = {0};
   bool is_opened = false;
   bool m_in_eof = false;
   bool m_stream_end = false;
+  bool m_is_format_detected = false;
+  bool m_is_gzip = false;
 };
 
 }  // namespace audit_log_filter::json_reader

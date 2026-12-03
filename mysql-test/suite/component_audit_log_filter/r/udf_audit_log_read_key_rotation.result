@@ -1,0 +1,104 @@
+# ----------------------------------------------------------------------
+# Setup
+# Creating local configuration file for keyring component: component_keyring_file
+# Creating manifest file for current MySQL server instance
+# Re-starting mysql server with manifest file
+# ----------------------------------------------------------------------
+CREATE TABLE t1 (i INT);
+SELECT audit_log_filter_set_filter('ins','{"filter":{"class":{"name":"table_access","event":{"name":"insert","log":true}}}}');
+audit_log_filter_set_filter('ins','{"filter":{"class":{"name":"table_access","event":{"name":"insert","log":true}}}}')
+OK
+SELECT audit_log_filter_set_user('%','ins');
+audit_log_filter_set_user('%','ins')
+OK
+SET GLOBAL DEBUG='+d,audit_log_filter_debug_timestamp';
+INSERT INTO t1 VALUES (1);
+SET SESSION DEBUG='+d,audit_log_filter_reset_log_bookmark';
+SELECT audit_log_encryption_password_set('review_password');
+audit_log_encryption_password_set('review_password')
+OK
+INSERT INTO t1 VALUES (2);
+SET SESSION DEBUG='+d,audit_log_filter_reset_log_bookmark';
+INSERT INTO t1 VALUES (3);
+SELECT JSON_EXTRACT(audit_log_read('{"start":{"timestamp":"2000-01-01 00:00:00"}}'),'$[*].table_access_data.query') AS returned_queries;
+returned_queries
+["INSERT INTO t1 VALUES (1)", "INSERT INTO t1 VALUES (2)", "INSERT INTO t1 VALUES (3)"]
+SELECT audit_log_read('null');
+audit_log_read('null')
+OK
+SET GLOBAL DEBUG='-d,audit_log_filter_debug_timestamp';
+#
+# The rotation for a new password cannot rename the log. The password
+# is set, and the function reports the failed rotation. The log for
+# the new password is opened, so no event is lost, and the reader
+# returns the records of the log left behind before those of the new
+# one.
+#
+call mtr.add_suppression("Component audit_log_filter reported: 'Log rotation failed");
+call mtr.add_suppression("Component audit_log_filter reported: 'Failed to rotate audit filter log");
+INSERT INTO t1 VALUES (4);
+SET SESSION DEBUG='+d,audit_log_filter_rotate_rename_failure';
+SELECT audit_log_encryption_password_set('second_password');
+ERROR HY000: audit_log_encryption_password_set_udf UDF failed; ERROR: The password is set, but the log rotation failed: 'Permission denied'
+SELECT JSON_EXTRACT(audit_log_encryption_password_get(), '$.password') AS password_in_use;
+password_in_use
+"second_password"
+INSERT INTO t1 VALUES (5);
+SELECT JSON_EXTRACT(audit_log_read('{"start":{"timestamp":"2000-01-01 00:00:00"}}'),'$[*].table_access_data.query') AS log_left_behind_and_new_log;
+log_left_behind_and_new_log
+["INSERT INTO t1 VALUES (4)", "INSERT INTO t1 VALUES (5)"]
+SELECT audit_log_read('null');
+audit_log_read('null')
+OK
+# A rotation which cannot rename the log left behind does not rotate
+# the open log ahead of it, and leaves it open
+SELECT audit_log_rotate() LIKE 'ERROR: Log rotation failed%' AS is_rotation_failed;
+is_rotation_failed
+1
+INSERT INTO t1 VALUES (6);
+SELECT JSON_EXTRACT(audit_log_read('{"start":{"timestamp":"2000-01-01 00:00:00"}}'),'$[*].table_access_data.query') AS after_failed_rotation;
+after_failed_rotation
+["INSERT INTO t1 VALUES (4)", "INSERT INTO t1 VALUES (5)", "INSERT INTO t1 VALUES (6)"]
+SELECT audit_log_read('null');
+audit_log_read('null')
+OK
+SET SESSION DEBUG='-d,audit_log_filter_rotate_rename_failure';
+# The next rotation renames both logs, the older one first
+SELECT audit_log_rotate() LIKE 'audit_filter.%' AS is_file_rotated;
+is_file_rotated
+1
+INSERT INTO t1 VALUES (7);
+SELECT JSON_EXTRACT(audit_log_read('{"start":{"timestamp":"2000-01-01 00:00:00"}}'),'$[*].table_access_data.query') AS after_rotation;
+after_rotation
+["INSERT INTO t1 VALUES (4)", "INSERT INTO t1 VALUES (5)", "INSERT INTO t1 VALUES (6)", "INSERT INTO t1 VALUES (7)"]
+SELECT audit_log_read('null');
+audit_log_read('null')
+OK
+audit_filter.<rotation_time>.log.<key_id>.enc
+audit_filter.<rotation_time>.log.<key_id>.enc
+audit_filter.log.<key_id>.enc
+# Uninstall renames a log left behind as well, before the log which
+# was written last
+INSERT INTO t1 VALUES (8);
+SET SESSION DEBUG='+d,audit_log_filter_rotate_rename_failure';
+SELECT audit_log_encryption_password_set('third_password');
+ERROR HY000: audit_log_encryption_password_set_udf UDF failed; ERROR: The password is set, but the log rotation failed: 'Permission denied'
+SET SESSION DEBUG='-d,audit_log_filter_rotate_rename_failure';
+INSERT INTO t1 VALUES (9);
+include/assert.inc [no event was lost]
+audit_filter.<rotation_time>.log.<key_id>.enc
+audit_filter.<rotation_time>.log.<key_id>.enc
+SELECT JSON_EXTRACT(audit_log_read('{"start":{"timestamp":"2000-01-01 00:00:00"}}'),'$[*].table_access_data.query') AS after_reinstall;
+after_reinstall
+["INSERT INTO t1 VALUES (8)", "INSERT INTO t1 VALUES (9)"]
+SELECT audit_log_read('null');
+audit_log_read('null')
+OK
+DROP TABLE t1;
+# ----------------------------------------------------------------------
+# Teardown
+# Removing manifest file for current MySQL server instance
+# Removing local keyring file for keyring component: component_keyring_file
+# Removing local configuration file for keyring component: component_keyring_file
+# Restarting server without the manifest file
+# ----------------------------------------------------------------------

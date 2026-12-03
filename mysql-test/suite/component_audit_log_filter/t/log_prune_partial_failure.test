@@ -29,6 +29,26 @@ if (`SELECT COALESCE(JSON_LENGTH(JSON_EXTRACT(audit_log_read('{"start":{"timesta
   --die Unexpected audit archive count
 }
 --let $closed = `SELECT audit_log_read('null')`
+SET GLOBAL audit_log_filter.max_size=0;
+
+--echo # The name of a rotated log is reserved before the log is removed. When
+--echo # the log cannot be removed, the reservation is dropped: the next log
+--echo # rotated in that second gets the name once the file is gone.
+SET SESSION DEBUG='+d,audit_log_filter_debug_timestamp';
+SET SESSION DEBUG='+d,audit_log_filter_reset_log_bookmark';
+SET @first=audit_log_rotate();
+--let $first_file = `SELECT CONCAT(@@datadir,@first)`
+SET SESSION DEBUG='+d,audit_log_filter_prune_remove_failure';
+SET GLOBAL audit_log_filter.prune_seconds=1;
+SET SESSION DEBUG='-d,audit_log_filter_prune_remove_failure';
+SET GLOBAL audit_log_filter.prune_seconds=0;
+--file_exists $first_file
+--remove_file $first_file
+SET SESSION DEBUG='+d,audit_log_filter_reset_log_bookmark';
+SET @second=audit_log_rotate();
+SELECT @first, @first = @second AS name_is_not_reserved;
+SET SESSION DEBUG='-d,audit_log_filter_debug_timestamp';
+
 SET GLOBAL audit_log_filter.max_size=@saved_max;
 --source ../inc/audit_comp_uninstall.inc
 --let $cleanup_dir = `SELECT @@datadir`

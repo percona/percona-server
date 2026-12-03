@@ -19,6 +19,7 @@
 #include <regex>
 #include <string>
 #include <tuple>
+#include "my_dbug.h"
 
 namespace audit_log_filter {
 
@@ -44,7 +45,9 @@ void set_timestamp(const std::smatch &match, const size_t first,
   tm.tm_hour = std::stoi(match[first + 3]);
   tm.tm_min = std::stoi(match[first + 4]);
   tm.tm_sec = std::stoi(match[first + 5]);
-  tm.tm_isdst = -1;
+  // For an ambiguous local timestamp mktime may choose either occurrence.
+  tm.tm_isdst =
+      DBUG_EVALUATE_IF("audit_log_filter_parse_daylight_rotation", 1, -1);
 
   // YYYYMMDDTHHMMSS
   ts.label.assign(match[first].first, match[first].first + 15);

@@ -73,11 +73,6 @@ bool is_not_rotated_log_file_name(const std::string &file_name,
   return true;
 }
 
-bool is_regular_file(const std::filesystem::directory_entry &entry) noexcept {
-  std::error_code ec;
-  return entry.is_regular_file(ec) && !ec;
-}
-
 bool get_entry_file_size(const std::filesystem::directory_entry &entry,
                          uintmax_t &size) noexcept {
   std::error_code ec;
@@ -542,7 +537,7 @@ bool FileHandle::get_not_rotated_file_path(
   }
 
   if (!for_each_directory_entry(working_dir_name, [&](const auto &entry) {
-        if (!is_regular_file(entry)) {
+        if (!FileName::is_regular_file(entry)) {
           return true;
         }
 
@@ -607,7 +602,7 @@ bool FileHandle::get_total_log_size(const std::string &working_dir_name,
           entry_file_name.replace_extension();
         }
 
-        if (is_regular_file(entry) && entry_file_name == base_name) {
+        if (FileName::is_regular_file(entry) && entry_file_name == base_name) {
           uintmax_t fsize = 0;
           if (get_entry_file_size(entry, fsize)) {
             size += fsize;
@@ -854,7 +849,7 @@ bool FileHandle::get_prune_files(const std::string &working_dir_name,
   });
 
   if (!for_each_directory_entry(working_dir_name, [&](const auto &entry) {
-        if (is_regular_file(entry) &&
+        if (FileName::is_regular_file(entry) &&
             entry.path().filename().string().find(base_file_name) !=
                 std::string::npos) {
           // A rotation time with a sequence number before .enc looks like
@@ -907,7 +902,7 @@ bool FileHandle::get_encrypted_log_names(
   if (!for_each_directory_entry(working_dir_name, [&](const auto &entry) {
         const auto name = entry.path().filename().string();
 
-        if (name.ends_with(".enc") && is_regular_file(entry) &&
+        if (name.ends_with(".enc") && FileName::is_regular_file(entry) &&
             FileName::has_encryption_header(entry.path()).value_or(true)) {
           log_names.push_back(name);
         }

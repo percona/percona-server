@@ -953,7 +953,7 @@ char *AuditUdf::audit_log_read_udf(AuditUdf *udf [[maybe_unused]],
 
         reader_args->command = AuditLogReaderArgs::Command::ReadFromBookmark;
         reader_args->timestamp = json_doc["timestamp"].GetString();
-        reader_args->id = json_doc["id"].GetUint();
+        reader_args->id = json_doc["id"].GetUint64();
       }
 
       if ((has_start_tag || has_timestamp_tag) &&

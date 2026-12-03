@@ -1,0 +1,55 @@
+#
+# PS-11934: the delay before an event opens the audit log again after a
+# failed reopen doubles with every failed attempt and starts again
+# after the log was opened
+#
+call mtr.add_suppression("Component audit_log_filter reported: 'Failed to open audit log file, events are not logged");
+call mtr.add_suppression("Component audit_log_filter reported: 'Log rotation failed");
+call mtr.add_suppression("Component audit_log_filter reported: 'Failed to rotate audit filter log");
+SELECT audit_log_filter_set_filter('log_all', '{"filter": {"log": true}}');
+audit_log_filter_set_filter('log_all', '{"filter": {"log": true}}')
+OK
+SELECT audit_log_filter_set_user('%', 'log_all');
+audit_log_filter_set_user('%', 'log_all')
+OK
+# No event is processed, so only the rotations try to open the log
+SET GLOBAL audit_log_filter.disable = ON;
+SELECT COUNT(*) INTO @attempts_before FROM performance_schema.error_log
+WHERE DATA LIKE '%Failed to open audit log file, events are not logged%';
+SET GLOBAL DEBUG = '+d,audit_log_filter_file_open_failure';
+SELECT audit_log_rotate() LIKE 'ERROR: Log rotation failed%' AS is_rotation_failed;
+is_rotation_failed
+1
+SELECT audit_log_rotate() LIKE 'ERROR: Log rotation failed%' AS is_rotation_failed;
+is_rotation_failed
+1
+SELECT audit_log_rotate() LIKE 'ERROR: Log rotation failed%' AS is_rotation_failed;
+is_rotation_failed
+1
+SET GLOBAL DEBUG = '-d,audit_log_filter_file_open_failure';
+# The log is opened
+SELECT audit_log_rotate() LIKE 'ERROR: Log rotation failed%' AS is_rotation_failed;
+is_rotation_failed
+0
+SET GLOBAL DEBUG = '+d,audit_log_filter_file_open_failure';
+SELECT audit_log_rotate() LIKE 'ERROR: Log rotation failed%' AS is_rotation_failed;
+is_rotation_failed
+1
+SET GLOBAL DEBUG = '-d,audit_log_filter_file_open_failure';
+SELECT audit_log_rotate() LIKE 'ERROR: Log rotation failed%' AS is_rotation_failed;
+is_rotation_failed
+0
+SET GLOBAL audit_log_filter.disable = OFF;
+# The delays of the four failed attempts
+SELECT REGEXP_SUBSTR(DATA, 'after [0-9]+ seconds') AS next_attempt
+FROM (SELECT DATA, ROW_NUMBER() OVER (ORDER BY LOGGED, ERROR_CODE) AS attempt
+FROM performance_schema.error_log
+WHERE DATA LIKE '%Failed to open audit log file, events are not logged%') attempts
+WHERE attempt > @attempts_before ORDER BY attempt;
+next_attempt
+after 1 seconds
+after 2 seconds
+after 4 seconds
+after 1 seconds
+#
+# Cleanup

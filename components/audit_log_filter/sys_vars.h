@@ -526,14 +526,14 @@ class SysVars {
    *
    * @param options_id Encryption options ID
    */
-  static void set_encryption_options_id(const std::string &options_id) noexcept;
+  static void set_encryption_options_id(std::string options_id) noexcept;
 
   /**
    * @brief Get ID of currently active encryption options
    *
    * @return Encryption options ID
    */
-  static std::string get_encryption_options_id() noexcept;
+  static std::string get_encryption_options_id();
 
   /**
    * @brief Acquire component registry service.

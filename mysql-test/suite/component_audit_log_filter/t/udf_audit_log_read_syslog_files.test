@@ -14,6 +14,21 @@ EOF
 EOF
 --disable_query_log
 --disable_result_log
+SET SESSION DEBUG='+d,audit_log_filter_archive_read_failure';
+--error ER_UDF_ERROR
+SELECT audit_log_read('{"start":{"timestamp":"2000-01-01 00:00:00"}}');
+SET @later = audit_log_read('{"timestamp":"2020-01-01 00:00:00","id":8}');
+if (`SELECT NOT (JSON_UNQUOTE(JSON_EXTRACT(@later,'$[0].marker')) <=> 'unrotated')`) {
+  --die An earlier unavailable archive blocked the current bookmark
+}
+SELECT audit_log_read('null');
+--error ER_UDF_ERROR
+SELECT audit_log_read('{"timestamp":"2020-01-01 00:00:00","id":99}');
+SET SESSION DEBUG='-d,audit_log_filter_archive_read_failure';
+--enable_query_log
+--enable_result_log
+--disable_query_log
+--disable_result_log
 SET SESSION DEBUG='+d,audit_log_filter_fail_archive_payload_open';
 SET @cold = audit_log_read('{"timestamp":"2020-01-01 00:00:00","id":8}');
 if (`SELECT NOT (JSON_UNQUOTE(JSON_EXTRACT(@cold,'$[0].marker')) <=> 'unrotated')`) {
@@ -50,6 +65,23 @@ SET SESSION DEBUG='+d,audit_log_filter_fail_current_probe';
 SELECT audit_log_read('{"start":{"timestamp":"2000-01-01 00:00:00"}}');
 SELECT audit_log_read('null');
 SET SESSION DEBUG='-d,audit_log_filter_fail_current_probe';
+--enable_query_log
+--enable_result_log
+--source ../inc/audit_comp_uninstall.inc
+--write_file $audit_dir/audit_filter.20191201T000000.log
+[{"timestamp":"2019-12-01 00:00:00","id":1
+EOF
+--source ../inc/audit_comp_install.inc
+--disable_query_log
+--disable_result_log
+--error ER_UDF_ERROR
+SELECT audit_log_read('{"start":{"timestamp":"2000-01-01 00:00:00"}}');
+--remove_file $audit_dir/audit_filter.20191201T000000.log
+--write_file $audit_dir/audit_filter.20191201T000000.log
+[]
+EOF
+SELECT audit_log_read('{"start":{"timestamp":"2000-01-01 00:00:00"}}');
+SELECT audit_log_read('null');
 --enable_query_log
 --enable_result_log
 --source ../inc/audit_comp_uninstall.inc

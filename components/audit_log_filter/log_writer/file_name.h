@@ -17,6 +17,7 @@
 #define AUDIT_LOG_FILTER_LOG_WRITER_FILE_NAME_H_INCLUDED
 
 #include <filesystem>
+#include <optional>
 #include <string>
 #include "components/audit_log_filter/log_file_timestamp.h"
 
@@ -34,11 +35,41 @@ class FileName {
         m_rotation_time{rotation_time} {}
 
  public:
-  static FileName from_path(std::filesystem::path filename) noexcept;
+  /**
+   * @brief Parse the name of a log file.
+   *
+   * @param filename Path or name of a log file
+   * @param log_file_name Value of audit_log_filter.file, it tells a rotation
+   *                      time from a timestamp in the name set there. May be
+   *                      empty when it is not known.
+   * @param may_be_encrypted false when the file is known to be not
+   *                         encrypted, its name has no key ID then
+   */
+  static FileName from_path(std::filesystem::path filename,
+                            const std::string &log_file_name = {},
+                            bool may_be_encrypted = true) noexcept;
+
+  /**
+   * @brief Check if a file begins with the header of an encrypted log.
+   *
+   * @param path Path to the file
+   * @return true in case the file has the header, false in case it has not,
+   *         no value in case the file could not be read
+   */
+  [[nodiscard]] static std::optional<bool> has_encryption_header(
+      const std::filesystem::path &path) noexcept;
 
   [[nodiscard]] bool is_compressed() const noexcept;
   [[nodiscard]] bool is_encrypted() const noexcept;
   [[nodiscard]] bool is_rotated() const noexcept;
+
+  /**
+   * @brief Check if the file is named as the log writer names a log of the
+   *        log_file_name given to @ref from_path. A rotated log with another
+   *        name may be a log written under another audit_log_filter.file,
+   *        or any other file, such as a copy of a log.
+   */
+  [[nodiscard]] bool is_named_after_log_file() const noexcept;
 
   [[nodiscard]] const std::string &get_base_name() const noexcept;
   [[nodiscard]] const LogFileTimestamp &get_rotation_time() const noexcept;

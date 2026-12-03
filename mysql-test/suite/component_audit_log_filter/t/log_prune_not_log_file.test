@@ -1,0 +1,120 @@
+--echo #
+--echo # PS-11934: the pruning removes only the rotated logs named after the
+--echo # current audit_log_filter.file. A timestamp anywhere else in a file name
+--echo # is not a rotation time.
+--echo #
+
+--source include/have_component_audit_log.inc
+--source ../inc/audit_tables_init.inc
+
+--let $datadir = `SELECT @@global.datadir`
+# Logs left by other tests
+--remove_files_wildcard $datadir audit_filter.*
+
+--source ../inc/audit_comp_install.inc
+SELECT @@global.audit_log_filter.file;
+
+--echo # Logs of this audit_log_filter.file rotated long ago, a plain and a
+--echo # compressed one
+--write_file $datadir/audit_filter.20200101T000000.log
+An old audit log
+EOF
+--write_file $datadir/audit_filter.20200101T000001.log.gz
+An old audit log
+EOF
+--echo # Encrypted logs of this audit_log_filter.file rotated long ago. The
+--echo # second one is empty, as when it was rotated before anything was
+--echo # written to it, and has no header of an encrypted log.
+--write_file $datadir/audit_filter.20200101T000007.log.20200101T000000-1.enc
+Salted__12345678
+EOF
+--write_file $datadir/audit_filter.20200101T000008.log.20200101T000000-1.enc
+EOF
+--echo # A file named like them, which has data and no header of an encrypted
+--echo # log
+--write_file $datadir/audit_filter.20200101T000009.log.20200101T000000-1.enc
+Not an encrypted audit log
+EOF
+--echo # Files that may be logs written under another audit_log_filter.file
+--echo # (audit_filter.xml, audit_filter.enc, audit_filter.log.json) or copies of
+--echo # rotated logs: the name does not tell, and they are not removed. The log
+--echo # of audit_filter.enc was rotated in the same second as another one, its
+--echo # sequence number looks like a key ID.
+--write_file $datadir/audit_filter.20200101T000002.xml
+An old audit log
+EOF
+--write_file $datadir/audit_filter.20200101T000003-1.enc
+An old audit log
+EOF
+--write_file $datadir/audit_filter.20200101T000004.log.json
+An old audit log
+EOF
+--write_file $datadir/audit_filter.20200101T000000.log.bak
+A copy of an old audit log
+EOF
+--echo # Files that are not rotated logs: the timestamp is not after the base name
+--echo # or is not followed by an extension
+--write_file $datadir/audit_filter.log.20200101T000000-1.enc.bak
+Not an audit log
+EOF
+--write_file $datadir/audit_filter.log.20200101T000000.bak
+Not an audit log
+EOF
+--write_file $datadir/audit_filter.20200101T000000notes.txt
+Not an audit log
+EOF
+--echo # An encrypted log that is not rotated, written under audit_filter: it has a
+--echo # key ID and the header of an encrypted log
+--write_file $datadir/audit_filter.20200101T000005-1.enc
+Salted__12345678
+EOF
+--echo # The same, but the file cannot be read to check for the header
+--write_file $datadir/audit_filter.20200101T000006-1.enc
+Salted__12345678
+EOF
+--chmod 0000 $datadir/audit_filter.20200101T000006-1.enc
+
+--echo #
+--echo # The pruning removes the four rotated logs of this audit_log_filter.file
+SET GLOBAL audit_log_filter.prune_seconds = 86400;
+--list_files $datadir audit_filter.*
+
+SET GLOBAL audit_log_filter.prune_seconds = 0;
+--chmod 0644 $datadir/audit_filter.20200101T000006-1.enc
+--source ../inc/audit_comp_uninstall.inc
+--remove_files_wildcard $datadir audit_filter.*
+
+--echo #
+--echo # With audit_log_filter.file=audit_filter.enc a log rotated in the same
+--echo # second as another one is named as an encrypted log written under
+--echo # audit_filter that is not rotated. Only the first one is removed, it has
+--echo # no header of an encrypted log.
+--let $restart_parameters = restart: --loose-audit_log_filter.file=audit_filter.enc
+--source include/restart_mysqld.inc
+--source ../inc/audit_comp_install.inc
+SELECT @@global.audit_log_filter.file;
+--write_file $datadir/audit_filter.20200101T000000.enc
+An old audit log
+EOF
+--write_file $datadir/audit_filter.20200101T000001-1.enc
+An old audit log
+EOF
+--write_file $datadir/audit_filter.20200101T000002-1.enc
+Salted__12345678
+EOF
+--write_file $datadir/audit_filter.20200101T000003-1.enc
+Salted__12345678
+EOF
+--chmod 0000 $datadir/audit_filter.20200101T000003-1.enc
+SET GLOBAL audit_log_filter.prune_seconds = 86400;
+--list_files $datadir audit_filter.*
+
+--echo #
+--echo # Cleanup
+SET GLOBAL audit_log_filter.prune_seconds = 0;
+--chmod 0644 $datadir/audit_filter.20200101T000003-1.enc
+--source ../inc/audit_comp_uninstall.inc
+--remove_files_wildcard $datadir audit_filter.*
+--let $restart_parameters = restart:
+--source include/restart_mysqld.inc
+--source ../inc/audit_tables_cleanup.inc

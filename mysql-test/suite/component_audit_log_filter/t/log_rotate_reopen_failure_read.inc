@@ -8,12 +8,19 @@
 # ==== Usage ====
 #
 # --let $reopen_failure_steps = number of steps
+# [--let $reopen_failure_read_current = 1]
 # --source log_rotate_reopen_failure_read.inc
+#
+# The log is rotated before it is read, so that a buffered log is flushed.
+# $reopen_failure_read_current is set to read the current log as it is, the
+# log strategy has to be SYNCHRONOUS then.
 
 --disable_query_log
 --disable_result_log
-# Flush a buffered log and finish the current file
-SELECT audit_log_rotate();
+if (!$reopen_failure_read_current) {
+  # Flush a buffered log and finish the current file
+  SELECT audit_log_rotate();
+}
 # The statements below contain the texts they look for and must not be logged
 SET GLOBAL audit_log_filter.disable = ON;
 
@@ -47,3 +54,4 @@ while ($step <= $reopen_failure_steps) {
 
 SET GLOBAL audit_log_filter.disable = OFF;
 --enable_query_log
+--let $reopen_failure_read_current = 0

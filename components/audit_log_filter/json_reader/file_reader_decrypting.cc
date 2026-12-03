@@ -19,6 +19,7 @@
 #include "components/audit_log_filter/audit_encryption.h"
 #include "components/audit_log_filter/audit_error_log.h"
 #include "components/audit_log_filter/audit_log_reader.h"
+#include "components/audit_log_filter/sys_vars.h"
 
 #include <openssl/err.h>
 #include <openssl/evp.h>
@@ -161,7 +162,9 @@ bool FileReaderDecrypting::open(FileInfo *file_info) noexcept {
     return false;
   }
 
-  m_is_rotated = log_writer::FileName::from_path(file_info->name).is_rotated();
+  m_is_rotated =
+      log_writer::FileName::from_path(file_info->name, SysVars::get_file_name())
+          .is_rotated();
 
   return true;
 }

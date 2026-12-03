@@ -18,6 +18,7 @@
 #include "components/audit_log_filter/audit_error_log.h"
 #include "components/audit_log_filter/audit_keyring.h"
 #include "components/audit_log_filter/audit_psi_info.h"
+#include "components/audit_log_filter/log_writer/file_name.h"
 
 #include "rapidjson/document.h"
 #include "rapidjson/reader.h"
@@ -218,13 +219,38 @@ bool AuditLogReader::init() noexcept {
   }
 
   for (const auto &log_name : new_files) {
-    bool is_compressed = log_name.find(".gz") != std::string::npos;
-    bool is_encrypted = log_name.find(".enc") != std::string::npos;
-
+    // The name of an encrypted log ends with the ID of its encryption
+    // options and .enc. The name set with audit_log_filter.file may have .enc
+    // in it as well, and a rotation time with a sequence number before it
+    // looks like such an ID. So the log also has to begin with the header of
+    // an encrypted one.
     auto encryption_options_id =
         audit_keyring::get_options_id_for_file_name(log_name);
+    const bool is_encrypted =
+        !encryption_options_id.empty() &&
+        log_writer::FileName::has_encryption_header(
+            std::filesystem::path{SysVars::get_file_dir()} / log_name)
+            .value_or(false);
 
-    assert(!is_encrypted || !encryption_options_id.empty());
+    if (!is_encrypted) {
+      encryption_options_id.clear();
+    }
+
+    const LogFileTimestamp rotation_time{log_name, log_current_file_name,
+                                         is_encrypted};
+
+    if (!rotation_time.is_log_file) {
+      // Named like a log file, but not as the log writer names one. It must
+      // not take the place of the current log, which has no rotation time
+      // either.
+      continue;
+    }
+
+    // A compressed log has .gz in its name, but so may the name set with
+    // audit_log_filter.file, now or when the log was written. The name only
+    // tells that the log may be compressed, the decompressing reader looks
+    // at the data.
+    const bool is_compressed = log_name.find(".gz") != std::string::npos;
 
     auto file_info = std::make_unique<FileInfo>(log_name, encryption_options_id,
                                                 is_compressed, is_encrypted);
@@ -256,8 +282,7 @@ bool AuditLogReader::init() noexcept {
     file_info->first_timestamp = first_timestamp_handler.timestamp;
 
     try {
-      auto ts = LogFileTimestamp(log_name);
-      m_timestamp_to_file_map.emplace(std::move(ts), std::move(file_info));
+      m_timestamp_to_file_map.emplace(rotation_time, std::move(file_info));
     } catch (const std::exception &e) {
       LogComponentErr(WARNING_LEVEL, ER_AUDIT_LOG_FILE_NAME_PARSE_FAILURE,
                       log_name.c_str(), e.what());

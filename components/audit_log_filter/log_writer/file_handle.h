@@ -172,15 +172,22 @@ class FileHandle {
   static bool remove_file(const std::filesystem::path &path) noexcept;
 
   /**
-   * @brief Find path to not rotated log file if any.
+   * @brief Find path to not rotated log file if any: a file named as the
+   *        log file, with or without the suffixes added for compression and
+   *        encryption. The file that the log is written to with the current
+   *        settings comes before any other one.
    *
    * @param working_dir_name Working directory name
    * @param file_name Log file name
+   * @param current_file_name Name of the file that the log is written to:
+   *                          the log file name with the suffixes added for
+   *                          the current compression and encryption
    * @param[out] file_path Path to not rotated log file, empty if none exists
    * @return true on success, false on directory iteration error
    */
   [[nodiscard]] static bool get_not_rotated_file_path(
       const std::string &working_dir_name, const std::string &file_name,
+      const std::string &current_file_name,
       std::filesystem::path &file_path) noexcept;
 
   /**

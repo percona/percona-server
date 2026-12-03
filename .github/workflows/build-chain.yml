@@ -961,6 +961,7 @@ jobs:
           mkdir -p "$CCACHE_DIR" "$BOOST_DIR"
           ccache -p | grep -E "max_size|cache_dir"
           ccache --zero-stats
+          echo "CCACHE_RUN_START=$(date +%s)" >> "$GITHUB_ENV"
 
       # Azure `*** cmake ...` step, trunk Linux branch, normal or inverted.
       - name: cmake (Azure parity, trunk Linux)
@@ -1038,6 +1039,14 @@ jobs:
           make -j${NTHREADS}
           ccache --show-stats
           df -h /
+
+      # Each run saves a new cache entry. Keep only the objects this build used or wrote, so a
+      # compiler update does not carry a full build of stale objects into every later entry.
+      - name: Trim ccache to this build
+        run: |
+          set -eux
+          ccache --evict-older-than "$(( $(date +%s) - CCACHE_RUN_START + 60 ))s"
+          ccache --show-stats
 
       # Azure x86 does not run MTR; Cirrus arm64 did, and this chain keeps it.
       # Suite picked by dispatch:

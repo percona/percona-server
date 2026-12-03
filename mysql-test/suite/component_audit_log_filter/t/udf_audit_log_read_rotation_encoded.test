@@ -1,0 +1,5 @@
+--source include/have_component_keyring_file.inc
+--source suite/component_keyring_file/inc/setup_component.inc
+--let $change_reader_key = 1
+--source udf_audit_log_read_rotation_during_sequence.test
+--source suite/component_keyring_file/inc/teardown_component.inc

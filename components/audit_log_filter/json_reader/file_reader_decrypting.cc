@@ -14,12 +14,10 @@
    Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA */
 
 #include "components/audit_log_filter/json_reader/file_reader_decrypting.h"
-#include "components/audit_log_filter/log_writer/file_name.h"
 
 #include "components/audit_log_filter/audit_encryption.h"
 #include "components/audit_log_filter/audit_error_log.h"
 #include "components/audit_log_filter/audit_log_reader.h"
-#include "components/audit_log_filter/sys_vars.h"
 
 #include <openssl/err.h>
 #include <openssl/evp.h>
@@ -162,9 +160,7 @@ bool FileReaderDecrypting::open(FileInfo *file_info) noexcept {
     return false;
   }
 
-  m_is_rotated =
-      log_writer::FileName::from_path(file_info->name, SysVars::get_file_name())
-          .is_rotated();
+  m_is_rotated = !file_info->is_current;
 
   return true;
 }

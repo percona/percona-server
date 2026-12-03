@@ -1,0 +1,51 @@
+#
+# PS-11934: on component install and uninstall the not rotated log file is
+# found by its full name, and a file named like audit_filter.log.bak is not
+# renamed
+#
+# Files that are not the log file: .bak is not a key ID of an encrypted log
+# A compressed log left by a server that was not shut down is a log file
+#
+# Install renames the log file left behind only
+SELECT @@global.audit_log_filter.file;
+@@global.audit_log_filter.file
+audit_filter.log
+audit_filter.<timestamp>.log.gz
+audit_filter.log
+audit_filter.log.bak
+audit_filter.log.bak.enc
+#
+# Uninstall renames the log file
+audit_filter.<timestamp>.log
+audit_filter.<timestamp>.log.gz
+audit_filter.log.bak
+audit_filter.log.bak.enc
+#
+# An encrypted log left behind is a log file as well
+audit_filter.<timestamp>.log.<key_id>.enc
+audit_filter.log
+audit_filter.log.bak
+audit_filter.log.bak.enc
+#
+# A log file named with .gz is renamed although the log is not compressed
+# restart: --loose-audit_log_filter.file=audit_filter.log.gz
+SELECT @@global.audit_log_filter.file, @@global.audit_log_filter.compression;
+@@global.audit_log_filter.file	@@global.audit_log_filter.compression
+audit_filter.log.gz	NONE
+audit_filter.log.gz
+audit_filter.<timestamp>.log.gz
+#
+# A log rotated in the same second as another one gets a sequence number
+# after the rotation time. When the log file was named audit_filter.enc,
+# such a log looks like an encrypted log left behind for the file name
+# audit_filter. Only a file with the header of an encrypted log is one.
+# restart: --loose-audit_log_filter.file=audit_filter
+SELECT @@global.audit_log_filter.file;
+@@global.audit_log_filter.file
+audit_filter
+audit_filter
+audit_filter.20200101T000000-1.enc
+audit_filter.<timestamp>.20200102T000000-1.enc
+#
+# Cleanup
+# restart:

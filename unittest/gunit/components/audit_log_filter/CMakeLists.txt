@@ -64,3 +64,9 @@ MYSQL_ADD_EXECUTABLE(audit_encryption-t
   ADD_TEST audit_encryption
   LINK_LIBRARIES OpenSSL::Crypto extra::rapidjson extra::boost gunit_small
 )
+
+MYSQL_ADD_EXECUTABLE(audit_file_status-t
+  audit_file_status-t.cc
+  ADD_TEST audit_file_status
+  LINK_LIBRARIES gunit_small
+)

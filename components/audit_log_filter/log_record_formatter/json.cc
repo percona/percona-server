@@ -330,7 +330,7 @@ AuditRecordString LogRecordFormatterJson::apply(
   result.exceptions(std::ios::badbit | std::ios::failbit);
   const auto time_now = std::chrono::system_clock::now();
   const auto timestamp = make_timestamp(time_now);
-  const auto rec_id = make_record_id();
+  const auto rec_id = make_record_id(timestamp);
   const auto &extra = audit_record.extended_info;
   const auto event_name = event_subclass_to_string(audit_record.event);
 
@@ -392,7 +392,7 @@ AuditRecordString LogRecordFormatterJson::apply(
   result.exceptions(std::ios::badbit | std::ios::failbit);
   const auto time_now = std::chrono::system_clock::now();
   const auto timestamp = make_timestamp(time_now);
-  const auto rec_id = make_record_id();
+  const auto rec_id = make_record_id(timestamp);
   const auto event_name = event_subclass_to_string(audit_record.event);
   const auto conn_type_name =
       connection_type_name_to_string(audit_record.event->connection_type);
@@ -458,7 +458,7 @@ AuditRecordString LogRecordFormatterJson::apply(
   result.exceptions(std::ios::badbit | std::ios::failbit);
   const auto time_now = std::chrono::system_clock::now();
   const auto timestamp = make_timestamp(time_now);
-  const auto rec_id = make_record_id();
+  const auto rec_id = make_record_id(timestamp);
   const auto &extra = audit_record.extended_info;
 
   const auto escaped_sql_command = make_escaped_string(extra.sql_command);
@@ -514,7 +514,7 @@ AuditRecordString LogRecordFormatterJson::apply(
   result.exceptions(std::ios::badbit | std::ios::failbit);
   const auto time_now = std::chrono::system_clock::now();
   const auto timestamp = make_timestamp(time_now);
-  const auto rec_id = make_record_id();
+  const auto rec_id = make_record_id(timestamp);
 
   /* clang-format off */
   if (SysVars::get_format_type() == AuditLogFormatType::Json) {
@@ -554,7 +554,7 @@ AuditRecordString LogRecordFormatterJson::apply(
   result.exceptions(std::ios::badbit | std::ios::failbit);
   const auto time_now = std::chrono::system_clock::now();
   const auto timestamp = make_timestamp(time_now);
-  const auto rec_id = make_record_id();
+  const auto rec_id = make_record_id(timestamp);
 
   /* clang-format off */
   if (SysVars::get_format_type() == AuditLogFormatType::Json) {
@@ -594,7 +594,7 @@ AuditRecordString LogRecordFormatterJson::apply(
   result.exceptions(std::ios::badbit | std::ios::failbit);
   const auto time_now = std::chrono::system_clock::now();
   const auto timestamp = make_timestamp(time_now);
-  const auto rec_id = make_record_id();
+  const auto rec_id = make_record_id(timestamp);
 
   const auto esc_query =
       make_escaped_string(query_output(audit_record.extended_info));
@@ -637,7 +637,7 @@ AuditRecordString LogRecordFormatterJson::apply(
   result.exceptions(std::ios::badbit | std::ios::failbit);
   const auto time_now = std::chrono::system_clock::now();
   const auto timestamp = make_timestamp(time_now);
-  const auto rec_id = make_record_id();
+  const auto rec_id = make_record_id(timestamp);
 
   /* clang-format off */
   if (SysVars::get_format_type() == AuditLogFormatType::Json) {
@@ -675,7 +675,7 @@ AuditRecordString LogRecordFormatterJson::apply(
   result.exceptions(std::ios::badbit | std::ios::failbit);
   const auto time_now = std::chrono::system_clock::now();
   const auto timestamp = make_timestamp(time_now);
-  const auto rec_id = make_record_id();
+  const auto rec_id = make_record_id(timestamp);
 
   const auto escaped_user = make_escaped_string(&audit_record.event->user);
   const auto escaped_host = make_escaped_string(&audit_record.event->host);
@@ -715,7 +715,7 @@ AuditRecordString LogRecordFormatterJson::apply(
   result.exceptions(std::ios::badbit | std::ios::failbit);
   const auto time_now = std::chrono::system_clock::now();
   const auto timestamp = make_timestamp(time_now);
-  const auto rec_id = make_record_id();
+  const auto rec_id = make_record_id(timestamp);
   const auto &extra = audit_record.extended_info;
 
   const auto escaped_user = make_escaped_string(extra.user);
@@ -802,7 +802,7 @@ AuditRecordString LogRecordFormatterJson::apply(
   result.exceptions(std::ios::badbit | std::ios::failbit);
   const auto time_now = std::chrono::system_clock::now();
   const auto timestamp = make_timestamp(time_now);
-  const auto rec_id = make_record_id();
+  const auto rec_id = make_record_id(timestamp);
 
   const auto esc_query =
       make_escaped_string(query_output(audit_record.extended_info));
@@ -847,7 +847,7 @@ AuditRecordString LogRecordFormatterJson::apply(
   result.exceptions(std::ios::badbit | std::ios::failbit);
   const auto time_now = std::chrono::system_clock::now();
   const auto timestamp = make_timestamp(time_now);
-  const auto rec_id = make_record_id();
+  const auto rec_id = make_record_id(timestamp);
   const auto escaped_user =
       make_escaped_string(audit_record.extended_info.user);
   const auto escaped_host =
@@ -967,6 +967,8 @@ std::string LogRecordFormatterJson::make_timestamp(
         SysVars::get_debug_time_point_for_rotation());
   });
 
+  DBUG_EXECUTE_IF("audit_log_filter_bookmark_fixed_second",
+                  { tp = 1660039200; });
   std::tm tm;
   static constexpr std::size_t max_buffer_size{32};
   std::string result(max_buffer_size, '\0');

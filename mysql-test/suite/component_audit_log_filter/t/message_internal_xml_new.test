@@ -21,6 +21,12 @@ SELECT audit_log_filter_flush();
 --let $audit_filter_rotate_name=`SELECT audit_log_rotate()`
 --let $audit_filter_log_check_one = $audit_filter_rotate_name
 --source validate_logs_format.inc
+--let XML_ARCHIVE = $audit_filter_log_path/$audit_filter_rotate_name
+--perl
+open(my $in, '<', $ENV{XML_ARCHIVE}) or die $!;
+local $/;
+die "XML record IDs did not restart" unless <$in> =~ /<RECORD_ID>1_/;
+EOF
 --replace_regex /<CONNECTION_ID>[^<]*<\/CONNECTION_ID>/<CONNECTION_ID>[masked]<\/CONNECTION_ID>/ /<RECORD_ID>[^<]*<\/RECORD_ID>/<RECORD_ID>[masked]<\/RECORD_ID>/ /<TIMESTAMP>[^<]*<\/TIMESTAMP>/<TIMESTAMP>[masked]<\/TIMESTAMP>/
 --cat_file $audit_filter_log_path/$audit_filter_rotate_name
 

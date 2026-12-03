@@ -1,0 +1,83 @@
+--source include/have_component_audit_log.inc
+--source include/have_debug.inc
+--source ../inc/audit_tables_init.inc
+--source ../inc/audit_comp_install.inc
+CREATE TABLE t1 (i INT);
+SELECT audit_log_filter_set_filter('ins','{"filter":{"class":{"name":"table_access","event":{"name":"insert","log":true}}}}');
+SELECT audit_log_filter_set_user('%','ins');
+--source clean_all_audit_logs.inc
+SET SESSION DEBUG='+d,audit_log_filter_bookmark_fixed_second';
+INSERT INTO t1 VALUES (1);
+SET @first=audit_log_read_bookmark();
+--let $archive = `SELECT audit_log_rotate()`
+INSERT INTO t1 VALUES (2);
+SET @second=audit_log_read_bookmark();
+SELECT @first=@second AS equal_bookmarks;
+SELECT JSON_EXTRACT(audit_log_read(@second),'$[*].table_access_data.query') AS from_second;
+SELECT audit_log_read('null');
+DROP TABLE t1;
+--source ../inc/audit_comp_uninstall.inc
+--let AUDIT_DIR = `SELECT @@datadir`
+--remove_files_wildcard $AUDIT_DIR audit_filter*
+# A previous current file retains its old mtime when startup renames it.
+--perl
+my $path = "$ENV{AUDIT_DIR}/audit_filter.log";
+open(my $out, '>', $path) or die $!;
+print {$out} '[{"timestamp":"2100-01-01 00:00:00","id":9000000000}]';
+close($out) or die $!;
+utime(946684800, 946684800, $path) or die $!;
+EOF
+# Inject a failed target-status lookup for this symlink during startup.
+# Following it would recover its sentinel ID instead of the readable archive.
+--write_file $AUDIT_DIR/status_fixture.json
+[{"timestamp":"2099-12-31 23:59:59","id":8500000000}]
+EOF
+--perl
+symlink("status_fixture.json", "$ENV{AUDIT_DIR}/audit_filter.20991231T235956.log") or die $!;
+EOF
+--disable_query_log
+SET SESSION DEBUG='+d,audit_log_filter_symlink_status_error';
+--enable_query_log
+--let BOOKMARK_TIMESTAMP = `SELECT DATE_FORMAT(FROM_UNIXTIME(1660039200),'%Y-%m-%d %H:%i:%s')`
+--perl
+my $path = "$ENV{AUDIT_DIR}/audit_filter.20121028T021500-1.enc";
+open(my $out, '>', $path) or die $!;
+print {$out} qq([{"timestamp":"$ENV{BOOKMARK_TIMESTAMP}","id":100},{"timestamp":"$ENV{BOOKMARK_TIMESTAMP}","id":4294967300},{"timestamp":"2098-01-01 01:00:00","id":0}]);
+close($out) or die $!;
+open($out, '>', "$ENV{AUDIT_DIR}/audit_filter.20991231T235957.log") or die $!;
+print {$out} '[{"timestamp":"2099-01-01 02:00:00","id":2}]';
+close($out) or die $!;
+mkdir "$ENV{AUDIT_DIR}/audit_filter.20991231T235958.log" or die $!;
+EOF
+--disable_query_log
+# Restart in standard time while the archive name resolves to daylight time.
+SET SESSION DEBUG='+d,audit_log_filter_second_dst_hour,audit_log_filter_parse_daylight_rotation';
+--enable_query_log
+--source ../inc/audit_comp_install.inc
+if (`SELECT CAST(JSON_EXTRACT(audit_log_read_bookmark(),'$.id') AS UNSIGNED) <= 4294967300 OR JSON_UNQUOTE(JSON_EXTRACT(audit_log_read_bookmark(),'$.timestamp')) <> DATE_FORMAT(FROM_UNIXTIME(1660039200),'%Y-%m-%d %H:%i:%s')`) {
+  --die Startup reused a retained bookmark
+}
+--disable_query_log
+--disable_result_log
+SET @published = audit_log_read_bookmark();
+if (`SELECT CAST(JSON_EXTRACT(@published,'$.id') AS UNSIGNED) >= 9000000000`) {
+  --die Recovery parsed the stale current file
+}
+if (`SELECT CAST(JSON_EXTRACT(@published,'$.id') AS UNSIGNED) >= 8500000000`) {
+  --die Startup followed a link whose target status was unavailable
+}
+SET SESSION DEBUG='-d,audit_log_filter_symlink_status_error';
+--remove_file $AUDIT_DIR/audit_filter.20991231T235956.log
+--remove_file $AUDIT_DIR/status_fixture.json
+SET @recovered = audit_log_read(@published);
+if (`SELECT NOT (JSON_EXTRACT(@recovered,'$[0].id') <=> JSON_EXTRACT(@published,'$.id'))`) {
+  --die Could not read the published 64-bit bookmark
+}
+SELECT audit_log_read('null');
+--enable_query_log
+--enable_result_log
+--remove_file $AUDIT_DIR/audit_filter.20991231T235957.log
+--rmdir $AUDIT_DIR/audit_filter.20991231T235958.log
+--remove_file $AUDIT_DIR/audit_filter.20121028T021500-1.enc
+--source ../inc/audit_comp_uninstall.inc
+--source ../inc/audit_tables_cleanup.inc

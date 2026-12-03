@@ -1,0 +1,90 @@
+--source include/have_component_audit_log.inc
+--source include/have_debug.inc
+--source include/have_component_keyring_file.inc
+--source suite/component_keyring_file/inc/setup_component.inc
+--source ../inc/audit_tables_init.inc
+--source ../inc/audit_comp_install.inc
+CREATE TABLE t1 (i INT);
+SELECT audit_log_filter_set_filter('ins','{"filter":{"class":{"name":"table_access","event":{"name":"insert","log":true}}}}');
+SELECT audit_log_filter_set_user('%','ins');
+--source clean_all_audit_logs.inc
+SET GLOBAL DEBUG='+d,audit_log_filter_debug_timestamp';
+INSERT INTO t1 VALUES (1);
+SET SESSION DEBUG='+d,audit_log_filter_reset_log_bookmark';
+SELECT audit_log_encryption_password_set('review_password');
+INSERT INTO t1 VALUES (2);
+SET SESSION DEBUG='+d,audit_log_filter_reset_log_bookmark';
+--let $archive = `SELECT audit_log_rotate()`
+# The first key already owns the unsuffixed rotation at this second.
+--let ARCHIVE_AFTER_KEY_CHANGE = $archive
+--perl
+die "Expected next archive sequence, got $ENV{ARCHIVE_AFTER_KEY_CHANGE}"
+  unless $ENV{ARCHIVE_AFTER_KEY_CHANGE} =~ /[.]20220809T100100-1[.]log[.].*[.]enc$/;
+EOF
+INSERT INTO t1 VALUES (3);
+SELECT JSON_EXTRACT(audit_log_read('{"start":{"timestamp":"2000-01-01 00:00:00"}}'),'$[*].table_access_data.query') AS returned_queries;
+SELECT audit_log_read('null');
+SET GLOBAL DEBUG='-d,audit_log_filter_debug_timestamp';
+
+--echo #
+--echo # The rotation for a new password cannot rename the log. The password
+--echo # is set, and the function reports the failed rotation. The log for
+--echo # the new password is opened, so no event is lost, and the reader
+--echo # returns the records of the log left behind before those of the new
+--echo # one.
+--echo #
+call mtr.add_suppression("Component audit_log_filter reported: 'Log rotation failed");
+call mtr.add_suppression("Component audit_log_filter reported: 'Failed to rotate audit filter log");
+--source clean_all_audit_logs.inc
+--let $events_lost = SELECT VARIABLE_VALUE FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Audit_log_filter_events_lost'
+--let $lost_before = `$events_lost`
+INSERT INTO t1 VALUES (4);
+SET SESSION DEBUG='+d,audit_log_filter_rotate_rename_failure';
+--error ER_UDF_ERROR
+SELECT audit_log_encryption_password_set('second_password');
+SELECT JSON_EXTRACT(audit_log_encryption_password_get(), '$.password') AS password_in_use;
+INSERT INTO t1 VALUES (5);
+SELECT JSON_EXTRACT(audit_log_read('{"start":{"timestamp":"2000-01-01 00:00:00"}}'),'$[*].table_access_data.query') AS log_left_behind_and_new_log;
+SELECT audit_log_read('null');
+
+--echo # A rotation which cannot rename the log left behind does not rotate
+--echo # the open log ahead of it, and leaves it open
+SELECT audit_log_rotate() LIKE 'ERROR: Log rotation failed%' AS is_rotation_failed;
+INSERT INTO t1 VALUES (6);
+SELECT JSON_EXTRACT(audit_log_read('{"start":{"timestamp":"2000-01-01 00:00:00"}}'),'$[*].table_access_data.query') AS after_failed_rotation;
+SELECT audit_log_read('null');
+SET SESSION DEBUG='-d,audit_log_filter_rotate_rename_failure';
+
+--echo # The next rotation renames both logs, the older one first
+SELECT audit_log_rotate() LIKE 'audit_filter.%' AS is_file_rotated;
+INSERT INTO t1 VALUES (7);
+SELECT JSON_EXTRACT(audit_log_read('{"start":{"timestamp":"2000-01-01 00:00:00"}}'),'$[*].table_access_data.query') AS after_rotation;
+SELECT audit_log_read('null');
+--let $audit_dir = `SELECT @@global.datadir`
+--replace_regex /[.][0-9]{8}T[0-9]{6}(-[0-9]+)?[.]log/.<rotation_time>.log/ /[.][0-9]{8}T[0-9]{6}-[0-9]+[.]enc/.<key_id>.enc/
+--list_files $audit_dir audit_filter.*
+
+--echo # Uninstall renames a log left behind as well, before the log which
+--echo # was written last
+--source clean_all_audit_logs.inc
+INSERT INTO t1 VALUES (8);
+SET SESSION DEBUG='+d,audit_log_filter_rotate_rename_failure';
+--error ER_UDF_ERROR
+SELECT audit_log_encryption_password_set('third_password');
+SET SESSION DEBUG='-d,audit_log_filter_rotate_rename_failure';
+INSERT INTO t1 VALUES (9);
+--let $lost_after = `$events_lost`
+--let $assert_text = no event was lost
+--let $assert_cond = $lost_after = $lost_before
+--source include/assert.inc
+--source ../inc/audit_comp_uninstall.inc
+--replace_regex /[.][0-9]{8}T[0-9]{6}(-[0-9]+)?[.]log/.<rotation_time>.log/ /[.][0-9]{8}T[0-9]{6}-[0-9]+[.]enc/.<key_id>.enc/
+--list_files $audit_dir audit_filter.*
+--source ../inc/audit_comp_install.inc
+SELECT JSON_EXTRACT(audit_log_read('{"start":{"timestamp":"2000-01-01 00:00:00"}}'),'$[*].table_access_data.query') AS after_reinstall;
+SELECT audit_log_read('null');
+
+DROP TABLE t1;
+--source ../inc/audit_comp_uninstall.inc
+--source ../inc/audit_tables_cleanup.inc
+--source suite/component_keyring_file/inc/teardown_component.inc

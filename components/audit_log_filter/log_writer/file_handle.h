@@ -16,6 +16,7 @@
 #ifndef AUDIT_LOG_FILTER_LOG_WRITER_FILE_HANDLE_H_INCLUDED
 #define AUDIT_LOG_FILTER_LOG_WRITER_FILE_HANDLE_H_INCLUDED
 
+#include "components/audit_log_filter/log_file_timestamp.h"
 #include "my_sys.h"
 #include "mysql/plugin_audit.h"
 
@@ -25,6 +26,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -37,6 +39,7 @@ struct PruneFileInfo {
   std::filesystem::path path;
   ulonglong size;
   std::chrono::system_clock::duration age;
+  LogFileTimestamp rotation;
 };
 
 struct FileRotationResult {
@@ -148,8 +151,8 @@ class FileHandle {
    * @param current_file_path Current file path
    * @param result File rotation result
    */
-  static void rotate(const std::filesystem::path &current_file_path,
-                     FileRotationResult *result) noexcept;
+  void rotate(const std::filesystem::path &current_file_path,
+              FileRotationResult *result) noexcept;
 
   /**
    * @brief Get list of rotated log files which may be a subject for pruning.
@@ -170,6 +173,14 @@ class FileHandle {
    * @return true in case file removed successfully, false otherwise
    */
   static bool remove_file(const std::filesystem::path &path) noexcept;
+
+  /**
+   * @brief Remove a rotated log and keep its name reserved.
+   *
+   * @param entry Rotated file selected for pruning
+   * @return true in case file removed successfully, false otherwise
+   */
+  bool remove_file(const PruneFileInfo &entry) noexcept;
 
   /**
    * @brief Find path to not rotated log file if any: a file named as the
@@ -211,6 +222,15 @@ class FileHandle {
   void write_file_direct(const char *record, size_t size) noexcept;
   void flush_direct() noexcept;
   bool fallback_to_buffered_io(uint64_t offset, size_t buf_used) noexcept;
+
+  // Reserved high-water mark for each second represented by pruned files.
+  // Once older labels are compacted, a rotation that revisits any of them
+  // must advance past the largest sequence they could have reserved.
+  std::string m_compacted_through;
+  std::size_t m_compacted_sequence{0};
+  void compact_pruned_sequences() noexcept;
+
+  std::map<std::string, std::size_t> m_pruned_sequences;
 
   File m_file{-1};
   std::filesystem::path m_path;

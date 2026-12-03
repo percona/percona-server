@@ -83,6 +83,8 @@ struct LogFileTimestamp {
   /// a rotated log of the log_file_name given to the constructor
   bool is_named_after_log_file = false;
   std::optional<std::chrono::system_clock::time_point> timestamp;
+  // Local calendar field exactly as written, independent of DST resolution.
+  std::string label;
   std::size_t seq = 0;
 };
 

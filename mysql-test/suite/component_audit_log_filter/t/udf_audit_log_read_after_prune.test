@@ -75,6 +75,24 @@ SET GLOBAL audit_log_filter.max_size = 8192;
 SELECT JSON_EXTRACT(audit_log_read('{"start": {"timestamp": "2000-01-01 00:00:00"}}'), '$[*].table_access_data.query') AS queries;
 SELECT audit_log_read('null');
 
+--echo # Pruning between rotations in the same second must leave distinct names
+SET GLOBAL audit_log_filter.max_size = 0;
+SET SESSION DEBUG = '+d,audit_log_filter_reset_log_bookmark';
+SET @first_name = audit_log_rotate();
+--let $first_file = `SELECT CONCAT(@@global.datadir, @first_name)`
+--file_exists $first_file
+SET GLOBAL audit_log_filter.prune_seconds = 1;
+--disable_result_log
+--error 1
+--file_exists $first_file
+--enable_result_log
+SET GLOBAL audit_log_filter.prune_seconds = 0;
+INSERT INTO t1 VALUES (8);
+SET SESSION DEBUG = '+d,audit_log_filter_reset_log_bookmark';
+SET @next_name = audit_log_rotate();
+SELECT REGEXP_SUBSTR(@first_name, '[0-9]{8}T[0-9]{6}') =
+       REGEXP_SUBSTR(@next_name, '[0-9]{8}T[0-9]{6}') AS same_second,
+       @first_name <> @next_name AS distinct_names;
 --echo #
 --echo # Cleanup
 SET GLOBAL audit_log_filter.max_size = @old_max_size;

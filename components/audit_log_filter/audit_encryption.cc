@@ -105,7 +105,7 @@ std::unique_ptr<EncryptionOptions> EncryptionOptions::generate(
 }
 
 std::unique_ptr<EncryptionOptions> EncryptionOptions::from_json_string(
-    const std::string &json_string) noexcept {
+    const std::string &json_string) noexcept try {
   rapidjson::Document doc;
   doc.Parse(json_string.c_str());
 
@@ -136,6 +136,8 @@ std::unique_ptr<EncryptionOptions> EncryptionOptions::from_json_string(
 
   return std::unique_ptr<EncryptionOptions>(new EncryptionOptions{
       std::move(password), salt, doc["iterations"].GetUint()});
+} catch (...) {
+  return {};
 }
 
 std::size_t EncryptionOptions::get_iterations() const noexcept {

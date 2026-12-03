@@ -42,6 +42,7 @@
 #include <string>
 #include <unordered_set>
 #include <vector>
+#include "my_systime.h"
 
 #include <time.h>  // timelocal(), timegm()
 
@@ -388,8 +389,12 @@ bool generate_keyring_options_id(std::string &options_id,
         SysVars::get_debug_time_point_for_encryption());
   });
 
+  std::tm local_time{};
+  if (!localtime_r(&t, &local_time)) {
+    return false;
+  }
   std::ostringstream local_timestamp;
-  local_timestamp << std::put_time(std::localtime(&t),
+  local_timestamp << std::put_time(&local_time,
                                    kOptionsKeyTimestampFormat.c_str());
   std::string timestamp = local_timestamp.str();
 
@@ -572,18 +577,20 @@ bool check_generate_initial_encryption_options() noexcept {
     replace_legacy_generated_options(options_id);
   }
 
-  SysVars::set_encryption_options_id(options_id);
+  SysVars::set_encryption_options_id(std::move(options_id));
 
   return true;
 }
 
-std::unique_ptr<encryption::EncryptionOptions>
-get_encryption_options() noexcept {
+std::unique_ptr<encryption::EncryptionOptions> get_encryption_options() noexcept
+    try {
   return get_encryption_options(SysVars::get_encryption_options_id());
+} catch (...) {
+  return nullptr;
 }
 
 std::unique_ptr<encryption::EncryptionOptions> get_encryption_options(
-    const std::string &options_id) noexcept {
+    const std::string &options_id) noexcept try {
   std::string options_json_str;
 
   if (options_id.empty() ||
@@ -592,6 +599,8 @@ std::unique_ptr<encryption::EncryptionOptions> get_encryption_options(
   }
 
   return encryption::EncryptionOptions::from_json_string(options_json_str);
+} catch (...) {
+  return nullptr;
 }
 
 bool set_encryption_options(const std::string &password) noexcept {
@@ -630,7 +639,7 @@ bool set_encryption_options(const std::string &password) noexcept {
     return false;
   }
 
-  SysVars::set_encryption_options_id(options_id);
+  SysVars::set_encryption_options_id(std::move(options_id));
 
   return true;
 }
@@ -699,15 +708,14 @@ void prune_encryption_options(
   }
 }
 
-std::string get_options_id_timestamp(const std::string &options_id) noexcept {
+std::string get_options_id_timestamp(const std::string &options_id) {
   return options_id.substr(strlen(kAuthId) + 1);
 }
 
-std::string get_options_id_for_file_name(
-    const std::string &file_name) noexcept {
+std::string get_options_id_for_file_name(const std::string &file_name) {
   std::stringstream ss;
   std::smatch file_match;
-  const std::regex opt_id_regex(file_opt_id_pattern);
+  static const std::regex opt_id_regex(file_opt_id_pattern);
 
   if (std::regex_match(file_name, file_match, opt_id_regex)) {
     ss << kAuthId << "-" << file_match[1].str();

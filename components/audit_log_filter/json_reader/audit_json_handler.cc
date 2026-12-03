@@ -280,7 +280,7 @@ void AuditJsonHandler::before_value() {
 }
 
 void AuditJsonHandler::restart_file() {
-  // The unrotated file can end inside its top-level array or a partial event.
+  // A file can end inside its top-level array or a partial event.
   m_arr_level = 0;
   m_obj_level = 0;
   m_context_stack.clear();

@@ -45,6 +45,7 @@ struct PruneFileInfo {
 struct FileRotationResult {
   int error_code;
   std::string status_string;
+  const char *reason(char *buffer, size_t size) const noexcept;
 };
 
 using PruneFilesList = std::vector<PruneFileInfo>;
@@ -97,7 +98,7 @@ class FileHandle {
    *
    * @return Current log file path
    */
-  [[nodiscard]] std::filesystem::path get_file_path() const noexcept;
+  [[nodiscard]] std::filesystem::path get_file_path() const;
 
   /**
    * @brief Flush data to a log file.

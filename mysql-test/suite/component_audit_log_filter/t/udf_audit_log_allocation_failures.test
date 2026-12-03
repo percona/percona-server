@@ -1,0 +1,84 @@
+--disable_query_log
+--disable_result_log
+--source include/have_component_audit_log.inc
+--source include/have_debug.inc
+--source ../inc/audit_tables_init.inc
+--source ../inc/audit_comp_install.inc
+--disable_query_log
+--disable_result_log
+SET SESSION DEBUG='+d,audit_log_filter_reader_alloc_failure';
+--error ER_UDF_ERROR
+SELECT audit_log_read('{"start":{"timestamp":"2000-01-01 00:00:00"}}');
+SET SESSION DEBUG='-d,audit_log_filter_reader_alloc_failure';
+CALL mtr.add_suppression("Component audit_log_filter reported: .*rotat");
+SET SESSION DEBUG='+d,audit_log_filter_rotate_alloc_failure';
+SET @rotation=audit_log_rotate();
+SET SESSION DEBUG='-d,audit_log_filter_rotate_alloc_failure';
+if (`SELECT COALESCE(@rotation, '') NOT REGEXP "^ERROR: Log rotation failed: '.+'$"`) {
+  --die Rotation allocation failure was not reported
+}
+--let $assert_text = The writer reports a rotation error reason
+--let $assert_file = $MYSQLTEST_VARDIR/log/mysqld.1.err
+--let $assert_select = Failed to rotate audit filter log: [0-9]+, [^'\s]
+--let $assert_count = 1
+--source include/assert_grep.inc
+CALL mtr.add_suppression("Failed to open audit log file, events are not logged");
+SET SESSION DEBUG='+d,audit_log_filter_reopen_path_alloc_failure';
+SET @failed_reopen=audit_log_rotate();
+SET SESSION DEBUG='-d,audit_log_filter_reopen_path_alloc_failure';
+if (`SELECT COALESCE(@failed_reopen,'') NOT LIKE 'ERROR:%'`) {
+  --die Failed reopen was not reported
+}
+SELECT audit_log_rotate();
+SELECT audit_log_rotate();
+--let $dir = `SELECT @@datadir`
+--let $archive = `SELECT audit_log_rotate()`
+--let $saved_max = `SELECT @@global.audit_log_filter.max_size`
+--let PRUNE_FIXTURE = $dir/$archive
+--perl
+open(my $out, '>>', $ENV{PRUNE_FIXTURE}) or die $!;
+print {$out} ' ' x 8192;
+close $out or die $!;
+EOF
+CALL mtr.add_suppression("Component audit_log_filter reported: .*prune audit logs");
+SET SESSION DEBUG='+d,audit_log_filter_prune_list_alloc_failure';
+SET GLOBAL audit_log_filter.max_size=4096;
+--file_exists $dir/$archive
+SET SESSION DEBUG='-d,audit_log_filter_prune_list_alloc_failure';
+--let $assert_text = A failure to list the logs is reported
+--let $assert_file = $MYSQLTEST_VARDIR/log/mysqld.1.err
+--let $assert_select = Could not prune audit logs
+--let $assert_count = 1
+--source include/assert_grep.inc
+SET SESSION DEBUG='+d,audit_log_filter_prune_alloc_failure';
+SET GLOBAL audit_log_filter.max_size=4096;
+--file_exists $dir/$archive
+SET SESSION DEBUG='-d,audit_log_filter_prune_alloc_failure';
+--let $assert_text = A failure to order the logs is reported
+--let $assert_select = Could not prune audit logs
+--let $assert_count = 2
+--source include/assert_grep.inc
+SET GLOBAL audit_log_filter.max_size=4096;
+--error 1
+--file_exists $dir/$archive
+SET GLOBAL audit_log_filter.max_size=0;
+--write_file $dir/audit_filter.20000101T010000.log
+[]
+EOF
+SET SESSION DEBUG='+d,audit_log_filter_prune_list_alloc_failure';
+SET GLOBAL audit_log_filter.prune_seconds=1;
+--file_exists $dir/audit_filter.20000101T010000.log
+--let $assert_text = Age pruning reports a failure to list the logs
+--let $assert_count = 3
+--source include/assert_grep.inc
+SET SESSION DEBUG='-d,audit_log_filter_prune_list_alloc_failure';
+SET GLOBAL audit_log_filter.prune_seconds=1;
+--error 1
+--file_exists $dir/audit_filter.20000101T010000.log
+SET GLOBAL audit_log_filter.prune_seconds=0;
+--eval SET GLOBAL audit_log_filter.max_size=$saved_max
+--source ../inc/audit_comp_uninstall.inc
+--source ../inc/audit_tables_cleanup.inc
+--enable_result_log
+--enable_query_log
+--echo udf_audit_log_allocation_failures OK

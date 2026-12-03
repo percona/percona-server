@@ -32,7 +32,7 @@ class FileWriterDecoratorBase : public FileWriterBase {
    *
    * @return true in case of success, false otherwise
    */
-  bool open() noexcept override;
+  bool open(const std::string &key_id) noexcept override;
 
   /**
    * @brief Finish working with currently active log file before

@@ -28,7 +28,10 @@
 
 #include "my_dbug.h"
 
+#include <algorithm>
 #include <cerrno>
+#include <chrono>
+#include <cstdio>
 #include <exception>
 #include <filesystem>
 #include <memory>
@@ -40,6 +43,11 @@
 namespace audit_log_filter::log_writer {
 
 namespace {
+
+// Delay of the first attempt to open the log again after a failed reopen,
+// and the limit of the delay, which doubles with every failed attempt
+constexpr std::chrono::seconds kReopenMinDelay{1};
+constexpr std::chrono::seconds kReopenMaxDelay{60};
 
 FileWriterPtr get_file_writer(FileHandle &file_handle) {
   /*
@@ -144,6 +152,9 @@ bool LogWriterFile::open() noexcept {
 
 bool LogWriterFile::close() noexcept {
   std::lock_guard<std::mutex> write_guard{m_write_mutex};
+  // No event opens the log again, also when it was closed already by a
+  // failed reopen
+  m_reopen_delay = std::chrono::seconds{0};
   return do_close_file();
 }
 
@@ -174,6 +185,22 @@ bool LogWriterFile::do_open_file() noexcept {
   }
   bool is_new_file = !file_exists;
   bool is_footer_removed = false;
+
+  if (!is_new_file &&
+      (SysVars::get_compression_type() != AuditLogCompressionType::None ||
+       SysVars::get_log_encryption_enabled())) {
+    // A compressed or encrypted file is finished when it is closed, the log
+    // reader does not get to data appended after the end of its stream. The
+    // file is here because a rotation could not rename it, keep the log
+    // closed until one can.
+    std::string error_message =
+        "Cannot append to the compressed or encrypted audit log file ";
+    error_message += file_path.string();
+    error_message += ", it has to be rotated first";
+    LogComponentErr(ERROR_LEVEL, ER_LOG_PRINTF_MSG, error_message.c_str());
+    errno = EEXIST;
+    return false;
+  }
 
   if (!is_new_file) {
     if (!FileHandle::remove_file_footer(
@@ -238,6 +265,25 @@ bool LogWriterFile::do_open_file() noexcept {
 }
 
 bool LogWriterFile::is_opened() const noexcept { return m_is_opened; }
+
+bool LogWriterFile::try_reopen() noexcept {
+  // A log closed by close() has no delay set and stays closed
+  if (m_reopen_delay == std::chrono::seconds{0} ||
+      std::chrono::steady_clock::now() < m_next_reopen_time) {
+    return false;
+  }
+
+  // Like a rotation of a closed log, this first renames a not rotated file
+  // left behind
+  do_rotate(nullptr);
+
+  if (!m_is_opened) {
+    return false;
+  }
+
+  do_prune();
+  return true;
+}
 
 bool LogWriterFile::do_close_file() noexcept {
   if (!m_is_opened) {
@@ -333,7 +379,12 @@ size_t LogWriterFile::write_padding() {
   }
 
   // Padding is only needed for logs encrypted with certain block ciphers.
-  if (SysVars::get_encryption_type() != AuditLogEncryptionType::Aes) {
+  // Without a keyring the log is not encrypted, whatever
+  // audit_log_filter.encryption is set to. Padding written to such a log
+  // follows its footer, which is then not found when the file is opened
+  // again.
+  if (!SysVars::get_log_encryption_enabled() ||
+      SysVars::get_encryption_type() != AuditLogEncryptionType::Aes) {
     return written_size;
   }
 
@@ -408,11 +459,21 @@ void LogWriterFile::do_rotate(FileRotationResult *result) noexcept {
     }
   }
 
-  if (!do_open_file()) {
-    // Events are lost until a later rotation opens the file
-    LogComponentErr(ERROR_LEVEL, ER_LOG_PRINTF_MSG,
-                    "Failed to open audit log file after rotation, events "
-                    "are not logged until the log is rotated again");
+  if (do_open_file()) {
+    m_reopen_delay = std::chrono::seconds{0};
+  } else {
+    // Events are lost until a later rotation or try_reopen() opens the file
+    m_reopen_delay =
+        std::clamp(m_reopen_delay * 2, kReopenMinDelay, kReopenMaxDelay);
+    m_next_reopen_time = std::chrono::steady_clock::now() + m_reopen_delay;
+
+    char message[256];
+    std::snprintf(message, sizeof(message),
+                  "Failed to open audit log file, events are not logged "
+                  "until it is opened. The next attempt is made by a log "
+                  "rotation or by an event written after %lld seconds",
+                  static_cast<long long>(m_reopen_delay.count()));
+    LogComponentErr(ERROR_LEVEL, ER_LOG_PRINTF_MSG, message);
     if (result->error_code == 0) {
       result->error_code = EIO;
       result->status_string = "Failed to open audit log file";

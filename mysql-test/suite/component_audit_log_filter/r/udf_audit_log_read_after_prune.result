@@ -72,6 +72,20 @@ queries
 SELECT audit_log_read('null');
 audit_log_read('null')
 OK
+# Pruning between rotations in the same second must leave distinct names
+SET GLOBAL audit_log_filter.max_size = 0;
+SET SESSION DEBUG = '+d,audit_log_filter_reset_log_bookmark';
+SET @first_name = audit_log_rotate();
+SET GLOBAL audit_log_filter.prune_seconds = 1;
+SET GLOBAL audit_log_filter.prune_seconds = 0;
+INSERT INTO t1 VALUES (8);
+SET SESSION DEBUG = '+d,audit_log_filter_reset_log_bookmark';
+SET @next_name = audit_log_rotate();
+SELECT REGEXP_SUBSTR(@first_name, '[0-9]{8}T[0-9]{6}') =
+REGEXP_SUBSTR(@next_name, '[0-9]{8}T[0-9]{6}') AS same_second,
+@first_name <> @next_name AS distinct_names;
+same_second	distinct_names
+1	1
 #
 # Cleanup
 SET GLOBAL audit_log_filter.max_size = @old_max_size;

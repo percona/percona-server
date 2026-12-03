@@ -1,0 +1,81 @@
+--source include/have_component_audit_log.inc
+--source include/have_debug.inc
+--source ../inc/audit_tables_init.inc
+--source ../inc/audit_comp_install.inc
+--source clean_all_audit_logs.inc
+SET GLOBAL DEBUG='+d,audit_log_filter_debug_timestamp';
+SET SESSION DEBUG='+d,audit_log_filter_reset_log_bookmark';
+SET @first=audit_log_rotate();
+--let $dir = `SELECT @@datadir`
+--let AUDIT_REVIEW_DIR = $dir
+--let $first_file = `SELECT CONCAT(@@datadir,@first)`
+--file_exists $first_file
+--disable_query_log
+--disable_result_log
+SET SESSION DEBUG='+d,audit_log_filter_reset_log_bookmark';
+SET @second=audit_log_rotate();
+SET SESSION DEBUG='+d,audit_log_filter_reset_log_bookmark';
+SET @third=audit_log_rotate();
+--enable_query_log
+--enable_result_log
+SET @saved_max=@@global.audit_log_filter.max_size;
+SET @saved_age=@@global.audit_log_filter.prune_seconds;
+SET GLOBAL audit_log_filter.prune_seconds=1;
+--disable_result_log
+--error 1
+--file_exists $first_file
+--enable_result_log
+SET GLOBAL audit_log_filter.prune_seconds=0;
+SET SESSION DEBUG='+d,audit_log_filter_reset_log_bookmark';
+SET @same=audit_log_rotate();
+if (`SELECT @third NOT LIKE '%-2.log' OR @same NOT LIKE '%-3.log'`) {
+  --die Lost the pruned same-second high-water mark
+}
+SELECT @first <> @same AS distinct_names;
+SET @later=audit_log_rotate();
+SELECT REGEXP_SUBSTR(@later,'[0-9]{8}T[0-9]{6}') > REGEXP_SUBSTR(@first,'[0-9]{8}T[0-9]{6}') AS later_time,
+       REGEXP_LIKE(@later,'[0-9]{8}T[0-9]{6}-[0-9]+[.]') AS has_sequence;
+# Pruning a different timestamp with a high sequence must not consume
+# the first name at an unused second.
+--write_file $dir/audit_filter.20990101T000000-99.log
+EOF
+--perl
+open(my $f,'>>',"$ENV{AUDIT_REVIEW_DIR}/audit_filter.20990101T000000-99.log") or die $!;
+print {$f} ' ' x 10000;
+close $f or die $!;
+EOF
+SET GLOBAL audit_log_filter.max_size=8192;
+--disable_result_log
+--error 1
+--file_exists $dir/audit_filter.20990101T000000-99.log
+--enable_result_log
+SET GLOBAL audit_log_filter.max_size=0;
+SET @other_time=audit_log_rotate();
+SELECT REGEXP_LIKE(@other_time,'[0-9]{8}T[0-9]{6}[.]log$') AS starts_at_zero;
+--disable_query_log
+--disable_result_log
+# Compact several labels, then revisit an older local second. Its pruned
+# name must still be reserved even though its individual entry is gone.
+SET SESSION DEBUG='+d,audit_log_filter_small_reservation_cache';
+--perl
+for my $day (1..5) {
+  my $path=sprintf("%s/audit_filter.202001%02dT000000-12.log", $ENV{AUDIT_REVIEW_DIR}, $day);
+  open(my $f,'>',$path) or die $!; print {$f} '[]'; close($f) or die $!;
+}
+EOF
+SET GLOBAL audit_log_filter.prune_seconds=1;
+SET GLOBAL audit_log_filter.prune_seconds=0;
+SET SESSION DEBUG='+d,audit_log_filter_first_dst_hour';
+if (`SELECT audit_log_rotate() NOT LIKE '%-13.log'`) {
+  --die Compacted reservations lost the high-water mark
+}
+SET SESSION DEBUG='-d,audit_log_filter_first_dst_hour,audit_log_filter_small_reservation_cache';
+--enable_query_log
+--enable_result_log
+SET GLOBAL audit_log_filter.max_size=@saved_max;
+SET GLOBAL audit_log_filter.prune_seconds=@saved_age;
+SET GLOBAL DEBUG='-d,audit_log_filter_debug_timestamp';
+--source ../inc/audit_comp_uninstall.inc
+--let $cleanup_dir = `SELECT @@datadir`
+--remove_files_wildcard $cleanup_dir audit_filter*
+--source ../inc/audit_tables_cleanup.inc

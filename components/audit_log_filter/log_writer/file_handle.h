@@ -202,15 +202,18 @@ class FileHandle {
       std::filesystem::path &file_path) noexcept;
 
   /**
-   * @brief Get list of currently existent audit log file names.
+   * @brief Get the names of the encrypted files in the log directory.
+   *
+   * The list is not limited to the configured file name: a log written
+   * under another audit_log_filter.file value needs its password as long
+   * as the file exists.
    *
    * @param working_dir_name Working directory name
-   * @param file_name Base file name
-   * @param[out] log_names List of audit log file names
+   * @param[out] log_names List of encrypted file names
    * @return true on success, false on directory iteration error
    */
-  [[nodiscard]] static bool get_log_names_list(
-      const std::string &working_dir_name, const std::string &file_name,
+  [[nodiscard]] static bool get_encrypted_log_names(
+      const std::string &working_dir_name,
       std::vector<std::string> &log_names) noexcept;
 
  private:

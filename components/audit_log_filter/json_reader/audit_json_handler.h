@@ -38,6 +38,9 @@ class AuditJsonHandler
                    std::unique_ptr<char, std::function<void(char *)>> out_buff,
                    ulong out_buff_size);
 
+  bool reading_started() const noexcept { return m_reading_start_reached; }
+  void restart_file();
+
   char *get_result_buffer_ptr() noexcept;
 
   /**

@@ -1,0 +1,80 @@
+#
+# PS-12271: SHOW CREATE VIEW on a view that calls a UDF whose init
+#           function sets the character set of its result from a
+#           constant argument
+#
+INSTALL PLUGIN test_udf_extension_services SONAME 'TESTUDFEXTENSIONSERVICES';
+# The init function must run and get the value of the constant
+# argument for COLLATE to accept the result.
+CREATE VIEW v1 AS
+SELECT test_result_charset_with_value('x', 'utf8mb4')
+COLLATE utf8mb4_0900_ai_ci AS c;
+CREATE VIEW v2 AS
+SELECT test_result_charset_with_value('x', 'latin1')
+COLLATE latin1_swedish_ci AS c;
+CREATE VIEW v3 AS
+SELECT CHARSET(test_result_charset_with_value('x', 'cp1251')) AS c;
+# A constant argument that is not a literal.
+CREATE VIEW v4 AS
+SELECT test_result_charset_with_value('x', CONCAT('utf8', 'mb4'))
+COLLATE utf8mb4_0900_ai_ci AS c;
+# Constant arguments with functions that inherit Item_bool_func2 but
+# do not compare with Arg_comparator::compare(). They are evaluated.
+CREATE VIEW v5 AS
+SELECT test_result_charset_with_value('x',
+IF('a' LIKE 'a', 'utf8mb4', 'latin1'))
+COLLATE utf8mb4_0900_ai_ci AS c;
+CREATE VIEW v6 AS
+SELECT test_result_charset_with_value('x',
+IF(STRCMP('a', 'b'), 'latin1', 'utf8mb4'))
+COLLATE latin1_swedish_ci AS c;
+CREATE VIEW v7 AS
+SELECT test_result_charset_with_value('x',
+IF(MBRContains(ST_GeomFromText('POINT(1 1)'),
+ST_GeomFromText('POINT(1 1)')), 'utf8mb4', 'latin1'))
+COLLATE utf8mb4_0900_ai_ci AS c;
+SELECT * FROM v1;
+c
+x
+SELECT * FROM v2;
+c
+x
+SELECT * FROM v3;
+c
+cp1251
+SELECT * FROM v4;
+c
+x
+SELECT * FROM v5;
+c
+x
+SELECT * FROM v6;
+c
+x
+SELECT * FROM v7;
+c
+x
+SHOW CREATE VIEW v1;
+View	Create View	character_set_client	collation_connection
+v1	CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER VIEW `v1` AS select (test_result_charset_with_value('x' AS `'x'`,'utf8mb4' AS `'utf8mb4'`) collate utf8mb4_0900_ai_ci) AS `c`	utf8mb4	utf8mb4_0900_ai_ci
+SHOW CREATE VIEW v2;
+View	Create View	character_set_client	collation_connection
+v2	CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER VIEW `v2` AS select (test_result_charset_with_value('x' AS `'x'`,'latin1' AS `'latin1'`) collate latin1_swedish_ci) AS `c`	utf8mb4	utf8mb4_0900_ai_ci
+SHOW CREATE VIEW v3;
+View	Create View	character_set_client	collation_connection
+v3	CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER VIEW `v3` AS select charset(test_result_charset_with_value('x' AS `'x'`,'cp1251' AS `'cp1251'`)) AS `c`	utf8mb4	utf8mb4_0900_ai_ci
+SHOW CREATE VIEW v4;
+View	Create View	character_set_client	collation_connection
+v4	CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER VIEW `v4` AS select (test_result_charset_with_value('x' AS `'x'`,concat('utf8','mb4') AS `CONCAT('utf8', 'mb4')`) collate utf8mb4_0900_ai_ci) AS `c`	utf8mb4	utf8mb4_0900_ai_ci
+SHOW CREATE VIEW v5;
+View	Create View	character_set_client	collation_connection
+v5	CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER VIEW `v5` AS select (test_result_charset_with_value('x' AS `'x'`,if(('a' like 'a'),'utf8mb4','latin1') AS `IF('a' LIKE 'a', 'utf8mb4', 'latin1')`) collate utf8mb4_0900_ai_ci) AS `c`	utf8mb4	utf8mb4_0900_ai_ci
+SHOW CREATE VIEW v6;
+View	Create View	character_set_client	collation_connection
+v6	CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER VIEW `v6` AS select (test_result_charset_with_value('x' AS `'x'`,if(strcmp('a','b'),'latin1','utf8mb4') AS `IF(STRCMP('a', 'b'), 'latin1', 'utf8mb4')`) collate latin1_swedish_ci) AS `c`	utf8mb4	utf8mb4_0900_ai_ci
+SHOW CREATE VIEW v7;
+View	Create View	character_set_client	collation_connection
+v7	CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER VIEW `v7` AS select (test_result_charset_with_value('x' AS `'x'`,if(mbrcontains(st_geomfromtext('POINT(1 1)'),st_geomfromtext('POINT(1 1)')),'utf8mb4','latin1') AS `IF(MBRContains(ST_GeomFromText('POINT(1 1)'),
+ST_GeomFromText('POINT(1 1)')), 'utf8mb4', 'latin1')`) collate utf8mb4_0900_ai_ci) AS `c`	utf8mb4	utf8mb4_0900_ai_ci
+DROP VIEW v1, v2, v3, v4, v5, v6, v7;
+UNINSTALL PLUGIN test_udf_extension_services;

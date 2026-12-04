@@ -941,6 +941,7 @@ class Item_func_spatial_mbr_rel : public Item_bool_func2 {
     spatial_rel = sp_rel;
   }
   longlong val_int() override;
+  bool uses_comparator() const override { return false; }
   enum Functype functype() const override { return spatial_rel; }
   enum Functype rev_functype() const override {
     switch (spatial_rel) {
@@ -985,6 +986,7 @@ class Item_func_spatial_relation : public Item_bool_func2 {
     Item_func::print(thd, str, query_type);
   }
   longlong val_int() override;
+  bool uses_comparator() const override { return false; }
   bool is_null() override {
     // The superclass implementation only checks is_null on the item's
     // arguments. However, relational functions may return NULL even if the

@@ -190,3 +190,23 @@ usr/lib/mysql/plugin/component_test_event_tracking_consumer_b.so
 usr/lib/mysql/plugin/component_test_event_tracking_consumer_c.so
 # test suite
 usr/lib/mysql-test/*
+usr/lib/mysql/plugin/component_test_udf_services.so
+usr/lib/mysql/plugin/component_test_server_telemetry_metrics.so
+usr/lib/mysql/plugin/component_test_server_telemetry_logs_client.so
+usr/lib/mysql/plugin/component_test_server_telemetry_logs_export.so
+usr/lib/mysql/plugin/component_test_component_deinit.so
+usr/lib/mysql/plugin/test_udf_wrappers.so
+usr/lib/mysql/plugin/component_test_table_access.so
+usr/lib/mysql/plugin/component_test_mysql_system_variable_set.so
+usr/lib/mysql/plugin/component_test_mysql_thd_store_service.so
+usr/lib/mysql/plugin/component_test_server_telemetry_traces.so
+usr/lib/mysql/plugin/debug/component_test_udf_services.so
+usr/lib/mysql/plugin/debug/component_test_component_deinit.so
+usr/lib/mysql/plugin/debug/component_test_table_access.so
+usr/lib/mysql/plugin/debug/component_test_mysql_system_variable_set.so
+usr/lib/mysql/plugin/debug/component_test_server_telemetry_metrics.so
+usr/lib/mysql/plugin/debug/component_test_server_telemetry_logs_client.so
+usr/lib/mysql/plugin/debug/component_test_server_telemetry_logs_export.so
+usr/lib/mysql/plugin/debug/test_udf_wrappers.so
+usr/lib/mysql/plugin/debug/component_test_mysql_thd_store_service.so
+usr/lib/mysql/plugin/debug/component_test_server_telemetry_traces.so

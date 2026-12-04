@@ -1,5 +1,5 @@
 # PS-11078: GitHub Actions build for percona-server trunk on Hetzner cax* arm64,
-# plus a nightly x86_64 gcc-16 build on Hetzner cpx62 (PS-11298).
+# plus nightly x86_64 gcc-16 and clang-23 builds on Hetzner cpx62 (PS-11298).
 # Replaces the Cirrus arm64 tasks before Cirrus shuts down 2026-06-01.
 #
 # PS-11179 (2026-05-28): AWS Graviton fallback path added. Hetzner remains the
@@ -22,9 +22,9 @@
 # branch's own self-contained builds.yml (its boost version, cmake/apt deltas).
 #
 # PS-11298: the provisioning + build chain lives in build-chain.yml
-# (workflow_call) and is called once per arch below: `arm64` on every event,
-# `amd64` (gcc-16 on Hetzner cpx62, EC2 c7i.4xlarge fallback) on the
-# RelWithDebInfo nightly only. This file keeps the triggers, the
+# (workflow_call) and is called below: `arm64` once on every event, `amd64`
+# (Hetzner cpx62, EC2 c7i.4xlarge fallback) once per compiler configuration
+# on the RelWithDebInfo nightly only. This file keeps the triggers, the
 # authorization gate and the per-event build_type / MTR suite pick.
 #
 # Notes for follow-ups (per Przemek DM 2026-05-27):
@@ -249,12 +249,72 @@ jobs:
       GHA_RUNNER_PAT:          ${{ secrets.GHA_RUNNER_PAT }}
       AWS_ROLE_ARN:            ${{ secrets.AWS_ROLE_ARN }}
 
-  # amd64 gcc-16 on the RelWithDebInfo dispatch path only (the nightly), never
-  # on per-PR Debug builds. Adds gcc-16 on Ubuntu 26.04 plus x86_64 MTR. Azure
-  # Pipelines builds gcc-16 only on 24.04 and runs no MTR on x86_64.
+  # amd64 on the RelWithDebInfo dispatch path only (the nightly), never on
+  # per-PR Debug builds. The nightly builds the newest gcc and clang
+  # configurations that Azure Pipelines builds, one chain each, on Ubuntu
+  # 26.04 plus x86_64 MTR. Azure builds them on 24.04 and runs no MTR on
+  # x86_64. Each leg sets its own build_type, so the Debug legs run on the
+  # RelWithDebInfo nightly too.
   amd64:
     needs: dispatch
     if: github.event_name == 'workflow_dispatch' && inputs.build_type == 'RelWithDebInfo'
+    # GitHub names each leg "amd64 (<name>)" from the name vector, and the
+    # skipped job on pull requests shows as "amd64".
+    strategy:
+      fail-fast: false
+      matrix:
+        name:
+          - gcc-16 RelWithDebInfo
+          - gcc-16 Debug
+          - gcc-16 Debug INVERTED
+          - clang-23 Debug
+          - clang-23 RelWithDebInfo
+        include:
+          - name: gcc-16 RelWithDebInfo
+            compiler: gcc
+            compiler_ver: '16'
+            build_type: RelWithDebInfo
+            build_params_type: normal
+            name_suffix: ''
+            ccache_key_suffix: '-16-amd64'
+            mtr_suite: binlog_nogtid
+            ccache_maxsize: 8G
+          - name: gcc-16 Debug
+            compiler: gcc
+            compiler_ver: '16'
+            build_type: Debug
+            build_params_type: normal
+            name_suffix: '-gcc16-dbg'
+            ccache_key_suffix: '-16-amd64'
+            mtr_suite: main.1st
+            ccache_maxsize: 4G
+          - name: gcc-16 Debug INVERTED
+            compiler: gcc
+            compiler_ver: '16'
+            build_type: Debug
+            build_params_type: inverted
+            name_suffix: '-gcc16-inv'
+            ccache_key_suffix: '-16-amd64'
+            mtr_suite: main.1st
+            ccache_maxsize: 4G
+          - name: clang-23 Debug
+            compiler: clang
+            compiler_ver: '23'
+            build_type: Debug
+            build_params_type: normal
+            name_suffix: '-clang23-dbg'
+            ccache_key_suffix: '-23-amd64'
+            mtr_suite: main.1st
+            ccache_maxsize: 4G
+          - name: clang-23 RelWithDebInfo
+            compiler: clang
+            compiler_ver: '23'
+            build_type: RelWithDebInfo
+            build_params_type: normal
+            name_suffix: '-clang23-rel'
+            ccache_key_suffix: '-23-amd64'
+            mtr_suite: binlog_nogtid
+            ccache_maxsize: 8G
     permissions:
       contents: read
       id-token: write
@@ -262,12 +322,16 @@ jobs:
     with:
       arch: amd64
       hetzner_server_types: cpx62
+      hetzner_location_offset: ${{ strategy.job-index }}
       aws_instance_type: c7i.4xlarge
-      compiler_ver: '16'
-      ccache_key_suffix: '-16-amd64'
-      build_type:     ${{ needs.dispatch.outputs.build_type }}
-      mtr_suite:      ${{ needs.dispatch.outputs.mtr_suite }}
-      ccache_maxsize: ${{ needs.dispatch.outputs.ccache_maxsize }}
+      compiler:          ${{ matrix.compiler }}
+      compiler_ver:      ${{ matrix.compiler_ver }}
+      build_params_type: ${{ matrix.build_params_type }}
+      name_suffix:       ${{ matrix.name_suffix }}
+      ccache_key_suffix: ${{ matrix.ccache_key_suffix }}
+      build_type:        ${{ matrix.build_type }}
+      mtr_suite:         ${{ matrix.mtr_suite }}
+      ccache_maxsize:    ${{ matrix.ccache_maxsize }}
       force_provider: ${{ github.event_name == 'workflow_dispatch' && inputs.force_provider || 'auto' }}
       debug_keep_vm:  ${{ inputs.debug_keep_vm == true }}
     secrets:

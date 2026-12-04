@@ -51,18 +51,19 @@ typedef double vec_dist_func_t(const char *a, const char *b, uint32_t dims);
 
   HNSW_SUCCESS      Operation completed successfully (for nn_search_next():
                     a SearchHit was yielded).
-  HNSW_NOT_FOUND    From load_node_cb: graph references a node that has no
-                    persisted row. Persisted neighbor lists only name nodes
-                    with a row, so this means the store was damaged; marks
-                    the stub NODE_LOST.
-                    From nn_search_next(): end of the streaming search (no
-                    more hits).
+  HNSW_NOT_FOUND    From nn_search_next(): end of the streaming search (no
+                    more hits). Not a failure, and never returned by any
+                    other HNSW operation or Persistor callback.
   HNSW_CORRUPTED    Graph structure is inconsistent: a reference to a
                     neighbor was found on a layer where that node is not
                     present (node->layer() is below the layer being searched
-                    or rewired), or load_node_cb supplied a neighbor list
+                    or rewired), load_node_cb supplied a neighbor list
                     whose size does not match the node's layer and M (see
-                    load_node_neighbors()). Not expected on a healthy store;
+                    load_node_neighbors()), or load_node_cb found that the
+                    graph references a node which has no persisted row
+                    (persisted neighbor lists only name nodes with a row,
+                    see copy_neighbors_to_persist()). Not expected on a
+                    healthy store;
                     typically means a bug or durable corruption. Callers
                     should treat it like a permanent index failure (not
                     retryable).
@@ -134,18 +135,19 @@ enum HnswResult {
         load_node_neighbors() (allocates neighbor storage and wires slots).
         load_node_neighbors() returns HnswResult; propagate that value
         unchanged (including HNSW_OOM_GRAPH). Never upgrade a non-success
-        HnswResult to HNSW_SUCCESS. Only return HNSW_SUCCESS after all load_*
-        helpers succeeded; HNSW then marks the node NODE_COMPLETE.
-        Return HNSW_NOT_FOUND only when the node id is referenced by the graph
+        HnswResult to HNSW_SUCCESS.
+        Only return HNSW_SUCCESS after all load_* helpers succeeded; HNSW
+        then marks the node NODE_COMPLETE.
+        Return HNSW_CORRUPTED when the node id is referenced by the graph
         but has no persisted row. HNSW persists neighbor lists that only name
         nodes with a row, so this should not happen unless the store was
-        damaged.
-        HNSW marks the stub as NODE_LOST and search/insert skip it.
+        damaged. Never return HNSW_NOT_FOUND: it is reserved for the end of
+        a streaming search (nn_search_next()). HNSW_CORRUPTED, either for a
+        missing row or from load_node_neighbors (neighbor ids of the wrong
+        size for the layer), leaves the stub NODE_DUMMY and is propagated,
+        but a retry reading the same data fails the same way.
         Return HNSW_ERROR_CB on other callback failures (e.g. I/O);
         HNSW leaves the stub NODE_DUMMY and propagates the error.
-        HNSW_CORRUPTED from load_node_neighbors (neighbor ids of the wrong
-        size for the layer) also leaves the stub NODE_DUMMY, but a retry
-        reading the same data fails the same way.
         HNSW_OOM_GRAPH from load_node_neighbors likewise leaves the stub
         NODE_DUMMY so load_node_cb may be retried; a successful retry
         re-allocates neighbor storage and leaks the prior arena block
@@ -250,10 +252,10 @@ class HNSW {
 
       Loaded node case:
         NODE_DUMMY  --set_complete()--> NODE_COMPLETE   (successful lazy load)
-        NODE_DUMMY  --set_lost()-----> NODE_LOST
-         (load_node_cb returned HNSW_NOT_FOUND only)
-        NODE_DUMMY stays NODE_DUMMY on HNSW_ERROR_CB/HNSW_OOM_GRAPH
-         (retryable; load_node_cb() can be called again).
+        NODE_DUMMY stays NODE_DUMMY on any load_node_cb failure:
+         HNSW_ERROR_CB/HNSW_OOM_GRAPH are retryable (load_node_cb() can be
+         called again); HNSW_CORRUPTED (e.g. missing row) is permanent and
+         the caller is expected to stop using the index.
 
     Meaning:
       NODE_NEW      Fresh insert allocation (Node::create(..., NODE_NEW)).
@@ -276,13 +278,6 @@ class HNSW {
       NODE_DUMMY    Lazy-load stub: id known, layer/vec/neighbors not valid yet.
                     Created via Node::create(..., NODE_DUMMY) for neighbor ids
                     seen before the node is loaded (see load_node_neighbors()).
-      NODE_LOST     Node is unusable; accessors must not be used. May remain as
-                    a neighbor-slot pointer; search skips it.
-                    Cause: load_node_cb returned HNSW_NOT_FOUND — the id
-                    is still referenced (e.g. in a persisted neighbor list)
-                    but the node itself has no persisted row. Persisted lists
-                    only name nodes with a row (copy_neighbors_to_persist()),
-                    so this means the store was damaged;
       NODE_FAILED   Node is unusable and must not be used by search; layer
                     and vector are set, but neighbors list might be incomplete.
                     Causes: (1) failed insert_cb while NODE_LINKING;
@@ -291,7 +286,7 @@ class HNSW {
                     FAILED so reverse edges are skipped by search.
 
     Search expands only NODE_COMPLETE neighbors (loads DUMMY, skips LINKING
-    and LOST/FAILED). NODE_NEW must not be observed on search/insert graph edges
+    and FAILED). NODE_NEW must not be observed on search/insert graph edges
     (debug builds assert). Insert reverse-edge selection may also use
     NODE_LINKING so a concurrent in-progress insert can be linked before it
     is published; that path uses the LINKING node's vector, not its neighbor
@@ -302,7 +297,6 @@ class HNSW {
     NODE_LINKING,
     NODE_COMPLETE,
     NODE_DUMMY,
-    NODE_LOST,
     NODE_FAILED
   };
 
@@ -367,13 +361,13 @@ class HNSW {
 
     @return HNSW_SUCCESS on success; HNSW_ERROR_CB if a Persistor callback
             fails (insert_cb / update_neighbors_cb / update_entry_point_cb, or
-            load_node_cb during neighbor search / reverse-link prune; missing
-            nodes via HNSW_NOT_FOUND are skipped and do not fail insert);
+            load_node_cb during neighbor search / reverse-link prune);
             HNSW_CORRUPTED if a neighbor reference is found on a layer where
             that node is not present (during descent, construction search, or
-            reverse-link prune); HNSW_OOM_GRAPH if arena / graph-map
-            allocation fails; or HNSW_OOM_CONTEXT if per-insert scratch
-            allocation fails.
+            reverse-link prune) or load_node_cb reports the graph as damaged
+            (e.g. a referenced node has no persisted row);
+            HNSW_OOM_GRAPH if arena / graph-map allocation fails;
+            or HNSW_OOM_CONTEXT if per-insert scratch allocation fails.
             Even failed insert() call consumes @p id and it must not be reused
             for a later insert() — including early HNSW_OOM_GRAPH before the
             node is entered into the map (where a reuse might appear to work).
@@ -461,7 +455,7 @@ class HNSW {
                                           scratch_buffer.data());
         if (rc != HNSW_SUCCESS) {
           // We tried to load some neighbors during the search but failed
-          // due to callback or other error (HNSW_NOT_FOUND is OK though).
+          // due to callback, graph corruption or other error.
           // Propagate the error to the caller and let it decide what to do.
           //
           // The node will be marked as failed by the scope guard. The real
@@ -485,7 +479,7 @@ class HNSW {
                                      persistor_ctx, scratch_buffer.data());
         if (rc != HNSW_SUCCESS) {
           // We tried to load some neighbors during the search but failed
-          // due to callback or other error (HNSW_NOT_FOUND is OK though).
+          // due to callback, graph corruption or other error.
           // Propagate the error to the caller and let it decide what to do.
           //
           // We can't link the new node to other nodes properly. The new node
@@ -553,7 +547,7 @@ class HNSW {
                 // Nodes in the NODE_NEW state are not yet part of the graph.
                 assert(nb_state != NODE_NEW);
 
-                // Skip nodes which are lost/failed.
+                // Skip nodes which are failed.
                 //
                 // NB: Note that unlike in search case we don't skip nodes in
                 //     the process of being linked here. The rationale is:
@@ -563,19 +557,15 @@ class HNSW {
                 //    node itself, in the candidate list anyway.
                 // 3) They represent work done by concurrent insertions, which
                 //    we probably don't want to throw away.
-                if (nb_state == NODE_LOST || nb_state == NODE_FAILED) continue;
+                if (nb_state == NODE_FAILED) continue;
 
-                // Load the neighbor if it is not loaded yet; skip if missing.
+                // Load the neighbor if it is not loaded yet.
                 if (nb_state == NODE_DUMMY) {
                   const HnswResult load_rc = load_node(persistor_ctx, nb);
-                  if (load_rc == HNSW_NOT_FOUND) {
-                    assert(nb->state() == NODE_LOST);
-                    continue;
-                  }
                   if (load_rc != HNSW_SUCCESS) {
-                    // We have got callback or some other error while loading
-                    // the neighbor. Propagate the error to the caller and let
-                    // it decide what to do.
+                    // We have got callback, corruption or some other error
+                    // while loading the neighbor. Propagate the error to the
+                    // caller and let it decide what to do.
                     //
                     // This means that we can't back-link new node properly.
                     // The new node is marked as failed by the scope guard.
@@ -609,7 +599,7 @@ class HNSW {
 
               assert(selected == std::min(Mmax, candidate_neighbors.size()));
 
-              // If some candidates were skipped as LOST / FAILED,
+              // If some candidates were skipped as FAILED,
               // select_neighbors may return fewer than Mmax; clear the tail so
               // write-back does not leave stale pointers past the packed
               // prefix.
@@ -1131,10 +1121,10 @@ class HNSW {
     @return {.first = HNSW_SUCCESS, .second = hit} for the next neighbor;
             {.first = HNSW_NOT_FOUND, .second = {0, 0}} when the stream is
             exhausted; on load/search failure during a batch refill, .first
-            is the failure HnswResult (typically HNSW_ERROR_CB, HNSW_OOM_GRAPH,
-            or HNSW_OOM_CONTEXT) and .second is {0, 0}. After any failure
-            other than end-of-stream HNSW_NOT_FOUND, do not call
-            nn_search_next() again; the context is unspecified — call
+            is the failure HnswResult (HNSW_ERROR_CB, HNSW_CORRUPTED,
+            HNSW_OOM_GRAPH, or HNSW_OOM_CONTEXT) and .second is {0, 0}.
+            After any failure other than end-of-stream HNSW_NOT_FOUND, do not
+            call nn_search_next() again; the context is unspecified — call
             reset() before nn_search_start() on the same context.
   */
   std::pair<HnswResult, SearchHit> nn_search_next(NNSearchContext *ctx) {
@@ -1253,7 +1243,7 @@ class HNSW {
     @param persistor_ctx  Context passed to load_node_cb.
 
     @return HNSW_SUCCESS if the entry point was loaded and published.
-            On failure (HNSW_NOT_FOUND / HNSW_ERROR_CB / HNSW_OOM_GRAPH)
+            On failure (HNSW_CORRUPTED / HNSW_ERROR_CB / HNSW_OOM_GRAPH)
             the instance is no longer usable and must be destroyed.
   */
   HnswResult init_from_entry_point(uint64_t id,
@@ -1272,8 +1262,8 @@ class HNSW {
 
     const HnswResult load_rc = load_node(persistor_ctx, node);
     if (load_rc != HNSW_SUCCESS) {
-      // EP not published. Node remains in m_nodes as LOST (NOT_FOUND) or
-      // DUMMY (ERROR_CB). Instance is not usable; caller should destroy it.
+      // EP not published. Node remains in m_nodes as DUMMY. Instance is not
+      // usable; caller should destroy it.
       // It is up to the caller to decide if it wants to retry with a new
       // instance (e.g. if callback error is transient).
       return load_rc;
@@ -1392,8 +1382,8 @@ class HNSW {
     Check internal graph consistency (debug builds only).
 
     Intended for a quiescent index (no concurrent insert/search): NODE_NEW
-    and NODE_LINKING must not be present. NODE_DUMMY, NODE_LOST, and
-    NODE_FAILED stubs are allowed in m_nodes and as neighbor pointers of
+    and NODE_LINKING must not be present. NODE_DUMMY and NODE_FAILED
+    stubs are allowed in m_nodes and as neighbor pointers of
     COMPLETE nodes; their layer / neighbor storage is not inspected.
     Neighbor-list invariants are checked only for NODE_COMPLETE nodes.
 
@@ -1432,7 +1422,7 @@ class HNSW {
       // Lazy-load stubs / failed inserts: id is known, but layer/neighbors
       // are not all valid. They may remain in m_nodes and as edges from
       // COMPLETE nodes (including after insert_cb -> NODE_FAILED).
-      if (state == NODE_DUMMY || state == NODE_LOST || state == NODE_FAILED) {
+      if (state == NODE_DUMMY || state == NODE_FAILED) {
         continue;
       }
       if (state != NODE_COMPLETE) {
@@ -1515,14 +1505,13 @@ class HNSW {
             return false;
           }
           // COMPLETE neighbors must exist on this layer (top layer >= lc).
-          // DUMMY/LOST/FAILED stubs are allowed as edges; do not call layer()
+          // DUMMY/FAILED stubs are allowed as edges; do not call layer()
           // on them.
           if (nb_state == NODE_COMPLETE) {
             if (nb->layer() < lc) {
               return false;
             }
-          } else if (nb_state != NODE_DUMMY && nb_state != NODE_LOST &&
-                     nb_state != NODE_FAILED) {
+          } else if (nb_state != NODE_DUMMY && nb_state != NODE_FAILED) {
             return false;
           }
           ++degree;
@@ -1596,13 +1585,6 @@ class HNSW {
       m_state.store(NODE_COMPLETE);
     }
 
-    void set_lost() {
-#ifndef NDEBUG
-      // NODE_DUMMY: failed lazy load.
-      assert(m_state.load() == NODE_DUMMY);
-#endif
-      m_state.store(NODE_LOST);
-    }
     void set_failed() {
 #ifndef NDEBUG
       // NODE_LINKING: insert aborted (failed insert_cb, mid-insert load/
@@ -1799,12 +1781,12 @@ class HNSW {
 
     Nodes that are not NODE_COMPLETE are skipped, and validate() says which
     ones those can be: a NODE_DUMMY stub has no vector or neighbors to
-    write, a NODE_LOST one has no row to write them to, and a NODE_FAILED
-    insert has neither. NODE_NEW and NODE_LINKING cannot appear, because
-    they mean an insert is in flight - asserted rather than skipped, since
-    this is not thread-safe against insert() in the first place, like
-    init_from_entry_point() and validate(): the graph must be quiescent,
-    which it is at the end of a build.
+    write, and a NODE_FAILED insert has no row to write them to.
+    NODE_NEW and NODE_LINKING cannot appear, because they mean an insert is
+    in flight - asserted rather than skipped, since this is not thread-safe
+    against insert() in the first place, like init_from_entry_point() and
+    validate(): the graph must be quiescent, which it is at the end of a
+    build.
 
     A skipped node can still be named by the neighbor list of one that is
     written, which validate() allows too. A caller that needs every node
@@ -1879,9 +1861,9 @@ class HNSW {
     Copy a node's neighbor lists to @p out for update_neighbors_cb(), keeping
     only neighbors the persistor has a row for: NODE_COMPLETE ones, and
     NODE_DUMMY stubs, which came from a persisted list. A NODE_LINKING
-    neighbor's row is not committed yet, and a NODE_FAILED or NODE_LOST one
-    has none, so persisting their ids would leave a reference that a reload
-    cannot resolve. A LINKING neighbor persists this list itself once it is
+    neighbor's row is not committed yet, and a NODE_FAILED one has none,
+    so persisting their ids would leave a reference that a reload cannot
+    resolve. A LINKING neighbor persists this list itself once it is
     complete.
 
     Each layer's list is packed, so the copy stops at its first empty slot,
@@ -1927,7 +1909,7 @@ class HNSW {
     Documented post-failure states (validate(possibly_failed_cbs=true)):
       - Non-empty m_nodes with a null entry point: first-node insert_cb or
         update_entry_point_cb failed (node is NODE_FAILED), or
-        init_from_entry_point() failed after emplace (stub stays DUMMY/LOST).
+        init_from_entry_point() failed after emplace (stub stays DUMMY).
       - Non-null entry point below the highest COMPLETE layer: a later insert
         became COMPLETE (insert_cb succeeded) but update_entry_point_cb failed
         when raising EP, or insert returned earlier from update_neighbors_cb
@@ -2077,8 +2059,7 @@ class HNSW {
                            @p result node is present on @p layer.
 
     @return HNSW_SUCCESS on success, or an HnswResult from load_node() /
-            load_node_cb (HNSW_NOT_FOUND is skipped per neighbor; other
-            failures are returned to the caller).
+            load_node_cb (any failure is returned to the caller).
   */
   HnswResult search_layer_ef_1(const char *q, NodeDist *result, uint8_t layer,
                                PersistorContext *persistor_ctx,
@@ -2110,22 +2091,17 @@ class HNSW {
         // Nodes in the NODE_NEW state are not yet part of the graph.
         assert(neighbor_state != NODE_NEW);
 
-        // Skip nodes which are in the process of being linked or lost/failed.
+        // Skip nodes which are in the process of being linked or failed.
         // The former might not have proper neighbor list on this layer
         // yet, so by following them we might end up in the graph deadend.
         // OTOH such nodes represent rows which should not be visible to
         // the current search anyway, so it is safe to skip them.
-        if (neighbor_state == NODE_LINKING || neighbor_state == NODE_LOST ||
-            neighbor_state == NODE_FAILED)
+        if (neighbor_state == NODE_LINKING || neighbor_state == NODE_FAILED)
           continue;
 
-        // Load the neighbor if it is not loaded yet; skip if lost.
+        // Load the neighbor if it is not loaded yet.
         if (neighbor_state == NODE_DUMMY) {
           const HnswResult load_rc = load_node(persistor_ctx, neighbor);
-          if (load_rc == HNSW_NOT_FOUND) {
-            assert(neighbor->state() == NODE_LOST);
-            continue;
-          }
           if (load_rc != HNSW_SUCCESS) return load_rc;
         }
 
@@ -2177,8 +2153,7 @@ class HNSW {
                            all nodes in @p result are present on @p layer.
 
     @return HNSW_SUCCESS on success, or an HnswResult from load_node() /
-            load_node_cb (HNSW_NOT_FOUND is skipped per neighbor; other
-            failures are returned to the caller).
+            load_node_cb (any failure is returned to the caller).
   */
   HnswResult search_layer(const char *q, SearchLayerResult *result, size_t ef,
                           uint8_t layer, PersistorContext *persistor_ctx,
@@ -2237,8 +2212,7 @@ class HNSW {
                            present on @p layer.
 
     @return HNSW_SUCCESS on success, or an HnswResult from load_node() /
-            load_node_cb (HNSW_NOT_FOUND is skipped per neighbor; other
-            failures are returned to the caller).
+            load_node_cb (any failure is returned to the caller).
   */
   HnswResult search_layer_core(const char *q, SearchLayerResult *result,
                                NodeDistMinQueue *candidates,
@@ -2280,7 +2254,7 @@ class HNSW {
         // Nodes in the NODE_NEW state are not yet part of the graph.
         assert(e_state != NODE_NEW);
 
-        // Skip nodes which are in the process of being linked or lost/failed.
+        // Skip nodes which are in the process of being linked or failed.
         // Let us discuss the rationale for the former in more detail.
         // There are two cases to consider:
         // 1. We are executing a search or a streaming search and
@@ -2302,17 +2276,11 @@ class HNSW {
         //    might get slightly worse graph as result, but this situation
         //    should be rare and will be eventually remedied by the later
         //    insertions.
-        if (e_state == NODE_LINKING || e_state == NODE_LOST ||
-            e_state == NODE_FAILED)
-          continue;
+        if (e_state == NODE_LINKING || e_state == NODE_FAILED) continue;
 
-        // Load the neighbor if it is not loaded yet; skip if missing.
+        // Load the neighbor if it is not loaded yet.
         if (e_state == NODE_DUMMY) {
           const HnswResult load_rc = load_node(persistor_ctx, e);
-          if (load_rc == HNSW_NOT_FOUND) {
-            assert(e->state() == NODE_LOST);
-            continue;
-          }
           if (load_rc != HNSW_SUCCESS) return load_rc;
         }
 
@@ -2509,30 +2477,31 @@ class HNSW {
             persistor_ctx, *this, static_cast<LoadNodeHandle>(node));
         if (loaded == HNSW_SUCCESS) {
           node->set_complete();
-        } else if (loaded == HNSW_NOT_FOUND) {
-          node->set_lost();
+          return HNSW_SUCCESS;
         }
+        // HNSW_NOT_FOUND is reserved for the end of a streaming search, and
+        // must not leak out of a search through this path, where callers
+        // would mistake it for one. A missing row is HNSW_CORRUPTED.
+        // Debug builds assert; production builds report it as HNSW_CORRUPTED.
+        assert(loaded != HNSW_NOT_FOUND);
         // On HNSW_ERROR_CB / HNSW_OOM_GRAPH leave the stub as NODE_DUMMY for
         // a possible retry. HNSW_CORRUPTED leaves it NODE_DUMMY too; the
         // caller is expected to treat it as a permanent index failure.
-        return loaded;
+        return loaded == HNSW_NOT_FOUND ? HNSW_CORRUPTED : loaded;
       }
       case NODE_COMPLETE:
         return HNSW_SUCCESS;
-      case NODE_LOST:
-        return HNSW_NOT_FOUND;
       case NODE_NEW:
       case NODE_LINKING:
       case NODE_FAILED:
       default:
         // NODE_NEW/LINKING/FAILED are insert-owned, not loadable stubs, and
         // must not appear on this path. Debug builds assert. In a production
-        // build, if this impossible case is somehow hit, returning
-        // HNSW_NOT_FOUND is the safest choice: callers treat it like a skip
-        // (same as LOST) and do not attempt to use the node or escalate to a
-        // hard CB error.
+        // build, if this impossible case is somehow hit, report it as graph
+        // corruption so the caller does not use the node and stops using
+        // the index.
         assert(false);
-        return HNSW_NOT_FOUND;
+        return HNSW_CORRUPTED;
     }
   }
 };

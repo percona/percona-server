@@ -61,9 +61,9 @@ nodes=3 distinct_ids=3 distinct_base_pks=3 dup_ids=0 dup_base_pks=0 labels_conti
 DROP TABLE t1;
 #
 # The same, found by a search instead of the load: the entry point
-# loads, and a node the search then faults in is missing. HNSW marks it
-# lost and will not retry it, so a later search that answered would
-# quietly leave it out. The index is refused until rebuilt instead.
+# loads, and a node the search then faults in is missing. HNSW reports
+# the graph as corrupt rather than leave the node out of the answer,
+# and the index is refused until rebuilt.
 #
 CREATE TABLE t2 (id BIGINT UNSIGNED PRIMARY KEY,
 v VECTOR(4) NOT NULL,

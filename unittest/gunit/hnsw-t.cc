@@ -19,6 +19,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <optional>
@@ -818,93 +819,118 @@ TEST_F(HnswTest, LoadNodeIdempotent) {
 
 TEST_F(HnswTest, AdjacentPruneShortListZeroFillsTail) {
   // Reverse-link prune on a full adjacent list can see fewer than Mmax usable
-  // candidates when some neighbors are NODE_LOST / fail to lazy-load. The
-  // write-back must pack the selected prefix and nullptr-fill the tail.
-  constexpr size_t kDimsLocal = 2;
+  // candidates when some neighbors are NODE_FAILED, as those are skipped. The
+  // write-back must pack the selected prefix and nullptr-fill the tail rather
+  // than leave stale pointers (to failed or duplicate nodes) after it.
   constexpr size_t kMLocal = 2;  // layer-0 Mmax = 4
-  constexpr size_t kEfConstructionLocal = 16;
-  constexpr size_t kNumPoints = 80;
-  constexpr uint64_t kSeed = 424242;
+  constexpr size_t kMmax0 = 2 * kMLocal;
+  RecordingPersistor::Context store;
+  store.dims = kDims;
+  LoadTestHnsw index(kDims, euclidean, kMLocal, kEfConstruction);
 
-  RoundTripFixture fixture =
-      make_random_round_trip_fixture(kDimsLocal, kNumPoints, kSeed);
-  LoadTestHnsw built(kDimsLocal, euclidean, kMLocal, kEfConstructionLocal);
-  populate_round_trip_index(built, &fixture);
+  // Layer-0 neighbor ids of every complete node, as held in memory. Unlike
+  // the persisted copy, this includes failed neighbors and stale slots.
+  const auto layer0_lists = [&index]() {
+    std::map<uint64_t, std::vector<uint64_t>> out;
+    const HnswResult rc = index.for_each_node_sorted(
+        [&](uint64_t id, uint64_t, const char *, uint8_t layer,
+            LoadTestHnsw::NeighborIdRange nbrs) -> HnswResult {
+          const size_t begin = stored_layer0_begin(layer, kMLocal);
+          const size_t end = stored_layer0_end(layer, kMLocal);
+          size_t i = 0;
+          for (uint64_t nid : nbrs) {
+            if (i >= begin && i < end) out[id].push_back(nid);
+            ++i;
+          }
+          return HNSW_SUCCESS;
+        });
+    EXPECT_EQ(HNSW_SUCCESS, rc);
+    return out;
+  };
 
-  const uint64_t hub_id = find_full_layer0_hub(fixture.store, kMLocal);
-  ASSERT_NE(0U, hub_id)
-      << "expected at least one node with a full layer-0 list";
-
-  const StoredNode &hub_built = fixture.store.nodes.at(hub_id);
-  const size_t l0_begin = stored_layer0_begin(hub_built.layer, kMLocal);
-  const size_t l0_end = stored_layer0_end(hub_built.layer, kMLocal);
-  ASSERT_EQ(l0_end - l0_begin, 2 * kMLocal);
-
-  // Fail lazy-load for two of hub's layer-0 neighbors so prune candidates
-  // drop below Mmax (Mmax - 2 + new_node).
-  fixture.store.fail_load_ids.insert(hub_built.neighbor_ids[l0_begin]);
-  fixture.store.fail_load_ids.insert(hub_built.neighbor_ids[l0_begin + 1]);
-  ASSERT_NE(hub_built.neighbor_ids[l0_begin],
-            hub_built.neighbor_ids[l0_begin + 1]);
-
-  const std::vector<float> hub_vec = hub_built.vec;
-
-  fixture.store.load_counts.clear();
-  LoadTestHnsw cold(kDimsLocal, euclidean, kMLocal, kEfConstructionLocal);
-  ASSERT_EQ(
-      cold.init_from_entry_point(fixture.store.entry_point, &fixture.store),
-      LoadTestHnsw::HNSW_SUCCESS);
-
-  // Touch the graph so hub becomes COMPLETE with DUMMY/LOST neighbor stubs.
-  (void)cold.k_nn_search(as_bytes(hub_vec), /*k=*/4, /*ef_search=*/16,
-                         &fixture.store);
-  ASSERT_GE(fixture.store.load_counts.count(hub_id), 1U);
-
-  const size_t hub_neighbor_count = hub_built.neighbor_ids.size();
-
-  const uint64_t new_id = kNumPoints + 10;
-  const uint64_t new_pk = 900000;
-  cold.insert(new_id, new_pk, as_bytes(hub_vec), &fixture.store);
-
-  const StoredNode &hub_after = fixture.store.nodes.at(hub_id);
-  ASSERT_EQ(hub_after.neighbor_ids.size(), hub_neighbor_count);
-
-  size_t nonzero = 0;
-  bool seen_null = false;
-  for (size_t i = l0_begin; i < l0_end; ++i) {
-    const uint64_t id = hub_after.neighbor_ids[i];
-    if (id == 0) {
-      seen_null = true;
-      continue;
-    }
-    EXPECT_FALSE(seen_null) << "nullptr hole in layer-0 list at slot " << i;
-    ++nonzero;
+  // Three complete nodes: each one's layer-0 list holds the other two.
+  constexpr uint64_t kCompleteIds[] = {1, 2, 3};
+  const std::vector<std::vector<float>> points = {
+      {0.0f, 0.0f}, {1.0f, 0.0f}, {0.0f, 1.0f}};
+  for (size_t i = 0; i < points.size(); ++i) {
+    ASSERT_EQ(index.insert(kCompleteIds[i], 100 * kCompleteIds[i],
+                           as_bytes(points[i]), &store),
+              LoadTestHnsw::HNSW_SUCCESS);
   }
 
-  // Skipped at least two lost neighbors, so selected < Mmax and there are
-  // trailing zeros.
-  EXPECT_LT(nonzero, 2 * kMLocal);
-  EXPECT_GT(nonzero, 0U);
-  EXPECT_TRUE(seen_null);
+  // Two inserts which fail in insert_cb, after being back-linked. Search skips
+  // the first failed node, so the second one is linked to the three complete
+  // nodes too. Each complete node's list is now full: two complete neighbors
+  // and two failed ones.
+  constexpr uint64_t kFailIds[] = {4, 5};
+  const auto v_fail1 = make_vec({0.1f, 0.1f});
+  const auto v_fail2 = make_vec({0.2f, 0.2f});
+  store.fail_next_insert_cb = true;
+  ASSERT_EQ(index.insert(kFailIds[0], 400, as_bytes(v_fail1), &store),
+            LoadTestHnsw::HNSW_ERROR_CB);
+  store.fail_next_insert_cb = true;
+  ASSERT_EQ(index.insert(kFailIds[1], 500, as_bytes(v_fail2), &store),
+            LoadTestHnsw::HNSW_ERROR_CB);
 
-  // New insert should still be searchable by exact vector.
+  {
+    const auto lists = layer0_lists();
+    ASSERT_EQ(std::size(kCompleteIds), lists.size());
+    for (uint64_t id : kCompleteIds) {
+      const std::vector<uint64_t> &l0 = lists.at(id);
+      ASSERT_EQ(kMmax0, l0.size());
+      for (uint64_t nid : l0) ASSERT_NE(0U, nid) << "node " << id;
+      for (uint64_t fid : kFailIds) {
+        ASSERT_EQ(1, std::count(l0.begin(), l0.end(), fid))
+            << "node " << id << " is not linked to failed node " << fid;
+      }
+    }
+  }
+
+  // A successful insert back-links to all three complete nodes. Each prune
+  // skips both failed neighbors, so it has Mmax - 2 + 1 candidates and must
+  // leave a trailing empty slot.
+  constexpr uint64_t kNewId = 6;
+  constexpr uint64_t kNewPk = 600;
+  const auto v_new = make_vec({0.3f, 0.3f});
+  ASSERT_EQ(index.insert(kNewId, kNewPk, as_bytes(v_new), &store),
+            LoadTestHnsw::HNSW_SUCCESS);
+
+  const auto lists = layer0_lists();
+  for (uint64_t id : kCompleteIds) {
+    const std::vector<uint64_t> &l0 = lists.at(id);
+    ASSERT_EQ(kMmax0, l0.size());
+    size_t nonzero = 0;
+    bool seen_null = false;
+    for (size_t i = 0; i < l0.size(); ++i) {
+      const uint64_t nid = l0[i];
+      if (nid == 0) {
+        seen_null = true;
+        continue;
+      }
+      EXPECT_FALSE(seen_null)
+          << "node " << id << ": nullptr hole in layer-0 list at slot " << i;
+      EXPECT_EQ(1, std::count(l0.begin(), l0.end(), nid))
+          << "node " << id << ": duplicate neighbor " << nid;
+      for (uint64_t fid : kFailIds) {
+        EXPECT_NE(fid, nid) << "node " << id << ": stale failed neighbor";
+      }
+      ++nonzero;
+    }
+    // The two other complete nodes and the new one.
+    EXPECT_EQ(3U, nonzero) << "node " << id;
+    EXPECT_TRUE(seen_null) << "node " << id;
+  }
+
+  // New insert should be searchable by exact vector.
   const auto [rc_hits, hits] =
-      cold.k_nn_search(as_bytes(hub_vec), /*k=*/5,
-                       /*ef_search=*/32, &fixture.store);
+      index.k_nn_search(as_bytes(v_new), /*k=*/1, /*ef_search=*/16, &store);
   ASSERT_EQ(rc_hits, LoadTestHnsw::HNSW_SUCCESS);
-  bool found_new = false;
-  for (const auto &hit : hits) {
-    if (hit.id == new_id) {
-      found_new = true;
-      EXPECT_EQ(new_pk, hit.base_pk);
-      break;
-    }
-  }
-  EXPECT_TRUE(found_new);
+  ASSERT_EQ(1U, hits.size());
+  EXPECT_EQ(kNewId, hits[0].id);
+  EXPECT_EQ(kNewPk, hits[0].base_pk);
 
 #ifndef NDEBUG
-  // Graph may retain DUMMY/LOST stubs from failed lazy loads.
-  EXPECT_TRUE(cold.validate());
+  EXPECT_TRUE(index.validate());
 #endif
 }
 
@@ -1041,7 +1067,8 @@ TEST_F(HnswTest, MidGraphInsertCbFailure) {
   }
 
 #ifndef NDEBUG
-  // Healthy EP/max-layer invariants still hold; LOST may sit on reverse edges.
+  // Healthy EP/max-layer invariants still hold; FAILED may sit on reverse
+  // edges.
   EXPECT_TRUE(index.validate(/*possibly_failed_cbs=*/true));
   EXPECT_TRUE(index.validate());
 #endif
@@ -1239,7 +1266,7 @@ TEST_F(HnswTest, InsertLoadErrorCbPropagates) {
             LoadTestHnsw::HNSW_ERROR_CB);
   EXPECT_EQ(0U, fixture.store.nodes.count(kFailId));
 
-  // Id was consumed in-memory (LOST); a later insert with a fresh id succeeds
+  // Id was consumed in-memory (FAILED); a later insert with a fresh id succeeds
   // once the load injection is cleared (neighbor stub stayed DUMMY).
   fixture.store.fail_load_error_ids.clear();
   constexpr uint64_t kOkId = 1000;
@@ -1335,6 +1362,211 @@ TEST_F(HnswTest, StreamNextLoadErrorCbPropagates) {
   }
   EXPECT_TRUE(saw_error)
       << "stream ended without nn_search_next observing HNSW_ERROR_CB";
+}
+
+/* A graph that names a node with no persisted row is a damaged store: the
+persisted neighbor lists only ever name nodes with a row. Every operation
+that runs into such a node reports HNSW_CORRUPTED, rather than skipping it
+and answering from a partial graph. */
+TEST_F(HnswTest, InitFromEntryPointMissingRowReportsCorrupted) {
+  RoundTripFixture fixture = make_fixed_round_trip_fixture(kDims);
+  LoadTestHnsw built(kDims, euclidean, kM, kEfConstruction);
+  populate_round_trip_index(built, &fixture);
+  ASSERT_GT(fixture.store.entry_point, 0U);
+
+  fixture.store.missing_ids.insert(fixture.store.entry_point);
+  LoadTestHnsw cold(kDims, euclidean, kM, kEfConstruction);
+  EXPECT_EQ(
+      cold.init_from_entry_point(fixture.store.entry_point, &fixture.store),
+      LoadTestHnsw::HNSW_CORRUPTED);
+  EXPECT_EQ(1U, fixture.store.load_counts.at(fixture.store.entry_point));
+}
+
+/** First neighbor of the persisted entry point, or 0 if it has none. */
+static uint64_t entry_point_neighbor(const RecordingPersistor::Context &store) {
+  const StoredNode &ep_row = store.nodes.at(store.entry_point);
+  for (uint64_t id : ep_row.neighbor_ids) {
+    if (id != 0 && id != store.entry_point) return id;
+  }
+  return 0;
+}
+
+TEST_F(HnswTest, SearchMissingRowReportsCorrupted) {
+  RoundTripFixture fixture = make_fixed_round_trip_fixture(kDims);
+  LoadTestHnsw built(kDims, euclidean, kM, kEfConstruction);
+  populate_round_trip_index(built, &fixture);
+  ASSERT_GT(fixture.store.entry_point, 0U);
+  const uint64_t bad_id = entry_point_neighbor(fixture.store);
+  ASSERT_NE(0U, bad_id) << "entry point must have at least one neighbor";
+
+  fixture.store.load_counts.clear();
+  LoadTestHnsw cold(kDims, euclidean, kM, kEfConstruction);
+  ASSERT_EQ(
+      cold.init_from_entry_point(fixture.store.entry_point, &fixture.store),
+      LoadTestHnsw::HNSW_SUCCESS);
+
+  fixture.store.missing_ids.insert(bad_id);
+  const auto [rc1, hits1] = cold.k_nn_search(as_bytes(fixture.query), /*k=*/3,
+                                             /*ef_search=*/16, &fixture.store);
+  EXPECT_EQ(rc1, LoadTestHnsw::HNSW_CORRUPTED);
+  EXPECT_TRUE(hits1.empty());
+  ASSERT_EQ(1U, fixture.store.load_counts.at(bad_id));
+
+  // Nothing marks the node as gone for good: the stub stays NODE_DUMMY, so
+  // the next search runs into the damage again and reports it again.
+  const auto [rc2, hits2] = cold.k_nn_search(as_bytes(fixture.query), /*k=*/3,
+                                             /*ef_search=*/16, &fixture.store);
+  EXPECT_EQ(rc2, LoadTestHnsw::HNSW_CORRUPTED);
+  EXPECT_TRUE(hits2.empty());
+  EXPECT_EQ(2U, fixture.store.load_counts.at(bad_id));
+
+#ifndef NDEBUG
+  EXPECT_TRUE(cold.validate());
+#endif
+}
+
+TEST_F(HnswTest, InsertMissingRowReportsCorrupted) {
+  RoundTripFixture fixture = make_fixed_round_trip_fixture(kDims);
+  LoadTestHnsw built(kDims, euclidean, kM, kEfConstruction);
+  populate_round_trip_index(built, &fixture);
+  ASSERT_GT(fixture.store.entry_point, 0U);
+  const uint64_t bad_id = entry_point_neighbor(fixture.store);
+  ASSERT_NE(0U, bad_id) << "entry point must have at least one neighbor";
+
+  LoadTestHnsw cold(kDims, euclidean, kM, kEfConstruction);
+  ASSERT_EQ(
+      cold.init_from_entry_point(fixture.store.entry_point, &fixture.store),
+      LoadTestHnsw::HNSW_SUCCESS);
+
+  fixture.store.missing_ids.insert(bad_id);
+  constexpr uint64_t kFailId = 999;
+  EXPECT_EQ(cold.insert(kFailId, 9999, as_bytes(fixture.query), &fixture.store),
+            LoadTestHnsw::HNSW_CORRUPTED);
+  EXPECT_EQ(0U, fixture.store.nodes.count(kFailId));
+  ASSERT_EQ(1U, fixture.store.load_counts.count(bad_id));
+  const size_t loads_after_first = fixture.store.load_counts.at(bad_id);
+
+  // The stub stays NODE_DUMMY, so the next insert (with a fresh id, as a
+  // failed insert consumes its id) runs into the damage again.
+  constexpr uint64_t kFailId2 = 1000;
+  EXPECT_EQ(
+      cold.insert(kFailId2, 10000, as_bytes(fixture.query), &fixture.store),
+      LoadTestHnsw::HNSW_CORRUPTED);
+  EXPECT_EQ(0U, fixture.store.nodes.count(kFailId2));
+  EXPECT_GT(fixture.store.load_counts.at(bad_id), loads_after_first);
+
+#ifndef NDEBUG
+  // The failed inserts leave NODE_FAILED nodes, and the stub stays DUMMY.
+  EXPECT_TRUE(cold.validate());
+#endif
+}
+
+TEST_F(HnswTest, StreamMissingRowReportsCorrupted) {
+  RoundTripFixture fixture = make_fixed_round_trip_fixture(kDims);
+  LoadTestHnsw built(kDims, euclidean, kM, kEfConstruction);
+  populate_round_trip_index(built, &fixture);
+  ASSERT_GT(fixture.store.entry_point, 0U);
+  const uint64_t bad_id = entry_point_neighbor(fixture.store);
+  ASSERT_NE(0U, bad_id) << "entry point must have at least one neighbor";
+
+  LoadTestHnsw cold(kDims, euclidean, kM, kEfConstruction);
+  ASSERT_EQ(
+      cold.init_from_entry_point(fixture.store.entry_point, &fixture.store),
+      LoadTestHnsw::HNSW_SUCCESS);
+
+  // Must not be mistaken for the end of the stream (HNSW_NOT_FOUND).
+  fixture.store.missing_ids.insert(bad_id);
+  LoadTestHnsw::NNSearchContext ctx;
+  EXPECT_EQ(
+      cold.nn_search_start(&ctx, as_bytes(fixture.query), /*batch_size=*/2,
+                           /*ef_search=*/8, &fixture.store),
+      LoadTestHnsw::HNSW_CORRUPTED);
+  ASSERT_EQ(1U, fixture.store.load_counts.count(bad_id));
+  const size_t loads_after_first = fixture.store.load_counts.at(bad_id);
+
+  // The stub stays NODE_DUMMY, so a new stream runs into the damage again.
+  ctx.reset();
+  EXPECT_EQ(
+      cold.nn_search_start(&ctx, as_bytes(fixture.query), /*batch_size=*/2,
+                           /*ef_search=*/8, &fixture.store),
+      LoadTestHnsw::HNSW_CORRUPTED);
+  EXPECT_GT(fixture.store.load_counts.at(bad_id), loads_after_first);
+}
+
+TEST_F(HnswTest, StreamNextMissingRowReportsCorrupted) {
+  // Same 1-D chain as StreamNextLoadErrorCbPropagates: start(ef=1) leaves
+  // further-along neighbors as NODE_DUMMY stubs for a later refill.
+  constexpr size_t kNumPoints = 40;
+  RecordingPersistor::Context store;
+  store.dims = kDims;
+  LoadTestHnsw built(kDims, euclidean, kM, kEfConstruction);
+  for (size_t i = 0; i < kNumPoints; ++i) {
+    const auto v = make_vec({static_cast<float>(i) * 10.0f, 0.0f});
+    ASSERT_EQ(built.insert(i + 1, /*base_pk=*/i, as_bytes(v), &store),
+              LoadTestHnsw::HNSW_SUCCESS);
+  }
+  ASSERT_GT(store.entry_point, 0U);
+
+  LoadTestHnsw cold(kDims, euclidean, kM, kEfConstruction);
+  ASSERT_EQ(cold.init_from_entry_point(store.entry_point, &store),
+            LoadTestHnsw::HNSW_SUCCESS);
+
+  const auto query = make_vec({0.0f, 0.0f});
+  LoadTestHnsw::NNSearchContext ctx;
+  ASSERT_EQ(cold.nn_search_start(&ctx, as_bytes(query), /*batch_size=*/1,
+                                 /*ef_search=*/1, &store),
+            LoadTestHnsw::HNSW_SUCCESS);
+
+  for (const auto &kv : store.load_counts) {
+    const StoredNode &row = store.nodes.at(kv.first);
+    for (uint64_t nid : row.neighbor_ids) {
+      if (nid != 0 && store.load_counts.count(nid) == 0) {
+        store.missing_ids.insert(nid);
+      }
+    }
+  }
+  ASSERT_FALSE(store.missing_ids.empty())
+      << "start left no unloaded neighbor stubs for nn_search_next to hit";
+
+  // Total load attempts on the missing nodes so far.
+  const auto missing_loads = [&store]() {
+    size_t total = 0;
+    for (uint64_t id : store.missing_ids) {
+      const auto it = store.load_counts.find(id);
+      if (it != store.load_counts.end()) total += it->second;
+    }
+    return total;
+  };
+
+  // The refill that runs into a missing row reports it, rather than ending
+  // the stream early as if it had run out of nodes.
+  const auto drain_until_corrupted = [&]() {
+    for (size_t i = 0; i < kNumPoints + 10; ++i) {
+      const auto [rc, hit] = cold.nn_search_next(&ctx);
+      if (rc == LoadTestHnsw::HNSW_CORRUPTED) {
+        EXPECT_EQ(0U, hit.id);
+        EXPECT_EQ(0U, hit.base_pk);
+        return true;
+      }
+      if (rc != LoadTestHnsw::HNSW_SUCCESS) {
+        ADD_FAILURE() << "unexpected result " << rc << " at i=" << i;
+        return false;
+      }
+    }
+    return false;
+  };
+  EXPECT_TRUE(drain_until_corrupted());
+  const size_t loads_after_first = missing_loads();
+  ASSERT_GT(loads_after_first, 0U);
+
+  // The stubs stay NODE_DUMMY, so a new stream over the same graph runs into
+  // the damage again.
+  ctx.reset();
+  ASSERT_EQ(cold.nn_search_start(&ctx, as_bytes(query), /*batch_size=*/1,
+                                 /*ef_search=*/1, &store),
+            LoadTestHnsw::HNSW_SUCCESS);
+  EXPECT_TRUE(drain_until_corrupted());
+  EXPECT_GT(missing_loads(), loads_after_first);
 }
 
 TEST_F(HnswTest, InsertOomGraphOnCreate) {

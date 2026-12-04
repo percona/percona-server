@@ -48,8 +48,8 @@ SELECT id FROM t1
 
 --echo #
 --echo # Permanent: a node the graph names is not in the aux. No retry fixes
---echo # that, and nothing revisits a node the class has marked lost, so a
---echo # graph left serving would answer with fewer rows and no error.
+--echo # that: every attempt to load the node fails the same way, so the
+--echo # index is refused until rebuilt rather than retried.
 --echo #
 --source include/restart_mysqld.inc
 SET DEBUG = '+d,vec_aux_node_missing';

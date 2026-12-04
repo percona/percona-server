@@ -151,15 +151,18 @@ One mapping in one place, rather than every call site deciding. The two
 OOM results are the graph's own transient failures; the others mean
 something about the store or the caller:
 
-  HNSW_NOT_FOUND    the graph names a node the aux does not have.
-  HNSW_CORRUPTED    the in-memory graph is structurally inconsistent
-                    (a neighbour reference on a layer where that node
-                    is not present).
+  HNSW_CORRUPTED    the graph names a node the aux does not have (or
+                    whose row is malformed), or the in-memory graph is
+                    structurally inconsistent (a neighbour reference on
+                    a layer where that node is not present).
 
-                    Both are permanent: no retry repairs them. Both map
-                    to DB_INDEX_CORRUPT so the statement fails and the
+                    Permanent: no retry repairs it. Maps to
+                    DB_INDEX_CORRUPT so the statement fails and the
                     runtime can be marked unusable
                     (vec_runtime_set_corrupted).
+  HNSW_NOT_FOUND    only the end of a streaming search; see below. The
+                    graph never returns it for a failure, but should it
+                    reach here it is mapped like HNSW_CORRUPTED.
   HNSW_OOM_GRAPH    the arena or the node map could not grow.
   HNSW_OOM_CONTEXT  a per-operation scratch allocation failed.
 
@@ -530,7 +533,7 @@ static dberr_t vec_runtime_load(vec_t *vec, dict_table_t *aux, THD *thd) {
   ctx.vec_bytes = vec->dims * sizeof(float);
   ctx.err = DB_SUCCESS;
 
-  /* Loads exactly the entry-point node. HNSW_NOT_FOUND means record 0
+  /* Loads exactly the entry-point node. HNSW_CORRUPTED means record 0
   names a row the aux does not have, which is the graph and its table
   disagreeing; the instance is unusable either way and must go. */
   const HnswResult irc = vec->hnsw->init_from_entry_point(entry_point, &ctx);
@@ -622,7 +625,7 @@ ER_INDEX_CORRUPT until DROP and re-ADD rebuild it. Any other failure is
 treated as transient - the runtime stays unloaded and the next statement
 retries.
 
-Also refuses a graph already known to be short of nodes.
+Also refuses a graph a statement has already found corrupt (corrupted_hnsw).
 @param[in,out]  vec    the runtime
 @param[in]      index  the index owning it, for marking it corrupt
 @param[in]      aux    the aux table, already open
@@ -646,8 +649,8 @@ static dberr_t vec_runtime_load_once(vec_t *vec, dict_index_t *index,
   return err;
 }
 
-/** Record that a node failed to load mid-statement. HNSW has marked it lost
-and will not retry, so the graph can no longer answer correctly. The graph
+/** Record that a statement found the graph corrupt (DB_INDEX_CORRUPT). No
+retry repairs that, so the graph can no longer answer correctly. The graph
 is not freed here - searches may be walking it - so a flag stands in until
 the runtime is built again.
 @param[in,out]  vec  the runtime */
@@ -750,15 +753,14 @@ static dberr_t vec_add_node(vec_t *vec, dict_index_t *index,
     trx_commit_for_mysql(aux_trx);
   } else {
     /* Permanent index failures make the runtime unusable: either the graph
-    named a node the aux does not have (HNSW_NOT_FOUND → NODE_LOST, never
-    retried), or the in-memory graph is structurally inconsistent
-    (HNSW_CORRUPTED). Both map to DB_INDEX_CORRUPT. Everything else that
-    reaches here is transient (a failed allocation, a lock wait, an I/O
-    error) and leaves a stub NODE_DUMMY, which the next statement retries.
+    named a node the aux does not have, or the in-memory graph is
+    structurally inconsistent. Both are HNSW_CORRUPTED and map to
+    DB_INDEX_CORRUPT. Everything else that reaches here is transient
+    (a failed allocation, a lock wait, an I/O error) and leaves a stub
+    NODE_DUMMY, which the next statement retries.
 
-    This marked the runtime corrupt for any failure at all, which was the
-    honest reading while a callback could only say "gone": one lock wait
-    cost a rebuild. The result codes tell the two apart now. */
+    Only the permanent kind marks the runtime corrupt: marking it for any
+    failure at all would make one lock wait cost a rebuild. */
     if (ctx.err == DB_INDEX_CORRUPT) vec_runtime_set_corrupted(vec);
 
     /* trx_rollback_to_savepoint, not trx_rollback_for_mysql: the aux
@@ -801,8 +803,8 @@ struct vec_search_t {
 
 /** Keep a search that hit a permanent index failure to the rule the load
 path follows: the index is marked corrupt, and stays refused until it is
-rebuilt. That covers graph/aux disagreement (HNSW_NOT_FOUND → NODE_LOST,
-never retried) and structural inconsistency (HNSW_CORRUPTED).
+rebuilt. That covers graph/aux disagreement and structural inconsistency
+(both HNSW_CORRUPTED).
 @param[in,out]  s  the scan whose ctx.err is set */
 static void vec_ann_set_corrupted(vec_search_t *s) {
   if (s->ctx.err != DB_INDEX_CORRUPT) return;

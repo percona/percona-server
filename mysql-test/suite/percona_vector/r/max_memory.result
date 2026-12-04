@@ -72,12 +72,11 @@ DROP TABLE t1;
 # variable only guarded writes, so a query could start materialising
 # a graph however spent the budget already was.
 #
-# The check is at the entry to the load, not per faulted node. A
-# refusal per node would be indistinguishable from "this node is
-# gone": load_node() marks a node that fails to load NODE_LOST,
-# nothing retries it, and every later search would silently return
-# fewer rows. So one statement may still overshoot by the graph it
-# faults; what it cannot do is start when the budget is gone.
+# The check is at the entry to the load, and again for each node a
+# search faults in. A per-node refusal is reported as a transient
+# error, not as "this node is gone": the node stays unloaded and is
+# read again once the budget allows, so the statement fails rather
+# than later searches silently returning fewer rows.
 #
 CREATE TABLE t2 (id BIGINT UNSIGNED PRIMARY KEY,
 v VECTOR(4) NOT NULL,

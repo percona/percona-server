@@ -1488,8 +1488,9 @@ That is possible because the HNSW class is thread-safe for everything we do afte
 
 - concurrent `insert()` and search on one instance (`hnsw.h`);
 - concurrent faulting of the *same* lazily loaded node — `load_node()` takes a striped lock and
-  **re-checks the node state under it**, so the second thread finds `NODE_COMPLETE` or
-  `NODE_LOST` and returns without loading;
+  **re-checks the node state under it**, so the second thread finds `NODE_COMPLETE` and returns
+  without loading, or, if the first load failed, finds the stub still `NODE_DUMMY` and tries the
+  load itself;
 - its own internal structures, under `m_global_lock`, `lock_node` and `m_entry_point_lock`.
 
 **The one thing the class declines** is `init_from_entry_point()` running alongside insert or
@@ -1507,9 +1508,9 @@ would leave an index permanently unloaded after one transient failure. With the 
 simply leaves `loaded` false and the next statement retries.
 
 Two things had to change in the class contract to get here. `Vec_persistor::load_node_cb`
-reports failure, so a failed load marks the node `NODE_LOST` rather than leaving a half-filled
-`COMPLETE` one. And the graph needs a thread-safe `RandomEngine` for its layer draw, which
-`std::default_random_engine` is not. `Vec_random_engine` is an adapter over `ut::random_64()`,
+reports failure, so a failed load leaves the node an unloaded `NODE_DUMMY` stub rather than a
+half-filled `COMPLETE` one. And the graph needs a thread-safe `RandomEngine` for its layer draw,
+which `std::default_random_engine` is not. `Vec_random_engine` is an adapter over `ut::random_64()`,
 whose seed is an `extern thread_local` — thread-safe by construction, so the layer draw needs no
 mutex of its own. It accepts a seed and ignores it, because there is no shared state to seed.
 

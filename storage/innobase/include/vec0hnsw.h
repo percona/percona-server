@@ -291,12 +291,12 @@ struct Vec_persistor {
 
   /** Fill a stub from its aux row.
 
-  The result says which kind of failure it was, and the class acts on the
-  difference: HNSW_NOT_FOUND marks the stub NODE_LOST, which is never
-  retried, so it is reserved for a row that is genuinely not there.
-  Anything else leaves the stub NODE_DUMMY and retryable. The first error
-  is kept in ctx->err so the statement fails with the InnoDB reason
-  rather than answering from a partial graph. */
+  The result says which kind of failure it was: HNSW_CORRUPTED for a row
+  that is genuinely not there or is malformed, which no retry repairs, and
+  HNSW_ERROR_CB for anything that may succeed on a retry. Either way the
+  stub stays NODE_DUMMY and the error is propagated. The first error is
+  kept in ctx->err so the statement fails with the InnoDB reason rather
+  than answering from a partial graph. */
   template <typename Hnsw>
   HnswResult load_node_cb(Context *ctx, Hnsw &hnsw,
                           typename Hnsw::LoadNodeHandle handle) {
@@ -312,11 +312,8 @@ struct Vec_persistor {
     Refusing here is only correct because the result can say which kind
     of failure this is. HNSW_ERROR_CB leaves the stub NODE_DUMMY, so the
     node is faulted again on the next attempt once the budget allows.
-    Returning the "gone" answer instead would mark it NODE_LOST, which
-    is never retried - the graph would be permanently short of a node it
-    could have read, and would answer later queries with fewer rows and
-    no error at all. That is what kept this check out of here until the
-    callback could tell the two apart. */
+    Returning HNSW_CORRUPTED instead would mark the whole index corrupt
+    (vec_runtime_set_corrupted) over a node it could have read. */
     if (vec_memory_limit_reached()) {
       vec_report_memory_ceiling(ctx->thd);
       ctx->err = DB_VEC_OUT_OF_MEMORY;
@@ -328,10 +325,10 @@ struct Vec_persistor {
 
     ctx->err = err;
     /* DB_INDEX_CORRUPT here means the row the graph named is not in the
-    aux, which is the one condition that will not come back: mark it
-    lost. Everything else - an I/O error, a failed allocation - may
-    succeed on a retry, so the stub stays. */
-    return err == DB_INDEX_CORRUPT ? HNSW_NOT_FOUND : HNSW_ERROR_CB;
+    aux, or is malformed, which is the one condition that will not come
+    back. Everything else - an I/O error, a failed allocation - may
+    succeed on a retry. */
+    return err == DB_INDEX_CORRUPT ? HNSW_CORRUPTED : HNSW_ERROR_CB;
   }
 };
 
@@ -479,11 +476,11 @@ struct vec_t : public Vec_runtime {
   that sees it true, which is what lets the hot paths run unlocked. */
   std::atomic<bool> loaded{false};
 
-  /** Set when a node failed to load during a search or an insert. HNSW has
-  marked that node lost and never retries it, so this graph would answer
-  later queries with fewer rows and no error. Once set, every statement on
-  this index fails instead. Cleared only by building the runtime again -
-  a reopen after eviction, DROP and re-ADD, or a restart.
+  /** Set when a search or an insert found the graph corrupt: a node it
+  names is missing from the aux or malformed, or the in-memory graph is
+  structurally inconsistent. No retry repairs that, so once set, every
+  statement on this index fails instead. Cleared only by building the runtime
+  again - a reopen after eviction, DROP and re-ADD, or a restart.
 
   A flag rather than freeing and reloading the graph: readers do not take
   load_mutex once `loaded` is true, so freeing `hnsw` here would run

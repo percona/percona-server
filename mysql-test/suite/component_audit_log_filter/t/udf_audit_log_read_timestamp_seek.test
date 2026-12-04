@@ -1,0 +1,27 @@
+--source include/have_component_audit_log.inc
+--source include/have_debug.inc
+--source ../inc/audit_tables_init.inc
+--let $dir = `SELECT @@datadir`
+--remove_files_wildcard $dir audit_filter*
+--write_file $dir/audit_filter.20200101T010000.log
+[{"timestamp":"2020-01-01 01:00:00","id":1,"marker":"old"}]
+EOF
+--write_file $dir/audit_filter.20200102T010000.log
+[{"timestamp":"2020-01-02 01:00:00","id":2},{"timestamp":"2020-01-03 01:00:00","id":3,"marker":"boundary"}]
+EOF
+--write_file $dir/audit_filter.log
+[{"timestamp":"2020-01-03 01:00:00","id":4,"marker":"first"},{"timestamp":"2020-01-03 02:00:00","id":5,"marker":"last"}]
+EOF
+--source ../inc/audit_comp_install.inc
+--disable_query_log
+# First read since install. Reading archive headers is enough to locate "last".
+SET SESSION DEBUG='+d,audit_log_filter_fail_archive_payload_open';
+SELECT JSON_EXTRACT(audit_log_read('{"start":{"timestamp":"2020-01-03 02:00:00"}}'),'$[*].marker') AS recent;
+--let $closed = `SELECT audit_log_read('null')`
+SET SESSION DEBUG='-d,audit_log_filter_fail_archive_payload_open';
+# Equality at the boundary also includes the previous file's matching records.
+SELECT JSON_EXTRACT(audit_log_read('{"start":{"timestamp":"2020-01-03 01:00:00"}}'),'$[*].marker') AS same_second;
+--let $closed = `SELECT audit_log_read('null')`
+--source ../inc/audit_comp_uninstall.inc
+--remove_files_wildcard $dir audit_filter*
+--source ../inc/audit_tables_cleanup.inc

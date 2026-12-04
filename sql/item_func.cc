@@ -4691,6 +4691,16 @@ bool udf_handler::fix_fields(THD *thd, Item_result_field *func, uint arg_count,
     udf_fun_guard.defer();
     return false;
   }
+  /*
+    SHOW CREATE resolves a view only to print its definition: the UDF is never
+    executed. Comparison functions do not set up their comparators for this
+    statement (see Item_bool_func2::resolve_type()), so a constant argument
+    cannot be evaluated for the init function. Do not call it.
+  */
+  if (thd->lex->sql_command == SQLCOM_SHOW_CREATE) {
+    udf_fun_guard.defer();
+    return false;
+  }
   if (u_d->func_init) {
     if (call_init_func()) {
       return true;

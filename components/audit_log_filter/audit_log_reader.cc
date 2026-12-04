@@ -37,7 +37,9 @@
 #include <cstdio>
 #include <filesystem>
 #include <functional>
+#include <iterator>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <tuple>
@@ -289,24 +291,32 @@ void AuditLogReader::set_files_to_read_list(
     return;
   }
 
-  for (auto item = m_timestamp_to_file_map.cbegin();
-       item != m_timestamp_to_file_map.cend(); ++item) {
-    auto next_item = std::next(item);
-    bool is_last_item = next_item == m_timestamp_to_file_map.cend();
-
-    // The current log has no first timestamp while it has no records, its
-    // records are later than all others
-    if (is_last_item || next_item->second->first_timestamp.empty() ||
-        reader_context->next_event_bookmark.timestamp <=
-            next_item->second->first_timestamp) {
-      const auto &file_info = item->second;
-
-      if (file_info->is_encrypted && file_info->encryption_options == nullptr) {
-        continue;
+  const auto &timestamp = reader_context->next_event_bookmark.timestamp;
+  std::lock_guard lock(m_archive_bounds_mutex);
+  const auto end = m_timestamp_to_file_map.cend();
+  for (auto it = m_timestamp_to_file_map.cbegin(); it != end; ++it) {
+    const auto &file_info = it->second;
+    if (reader_context->files_to_read.empty()) {
+      if (reader_context->exact_bookmark) {
+        if (!file_info->max_timestamp.empty() &&
+            file_info->max_timestamp < timestamp)
+          continue;
+      } else {
+        // Seek by indexed file starts. Keep the preceding file when its
+        // successor starts in the requested second, or has no known start.
+        // An exact bookmark may precede a clock rollback, so it must also
+        // be able to search earlier files.
+        const auto next = std::next(it);
+        if (file_info->first_timestamp < timestamp && next != end &&
+            !next->second->first_timestamp.empty() &&
+            next->second->first_timestamp < timestamp)
+          continue;
       }
-
-      reader_context->files_to_read.push_back(file_info);
     }
+    if (reader_context->exact_bookmark && !file_info->first_timestamp.empty() &&
+        file_info->first_timestamp <= timestamp)
+      reader_context->bookmark_hint = reader_context->files_to_read.size();
+    reader_context->files_to_read.push_back(file_info);
   }
 }
 
@@ -539,13 +549,17 @@ bool AuditLogReader::read(AuditLogReaderContext *reader_context) noexcept try {
         return true;
       }
 
-      reader_context->current_file = reader_context->files_to_read.front();
-      reader_context->files_to_read.pop_front();
+      auto &files = reader_context->files_to_read;
+      reader_context->current_file = files[reader_context->bookmark_hint];
+      if (!reader_context->bookmark_hint) files.pop_front();
       if (skip_empty && reader_context->current_file->first_timestamp.empty()) {
         reader_context->current_file.reset();
         continue;
       }
 
+      DBUG_EXECUTE_IF("audit_log_filter_fail_archive_payload_open", {
+        if (!reader_context->current_file->is_current) return false;
+      });
       DBUG_EXECUTE_IF("audit_log_filter_fail_empty_open", {
         if (reader_context->current_file->first_timestamp.empty()) return false;
       });
@@ -576,6 +590,7 @@ bool AuditLogReader::read(AuditLogReaderContext *reader_context) noexcept try {
         reader_context->reader = std::make_unique<rapidjson::Reader>();
       }
 
+      reader_context->current_file_max_timestamp.clear();
       reader_context->reader->IterativeParseInit();
     } else if (reader_context->reader == nullptr) {
       /*
@@ -611,7 +626,27 @@ bool AuditLogReader::read(AuditLogReaderContext *reader_context) noexcept try {
       }
     }
 
+    if (reader_context->bookmark_hint) {
+      // The first timestamp is only a hint. Commit to this suffix once
+      // the parser finds the exact bookmark. Otherwise retry in file order.
+      if (reader_context->audit_json_handler->reading_started()) {
+        auto &files = reader_context->files_to_read;
+        files.erase(files.begin(),
+                    files.begin() + reader_context->bookmark_hint + 1);
+      } else {
+        reader_context->audit_json_handler->restart_file();
+      }
+      reader_context->bookmark_hint = 0;
+    }
+
     if (reader_context->audit_json_read_stream->check_eof_reached()) {
+      if (!reader_context->current_file->is_current &&
+          reader_context->reader->IterativeParseComplete() &&
+          !reader_context->reader->HasParseError()) {
+        std::lock_guard bounds_lock(m_archive_bounds_mutex);
+        reader_context->current_file->max_timestamp =
+            std::move(reader_context->current_file_max_timestamp);
+      }
       reader_context->audit_json_read_stream->close();
       reader_context->current_file = nullptr;
     }
@@ -635,6 +670,8 @@ AuditLogReaderContext *AuditLogReader::init_reader_session(
     return nullptr;
   }
 
+  reader_context->exact_bookmark =
+      reader_args->command == AuditLogReaderArgs::Command::ReadFromBookmark;
   reader_context->next_event_bookmark.timestamp = reader_args->timestamp;
   reader_context->next_event_bookmark.id = reader_args->id;
 

@@ -40,8 +40,8 @@ id
 3
 #
 # Permanent: a node the graph names is not in the aux. No retry fixes
-# that, and nothing revisits a node the class has marked lost, so a
-# graph left serving would answer with fewer rows and no error.
+# that: every attempt to load the node fails the same way, so the
+# index is refused until rebuilt rather than retried.
 #
 # restart
 SET DEBUG = '+d,vec_aux_node_missing';

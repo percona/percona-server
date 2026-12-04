@@ -69,9 +69,9 @@ DROP TABLE t1;
 
 --echo #
 --echo # The same, found by a search instead of the load: the entry point
---echo # loads, and a node the search then faults in is missing. HNSW marks it
---echo # lost and will not retry it, so a later search that answered would
---echo # quietly leave it out. The index is refused until rebuilt instead.
+--echo # loads, and a node the search then faults in is missing. HNSW reports
+--echo # the graph as corrupt rather than leave the node out of the answer,
+--echo # and the index is refused until rebuilt.
 --echo #
 CREATE TABLE t2 (id BIGINT UNSIGNED PRIMARY KEY,
                  v VECTOR(4) NOT NULL,

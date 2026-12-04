@@ -1,0 +1,36 @@
+#
+# PS-12271: SHOW CREATE VIEW on a view that calls a UDF whose init
+#           function sets the character set of its result from a
+#           constant argument
+#
+INSTALL PLUGIN test_udf_extension_services SONAME 'TESTUDFEXTENSIONSERVICES';
+# The init function must run and get the value of the literal for
+# COLLATE to accept the result.
+CREATE VIEW v1 AS
+SELECT test_result_charset_with_value('x', 'utf8mb4')
+COLLATE utf8mb4_0900_ai_ci AS c;
+CREATE VIEW v2 AS
+SELECT test_result_charset_with_value('x', 'latin1')
+COLLATE latin1_swedish_ci AS c;
+CREATE VIEW v3 AS
+SELECT CHARSET(test_result_charset_with_value('x', 'cp1251')) AS c;
+SELECT * FROM v1;
+c
+x
+SELECT * FROM v2;
+c
+x
+SELECT * FROM v3;
+c
+cp1251
+SHOW CREATE VIEW v1;
+View	Create View	character_set_client	collation_connection
+v1	CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER VIEW `v1` AS select (test_result_charset_with_value('x' AS `'x'`,'utf8mb4' AS `'utf8mb4'`) collate utf8mb4_0900_ai_ci) AS `c`	utf8mb4	utf8mb4_0900_ai_ci
+SHOW CREATE VIEW v2;
+View	Create View	character_set_client	collation_connection
+v2	CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER VIEW `v2` AS select (test_result_charset_with_value('x' AS `'x'`,'latin1' AS `'latin1'`) collate latin1_swedish_ci) AS `c`	utf8mb4	utf8mb4_0900_ai_ci
+SHOW CREATE VIEW v3;
+View	Create View	character_set_client	collation_connection
+v3	CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER VIEW `v3` AS select charset(test_result_charset_with_value('x' AS `'x'`,'cp1251' AS `'cp1251'`)) AS `c`	utf8mb4	utf8mb4_0900_ai_ci
+DROP VIEW v1, v2, v3;
+UNINSTALL PLUGIN test_udf_extension_services;

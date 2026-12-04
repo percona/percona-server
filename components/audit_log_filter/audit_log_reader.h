@@ -64,6 +64,10 @@ struct AuditLogReaderContext {
   // Shared with AuditLogReader, which may drop a file that was removed from
   // disk while the session still refers to it
   std::deque<std::shared_ptr<FileInfo>> files_to_read;
+  bool exact_bookmark{false};
+  // Position of the most likely starting file for an exact bookmark.
+  size_t bookmark_hint{0};
+  std::string current_file_max_timestamp;
   std::shared_ptr<FileInfo> current_file;
   // Rotation count of the log file list files_to_read was taken from
   uint64_t rotation_count{0};
@@ -84,6 +88,8 @@ struct FileInfo {
         is_current{is_current_},
         encryption_options{nullptr} {}
   std::string name;
+  // Published after a complete archive read, under m_archive_bounds_mutex.
+  std::string max_timestamp;
   std::string first_timestamp;
   std::string encryption_options_id;
   bool is_compressed;
@@ -152,6 +158,7 @@ class AuditLogReader {
   // the directory snapshot. Only complete entries with a known first timestamp
   // are cached.
   std::unordered_map<std::string, std::shared_ptr<FileInfo>> m_archives;
+  std::mutex m_archive_bounds_mutex;
   std::shared_mutex m_reader_mutex;
   // Incremented when log files are rotated or pruned
   std::atomic<uint64_t> m_requested_files_version{0};

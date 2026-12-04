@@ -31,7 +31,6 @@
 #include <cstdint>
 #include <initializer_list>
 #include <limits>
-#include <map>
 #include <mutex>
 #include <random>
 #include <unordered_map>
@@ -173,11 +172,11 @@ struct RecordingPersistor {
     /// Number of load_node_cb invocations per graph id (lazy-load tests).
     std::unordered_map<uint64_t, size_t> load_counts;
     /**
-      Graph ids for which load_node_cb should return HNSW_NOT_FOUND
-      (simulates crash / incomplete persist; marks NODE_LOST).
-      Used by adjacent-prune / lost-neighbor tests.
+      Graph ids for which load_node_cb should report that the node has no
+      persisted row, i.e. return HNSW_CORRUPTED (simulates a damaged store;
+      the stub stays NODE_DUMMY).
     */
-    std::unordered_set<uint64_t> fail_load_ids;
+    std::unordered_set<uint64_t> missing_ids;
     /**
       Graph ids for which load_node_cb should return HNSW_ERROR_CB (e.g. I/O).
       Stub stays NODE_DUMMY so a later load can retry after clearing the id.
@@ -269,8 +268,8 @@ struct RecordingPersistor {
     if (ctx->fail_load_error_ids.count(id) != 0) {
       return HNSW_ERROR_CB;
     }
-    if (ctx->fail_load_ids.count(id) != 0) {
-      return HNSW_NOT_FOUND;
+    if (ctx->missing_ids.count(id) != 0) {
+      return HNSW_CORRUPTED;
     }
     const StoredNode &row = ctx->nodes.at(id);
     // Copy out under the lock so load_* can run without holding it across
@@ -333,38 +332,6 @@ inline size_t stored_layer0_begin(uint8_t layer, size_t M) {
 
 inline size_t stored_layer0_end(uint8_t layer, size_t M) {
   return stored_layer0_begin(layer, M) + 2 * M;
-}
-
-/**
-  First graph id whose persisted layer-0 neighbor slots are all non-zero
-  (full list of width 2*M). Returns 0 if none.
-*/
-inline uint64_t find_full_layer0_hub(const RecordingPersistor::Context &store,
-                                     size_t M) {
-  // Order the nodes by id to ensure that the result does not depend on
-  // the unordered_map implementation.
-  std::map<uint64_t, StoredNode> ordered_nodes(store.nodes.begin(),
-                                               store.nodes.end());
-
-  for (const auto &kv : ordered_nodes) {
-    const StoredNode &row = kv.second;
-    const size_t begin = stored_layer0_begin(row.layer, M);
-    const size_t end = stored_layer0_end(row.layer, M);
-    if (row.neighbor_ids.size() < end) {
-      continue;
-    }
-    bool full = true;
-    for (size_t i = begin; i < end; ++i) {
-      if (row.neighbor_ids[i] == 0) {
-        full = false;
-        break;
-      }
-    }
-    if (full) {
-      return kv.first;
-    }
-  }
-  return 0;
 }
 
 /**

@@ -13,13 +13,32 @@
 #
 include/assert.inc [Wait instruments are enabled]
 include/assert.inc [Wait event consumers are enabled]
+#
+# The waits of a closing connection are aggregated to its account.
+# With the old teardown order, the waits recorded after the
+# instrumentation was freed (LOCK_thd_remove in remove_thd()) were lost.
+#
+CREATE USER ps12249@localhost;
+SELECT 1;
+1
+1
+# Wait until the connection's instrumentation is gone
+include/assert.inc [Teardown waits of the closed connection are aggregated to its account]
+DROP USER ps12249@localhost;
+#
+# Connection churn with walkers of the connection list
+#
 # Idle connections, so the processlist and status walkers have work to do
 # Monitoring queries that walk all connections
 # Connect / query / disconnect churn over the socket and over TCP
-# Wait for the background clients to finish
+# Wait for the background clients to finish; none of them may fail
+# The clients connected as many times as expected
+include/assert.inc [At least 8400 connections were made by the clients]
 # Close the idle connections
-# The server survived, and every connection was instrumented
+# The server survived, every connection was instrumented, and wait
+# events were collected
 SELECT 1;
 1
 1
 include/assert.inc [No thread instrumentation was lost]
+include/assert.inc [Wait events were collected]

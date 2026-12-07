@@ -1,0 +1,28 @@
+CREATE USER view_reader@localhost;
+SELECT audit_log_filter_set_filter('first_rule', '{"filter":{"log":true}}');
+audit_log_filter_set_filter('first_rule', '{"filter":{"log":true}}')
+OK
+SELECT audit_log_filter_set_filter('second_rule', '{"filter":{"log":true}}');
+audit_log_filter_set_filter('second_rule', '{"filter":{"log":true}}')
+OK
+SELECT audit_log_filter_set_user('view_reader@localhost','first_rule');
+audit_log_filter_set_user('view_reader@localhost','first_rule')
+OK
+SET SESSION TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
+SET SESSION debug = '+d,syncpoint_audit_log_filter_after_reading_filters';
+SELECT audit_log_filter_flush();
+SET DEBUG_SYNC = 'now WAIT_FOR reached_audit_log_filter_after_reading_filters';
+UPDATE mysql.audit_log_user SET filtername = 'second_rule' WHERE username = 'view_reader';
+SET DEBUG_SYNC = 'now SIGNAL continue_audit_log_filter_after_reading_filters';
+audit_log_filter_flush()
+OK
+SELECT @@session.transaction_isolation;
+@@session.transaction_isolation
+READ-UNCOMMITTED
+include/assert.inc [the in-flight flush retained its original mapping]
+SET DEBUG_SYNC = 'RESET';
+SELECT audit_log_filter_flush();
+audit_log_filter_flush()
+OK
+include/assert.inc [the next flush loaded the committed mapping]
+DROP USER view_reader@localhost;

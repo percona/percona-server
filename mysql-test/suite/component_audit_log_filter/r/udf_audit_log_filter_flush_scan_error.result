@@ -1,0 +1,23 @@
+CALL mtr.add_suppression("Failed to scan audit_log_(filter|user) [(]handler error");
+CREATE USER scan_user@localhost;
+SELECT audit_log_filter_set_filter('original', '{"filter":{"log":true}}');
+audit_log_filter_set_filter('original', '{"filter":{"log":true}}')
+OK
+SELECT audit_log_filter_set_user('scan_user@localhost', 'original');
+audit_log_filter_set_user('scan_user@localhost', 'original')
+OK
+SET SESSION debug = '+d,audit_log_filter_fail_filter_scan';
+SELECT audit_log_filter_flush();
+audit_log_filter_flush()
+ERROR: Failed to scan audit_log_filter (handler error 168)
+SET SESSION debug = '-d,audit_log_filter_fail_filter_scan';
+SET SESSION debug = '+d,audit_log_filter_fail_user_scan';
+SELECT audit_log_filter_flush();
+audit_log_filter_flush()
+ERROR: Failed to scan audit_log_user (handler error 168)
+SET SESSION debug = '-d,audit_log_filter_fail_user_scan';
+include/assert.inc [failed scans preserve the published filter]
+SELECT audit_log_filter_flush();
+audit_log_filter_flush()
+OK
+DROP USER scan_user@localhost;

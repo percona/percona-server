@@ -19,6 +19,7 @@
 #include "components/audit_log_filter/sys_vars.h"
 #include "my_dbug.h"
 #include "scope_guard.h"
+#include "sql/debug_sync.h"
 
 #ifndef NDEBUG
 #include <mysql/components/component_implementation.h>
@@ -30,6 +31,9 @@
 #include <tuple>
 
 #include "components/audit_log_filter/audit_rule_load_retry.h"
+#include "components/audit_log_filter/audit_table/audit_log_filter.h"
+#include "components/audit_log_filter/audit_table/audit_log_user.h"
+#include "components/audit_log_filter/audit_table/base.h"
 
 #ifndef NDEBUG
 extern REQUIRES_SERVICE_PLACEHOLDER(mysql_current_thread_reader);
@@ -51,6 +55,23 @@ void log_load_failure(const std::string &error_msg) {
   const std::string log_message =
       "Failed to load filtering rules: " + error_msg;
   LogComponentErr(ERROR_LEVEL, ER_LOG_PRINTF_MSG, log_message.c_str());
+}
+
+bool read_rule_tables(audit_table::AuditLogFilter::AuditRulesContainer &rules,
+                      audit_table::AuditLogUser::AuditUsersContainer &users,
+                      std::string &error_message) {
+  DBUG_EXECUTE_IF("audit_log_filter_fail_filters_flush", return false;);
+  const auto *db = SysVars::get_config_database_name();
+  audit_table::AuditLogFilter filters{db};
+  audit_table::AuditLogUser accounts{db};
+  auto tables = filters.open_for_read(accounts);
+  if (!tables || filters.load_filters(*tables, rules, error_message) !=
+                     audit_table::TableResult::Ok) {
+    return false;
+  }
+  CONDITIONAL_SYNC_POINT("audit_log_filter_after_reading_filters");
+  return accounts.load_users(tables->related, users, error_message) ==
+         audit_table::TableResult::Ok;
 }
 }  // namespace
 
@@ -156,17 +177,9 @@ bool AuditRuleRegistry::load(std::string &error_message) noexcept {
   // Only a publication that started reading after an invalidation can serve it.
   const auto generation = m_requested_generation.load();
 
-  audit_table::AuditLogFilter audit_log_filter{
-      SysVars::get_config_database_name()};
-  audit_table::AuditLogUser audit_log_user{SysVars::get_config_database_name()};
-
-  auto tmp_users = audit_table::AuditLogUser::AuditUsersContainer{};
-  auto tmp_rules = audit_table::AuditLogFilter::AuditRulesContainer{};
-
-  bool is_success =
-      (audit_log_filter.load_filters(tmp_rules, error_message) ==
-       audit_table::TableResult::Ok) &&
-      (audit_log_user.load_users(tmp_users) == audit_table::TableResult::Ok);
+  audit_table::AuditLogUser::AuditUsersContainer tmp_users;
+  audit_table::AuditLogFilter::AuditRulesContainer tmp_rules;
+  bool is_success = read_rule_tables(tmp_rules, tmp_users, error_message);
 
 #ifndef NDEBUG
   if (thd != nullptr) {

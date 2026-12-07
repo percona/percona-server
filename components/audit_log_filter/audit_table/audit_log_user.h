@@ -33,10 +33,14 @@ class AuditLogUser : public AuditTableBase {
   /**
    * @brief Load user list.
    *
+   * @param table Table opened in the registry read transaction
    * @param container Container to store user list into
+   * @param error_message Diagnostic if a scan fails
    * @return Table access result, @ref TableResult
    */
-  TableResult load_users(AuditUsersContainer &container) noexcept;
+  TableResult load_users(const OpenAuditTable &table,
+                         AuditUsersContainer &container,
+                         std::string &error_message) noexcept;
 
   /**
    * @brief Delete filtering rule assignment by filtering rule name.

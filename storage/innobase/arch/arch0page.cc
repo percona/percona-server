@@ -2313,6 +2313,15 @@ void Arch_Page_Sys::set_tracking_buf_pool(lsn_t tracking_lsn) {
 }
 
 int Arch_Page_Sys::recovery_load_and_start(const Arch_Recv_Group_Info &info) {
+  const Arch_Reset_File &last_reset_file = info.m_last_reset_file;
+
+  if (last_reset_file.m_start_point.empty()) {
+    ib::error(ER_IB_MSG_17)
+        << "Page archiver: can't resume page-tracking group " << ARCH_PAGE_DIR
+        << info.m_start_lsn << " without reset points.";
+    return ER_INTERNAL_ERROR;
+  }
+
   /* Initialise the page archiver with the info parsed from the files. */
 
   m_current_group = info.m_group;
@@ -2321,8 +2330,6 @@ int Arch_Page_Sys::recovery_load_and_start(const Arch_Recv_Group_Info &info) {
   m_reset_pos = info.m_reset_pos;
   m_flush_pos = m_write_pos;
 
-  Arch_Reset_File last_reset_file = info.m_last_reset_file;
-  ut_ad(last_reset_file.m_start_point.size() > 0);
   Arch_Point reset_point = last_reset_file.m_start_point.back();
 
   m_last_pos = reset_point.pos;
@@ -2615,6 +2622,7 @@ int Arch_Page_Sys::start(Arch_Group **group, lsn_t *start_lsn,
   if (!recovery) {
     if (is_durable && !restart) {
       m_current_group->mark_active();
+      DBUG_EXECUTE_IF("crash_between_page_archiver_markers", DBUG_SUICIDE(););
       m_current_group->mark_durable();
     }
 

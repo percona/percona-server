@@ -1,0 +1,45 @@
+--source include/have_component_audit_log.inc
+--source include/have_debug_sync.inc
+--source ../inc/audit_tables_init.inc
+--source ../inc/audit_comp_install.inc
+--source include/count_sessions.inc
+
+CREATE USER view_reader@localhost;
+SELECT audit_log_filter_set_filter('first_rule', '{"filter":{"log":true}}');
+SELECT audit_log_filter_set_filter('second_rule', '{"filter":{"log":true}}');
+SELECT audit_log_filter_set_user('view_reader@localhost','first_rule');
+--let $first = `SELECT filter_id FROM mysql.audit_log_filter WHERE name='first_rule'`
+--let $second = `SELECT filter_id FROM mysql.audit_log_filter WHERE name='second_rule'`
+
+connect (loader, localhost, root,,);
+SET SESSION TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
+SET SESSION debug = '+d,syncpoint_audit_log_filter_after_reading_filters';
+--send SELECT audit_log_filter_flush()
+connection default;
+SET DEBUG_SYNC = 'now WAIT_FOR reached_audit_log_filter_after_reading_filters';
+UPDATE mysql.audit_log_user SET filtername = 'second_rule' WHERE username = 'view_reader';
+SET DEBUG_SYNC = 'now SIGNAL continue_audit_log_filter_after_reading_filters';
+connection loader;
+--reap
+SELECT @@session.transaction_isolation;
+disconnect loader;
+
+connect (first_view, localhost, view_reader,,);
+--let $assert_text = the in-flight flush retained its original mapping
+--let $assert_cond = [SELECT audit_log_session_filter_id()] = $first
+--source include/assert.inc
+disconnect first_view;
+connection default;
+SET DEBUG_SYNC = 'RESET';
+SELECT audit_log_filter_flush();
+connect (second_view, localhost, view_reader,,);
+--let $assert_text = the next flush loaded the committed mapping
+--let $assert_cond = [SELECT audit_log_session_filter_id()] = $second
+--source include/assert.inc
+disconnect second_view;
+connection default;
+
+DROP USER view_reader@localhost;
+--source include/wait_until_count_sessions.inc
+--source ../inc/audit_comp_uninstall.inc
+--source ../inc/audit_tables_cleanup.inc

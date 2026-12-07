@@ -1,0 +1,14 @@
+#
+# PS-12249: the thread pool must end the telemetry session of a closed
+# connection before it deletes the connection's instrumentation.
+# Without that, debug builds failed the assertion
+# "pfs->m_telemetry_session == nullptr" in destroy_thread() at the
+# first disconnect.
+#
+INSTALL COMPONENT 'file://component_test_server_telemetry_traces';
+SELECT 1;
+1
+1
+include/assert.inc [The new connection has a telemetry session]
+# The telemetry session of the closed connection was ended
+UNINSTALL COMPONENT 'file://component_test_server_telemetry_traces';

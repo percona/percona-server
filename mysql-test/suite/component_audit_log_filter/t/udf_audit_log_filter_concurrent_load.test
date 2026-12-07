@@ -65,6 +65,7 @@ disconnect conn_user2;
 connection default;
 CALL mtr.add_suppression("Failed to load filtering rules");
 CREATE USER user3@localhost;
+CREATE USER user4@localhost;
 
 connect (first_load, localhost, root,, test);
 SET DEBUG_SYNC = 'audit_log_filter_after_load_ticket SIGNAL first_started WAIT_FOR first_continue';
@@ -110,11 +111,42 @@ SET GLOBAL debug = '-d,audit_log_filter_fail_filters_flush';
 SET DEBUG_SYNC = 'RESET';
 
 --echo #
+--echo # A load serves the generation of the rules which it found before it
+--echo # read the tables. The rules which change while it reads them are
+--echo # loaded again.
+--echo #
+connect (slow_load, localhost, root,, test);
+SET SESSION debug = '+d,syncpoint_audit_log_filter_after_reading_filters';
+--send SELECT audit_log_filter_flush()
+
+connection default;
+SET DEBUG_SYNC = 'now WAIT_FOR reached_audit_log_filter_after_reading_filters';
+SET SESSION debug = '+d,audit_log_filter_fail_filters_flush';
+SELECT audit_log_filter_set_user('user4@localhost', 'log_second');
+SET SESSION debug = '-d,audit_log_filter_fail_filters_flush';
+SET DEBUG_SYNC = 'now SIGNAL continue_audit_log_filter_after_reading_filters';
+
+connection slow_load;
+--reap
+disconnect slow_load;
+
+connect (conn_user4, localhost, user4,, );
+--let $session_filter_id = `SELECT audit_log_session_filter_id()`
+--let $assert_text = user4 uses log_second
+--let $assert_cond = $session_filter_id = $second_filter_id
+--source include/assert.inc
+disconnect conn_user4;
+
+connection default;
+SET DEBUG_SYNC = 'RESET';
+
+--echo #
 --echo # Cleanup
 connection default;
 DROP USER user1@localhost;
 DROP USER user2@localhost;
 DROP USER user3@localhost;
+DROP USER user4@localhost;
 
 --source include/wait_until_count_sessions.inc
 --source ../inc/audit_comp_uninstall.inc

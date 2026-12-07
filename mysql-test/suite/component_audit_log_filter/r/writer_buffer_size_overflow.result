@@ -28,8 +28,6 @@ Audit_log_filter_event_max_drop_size	0
 SHOW GLOBAL STATUS LIKE 'Audit_log_filter_events_lost';
 Variable_name	Value
 Audit_log_filter_events_lost	2
-SHOW GLOBAL STATUS LIKE 'Audit_log_filter_event_max_drop_size';
-Variable_name	Value
-Audit_log_filter_event_max_drop_size	4292
+include/assert.inc [maximum drop size equals the complete oversized record]
 #
 # Cleanup

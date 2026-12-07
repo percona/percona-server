@@ -612,6 +612,11 @@ Table_access_impl::Table_access_impl(THD *thd, size_t count)
   m_child_thd->set_new_thread_id();
 
   // FIXME: this breaks the calling code for the table_access duration.
+  /*
+    component_audit_log_filter depends on the child THD being the current THD
+    until the session is destroyed: AuditTableBase::open_table() gets it from
+    mysql_current_thread_reader to read both audit tables in one view.
+  */
   m_child_thd->store_globals();
 
   /*

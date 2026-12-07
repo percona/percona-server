@@ -38,7 +38,12 @@ SELECT "4IHYyOZMEAUJcURiOO9nLoceKvbRi3HSZZObmonjTjv4IHYyOZMEAUJcURiOO9nLoceKvbRi
 --enable_result_log
 --enable_query_log
 SHOW GLOBAL STATUS LIKE 'Audit_log_filter_events_lost';
-SHOW GLOBAL STATUS LIKE 'Audit_log_filter_event_max_drop_size';
+# The XML record contains the decimal connection ID assigned after restart.
+--let $max_drop_size = query_get_value(SHOW GLOBAL STATUS LIKE 'Audit_log_filter_event_max_drop_size', Value, 1)
+--let $expected_size = `SELECT 4290 + CHAR_LENGTH(CONNECTION_ID())`
+--let $assert_text = maximum drop size equals the complete oversized record
+--let $assert_cond = $max_drop_size = $expected_size
+--source include/assert.inc
 
 --echo #
 --echo # Cleanup

@@ -34,11 +34,13 @@ class AuditLogFilter : public AuditTableBase {
   /**
    * @brief Load filtering rules list.
    *
+   * @param table Table opened in the registry read transaction
    * @param container Container to store filtering rules list into
    * @param error_message Out-parameter for a human-readable error
    * @return Table access result, @ref TableResult
    */
-  TableResult load_filters(AuditRulesContainer &container,
+  TableResult load_filters(const OpenAuditTable &table,
+                           AuditRulesContainer &container,
                            std::string &error_message) noexcept;
 
   /**

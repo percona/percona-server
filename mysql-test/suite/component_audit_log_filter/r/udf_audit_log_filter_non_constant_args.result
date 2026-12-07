@@ -1,0 +1,280 @@
+#
+# PS-11934: The audit_log_filter UDFs check their arguments for each
+# value. A user name which is not a constant is NULL in the _init
+# functions and is parsed for each row, and a NULL value is reported as
+# an empty argument
+#
+# ----------------------------------------------------------------------
+# Setup
+# Creating local configuration file for keyring component: component_keyring_file
+# Creating manifest file for current MySQL server instance
+# Re-starting mysql server with manifest file
+# ----------------------------------------------------------------------
+CREATE TABLE filters (name VARCHAR(32), definition VARCHAR(255));
+INSERT INTO filters VALUES ('log_all', '{"filter": {"log": true}}'),
+('log_none', '{"filter": {"log": false}}'),
+(NULL, '{"filter": {"log": true}}'),
+('log_null', NULL),
+('', '{"filter": {"log": true}}');
+CREATE TABLE users (name VARCHAR(128), filter VARCHAR(32));
+INSERT INTO users VALUES ('user1@localhost', 'log_all'),
+('user2@localhost', 'log_none'),
+('%', 'log_all'),
+(NULL, 'log_all'),
+('user3@localhost', NULL),
+('user5@localhost', ''),
+('user4', 'log_all'),
+('', 'log_all');
+#
+# audit_log_filter_set_filter()
+SELECT name, audit_log_filter_set_filter(name, definition) AS result FROM filters;
+name	result
+log_all	OK
+log_none	OK
+NULL	ERROR: Wrong argument: empty filter name
+log_null	ERROR: Wrong argument: empty filter definition
+	ERROR: Wrong argument: empty filter name
+SELECT name FROM mysql.audit_log_filter ORDER BY name;
+name
+log_all
+log_none
+#
+# audit_log_filter_set_user()
+SELECT name, filter, audit_log_filter_set_user(name, filter) AS result FROM users;
+name	filter	result
+user1@localhost	log_all	OK
+user2@localhost	log_none	OK
+%	log_all	OK
+NULL	log_all	ERROR: Wrong argument: empty user name
+user3@localhost	NULL	ERROR: Wrong argument: empty filter name
+user5@localhost		ERROR: Wrong argument: empty filter name
+user4	log_all	ERROR: Wrong argument: wrong user_name format, it should be in user_name@host_name format, or '%' to represent the default account
+	log_all	ERROR: Wrong argument: empty user name
+SELECT username, userhost, filtername FROM mysql.audit_log_user ORDER BY username, userhost;
+username	userhost	filtername
+%	%	log_all
+user1	localhost	log_all
+user2	localhost	log_none
+#
+# audit_log_filter_remove_user()
+SELECT name, audit_log_filter_remove_user(name) AS result FROM users;
+name	result
+user1@localhost	OK
+user2@localhost	OK
+%	OK
+NULL	ERROR: Wrong argument: empty user name
+user3@localhost	OK
+user5@localhost	OK
+user4	ERROR: Wrong argument: wrong user_name format, it should be in user_name@host_name format, or '%' to represent the default account
+	ERROR: Wrong argument: empty user name
+SELECT username, userhost, filtername FROM mysql.audit_log_user ORDER BY username, userhost;
+username	userhost	filtername
+#
+# audit_log_filter_remove_filter()
+SELECT name, audit_log_filter_remove_filter(name) AS result FROM filters;
+name	result
+log_all	OK
+log_none	OK
+NULL	ERROR: Wrong argument: empty filter name
+log_null	OK
+	ERROR: Wrong argument: empty filter name
+SELECT name FROM mysql.audit_log_filter ORDER BY name;
+name
+#
+# Names, definitions and passwords with a NUL byte are rejected, names
+# and passwords are stored and looked up as C strings
+SELECT audit_log_filter_set_filter('same', '{"filter": {"log": false}}');
+audit_log_filter_set_filter('same', '{"filter": {"log": false}}')
+OK
+SELECT audit_log_filter_set_filter(CONCAT('same', CHAR(0), 'tail'), '{"filter": {"log": true}}') AS result;
+result
+ERROR: Wrong argument: filter name contains a NUL byte
+SELECT audit_log_filter_set_filter('nul_definition', CONCAT('{"filter": {"log": true}}', CHAR(0), 'x')) AS result;
+result
+ERROR: Wrong argument: filter definition contains a NUL byte
+DELETE FROM filters;
+INSERT INTO filters VALUES (CONCAT('same', CHAR(0), 'tail'), '{"filter": {"log": true}}'),
+('nul_definition', CONCAT('{"filter": {"log": true}}', CHAR(0), 'x'));
+SELECT HEX(name), audit_log_filter_set_filter(name, definition) AS result FROM filters;
+HEX(name)	result
+73616D65007461696C	ERROR: Wrong argument: filter name contains a NUL byte
+6E756C5F646566696E6974696F6E	ERROR: Wrong argument: filter definition contains a NUL byte
+SELECT name FROM mysql.audit_log_filter ORDER BY name;
+name
+same
+SELECT audit_log_filter_set_user('user1@localhost', CONCAT('same', CHAR(0), 'tail')) AS result;
+result
+ERROR: Wrong argument: filter name contains a NUL byte
+SELECT audit_log_filter_set_user(CONCAT('user1', CHAR(0), '@localhost'), 'same');
+ERROR HY000: Can't initialize function 'audit_log_filter_set_user'; Wrong argument: user_name contains a NUL byte
+SELECT audit_log_filter_remove_user(CONCAT('user1', CHAR(0), '@localhost'));
+ERROR HY000: Can't initialize function 'audit_log_filter_remove_user'; Wrong argument: user_name contains a NUL byte
+DELETE FROM users;
+INSERT INTO users VALUES ('user1@localhost', CONCAT('same', CHAR(0), 'tail')),
+(CONCAT('user1', CHAR(0), '@localhost'), 'same');
+SELECT HEX(name), HEX(filter), audit_log_filter_set_user(name, filter) AS result FROM users;
+HEX(name)	HEX(filter)	result
+7573657231406C6F63616C686F7374	73616D65007461696C	ERROR: Wrong argument: filter name contains a NUL byte
+757365723100406C6F63616C686F7374	73616D65	ERROR: Wrong argument: user_name contains a NUL byte
+SELECT HEX(name), audit_log_filter_remove_user(name) AS result FROM users;
+HEX(name)	result
+7573657231406C6F63616C686F7374	OK
+757365723100406C6F63616C686F7374	ERROR: Wrong argument: user_name contains a NUL byte
+SELECT username, userhost, filtername FROM mysql.audit_log_user ORDER BY username, userhost;
+username	userhost	filtername
+SELECT audit_log_filter_remove_filter(CONCAT('same', CHAR(0), 'tail')) AS result;
+result
+ERROR: Wrong argument: filter name contains a NUL byte
+SELECT HEX(name), audit_log_filter_remove_filter(name) AS result FROM filters;
+HEX(name)	result
+73616D65007461696C	ERROR: Wrong argument: filter name contains a NUL byte
+6E756C5F646566696E6974696F6E	OK
+SELECT name FROM mysql.audit_log_filter ORDER BY name;
+name
+same
+SELECT audit_log_filter_remove_filter('same') AS result;
+result
+OK
+#
+# audit_log_encryption_password_set()
+CREATE TABLE passwords (password VARCHAR(64));
+INSERT INTO passwords VALUES (NULL);
+SELECT audit_log_encryption_password_set(password) FROM passwords;
+ERROR HY000: audit_log_encryption_password_set_udf UDF failed; Wrong argument: empty password
+DELETE FROM passwords;
+INSERT INTO passwords VALUES ('');
+SELECT audit_log_encryption_password_set(password) FROM passwords;
+ERROR HY000: audit_log_encryption_password_set_udf UDF failed; Wrong argument: empty password
+DELETE FROM passwords;
+INSERT INTO passwords VALUES (CONCAT(CHAR(0), 'password'));
+SELECT audit_log_encryption_password_set(password) FROM passwords;
+ERROR HY000: audit_log_encryption_password_set_udf UDF failed; Wrong argument: password contains a NUL byte
+SELECT audit_log_encryption_password_set(CONCAT(CHAR(0), 'password'));
+ERROR HY000: audit_log_encryption_password_set_udf UDF failed; Wrong argument: password contains a NUL byte
+DELETE FROM passwords;
+INSERT INTO passwords VALUES ('new_password');
+SELECT audit_log_encryption_password_set(password) AS result FROM passwords;
+result
+OK
+SELECT JSON_UNQUOTE(JSON_EXTRACT(audit_log_encryption_password_get(), '$.password')) AS password;
+password
+new_password
+#
+# The length limits apply to the values, not to the maximum length of
+# the columns
+CREATE TABLE wide (name VARCHAR(300), definition TEXT, user_name VARCHAR(255),
+password VARCHAR(1024));
+INSERT INTO wide VALUES ('log_all', '{"filter": {"log": true}}', 'user1@localhost', 'password'),
+(REPEAT('n', 256), '{"filter": {"log": true}}', 'user2@localhost', REPEAT('p', 767));
+SELECT LENGTH(name), audit_log_filter_set_filter(name, definition) AS result FROM wide;
+LENGTH(name)	result
+7	OK
+256	ERROR: Wrong argument: filter_name is too long, max length is 255
+SELECT LENGTH(name), audit_log_filter_set_user(user_name, name) AS result FROM wide;
+LENGTH(name)	result
+7	OK
+256	ERROR: Wrong argument: filter_name is too long, max length is 255
+SELECT username, userhost, filtername FROM mysql.audit_log_user ORDER BY username, userhost;
+username	userhost	filtername
+user1	localhost	log_all
+SELECT audit_log_filter_remove_user(user_name) AS result FROM wide;
+result
+OK
+OK
+SELECT LENGTH(name), audit_log_filter_remove_filter(name) AS result FROM wide;
+LENGTH(name)	result
+7	OK
+256	ERROR: Wrong argument: filter_name is too long, max length is 255
+SELECT name FROM mysql.audit_log_filter ORDER BY name;
+name
+SELECT audit_log_encryption_password_set(password) FROM wide WHERE LENGTH(password) > 766;
+ERROR HY000: audit_log_encryption_password_set_udf UDF failed; Wrong argument: password is too long, max length is 766
+CREATE TABLE long_definitions (name VARCHAR(16), definition TEXT);
+INSERT INTO long_definitions VALUES
+('def_16384', CONCAT('{"filter": {"log": true}}', REPEAT(' ', 16384 - 25))),
+('def_16385', CONCAT('{"filter": {"log": true}}', REPEAT(' ', 16385 - 25)));
+SELECT name, LENGTH(definition), audit_log_filter_set_filter(name, definition) AS result FROM long_definitions;
+name	LENGTH(definition)	result
+def_16384	16384	OK
+def_16385	16385	ERROR: Wrong argument: definition is too long, max length is 16384
+SELECT name FROM mysql.audit_log_filter ORDER BY name;
+name
+def_16384
+SELECT audit_log_filter_remove_filter('def_16384') AS result;
+result
+OK
+#
+# audit_log_encryption_password_get() with a keyring_id
+CREATE TABLE keyring_ids (id VARCHAR(1024));
+INSERT INTO keyring_ids VALUES (NULL);
+SELECT audit_log_encryption_password_get(id) FROM keyring_ids;
+ERROR HY000: audit_log_encryption_password_get_udf UDF failed; Wrong argument: empty keyring_id
+DELETE FROM keyring_ids;
+INSERT INTO keyring_ids VALUES ('');
+SELECT audit_log_encryption_password_get(id) FROM keyring_ids;
+ERROR HY000: audit_log_encryption_password_get_udf UDF failed; Wrong argument: empty keyring_id
+DELETE FROM keyring_ids;
+INSERT INTO keyring_ids VALUES (CONCAT('audit_log', CHAR(0), 'x'));
+SELECT audit_log_encryption_password_get(id) FROM keyring_ids;
+ERROR HY000: audit_log_encryption_password_get_udf UDF failed; Wrong argument: keyring_id contains a NUL byte
+DELETE FROM keyring_ids;
+INSERT INTO keyring_ids VALUES (REPEAT('k', 767));
+SELECT audit_log_encryption_password_get(id) FROM keyring_ids;
+ERROR HY000: audit_log_encryption_password_get_udf UDF failed; Wrong argument: keyring_id is too long, max length is 766
+# One result buffer for all rows
+SELECT JSON_UNQUOTE(JSON_EXTRACT(audit_log_encryption_password_get(), '$.password')) AS password FROM wide;
+password
+new_password
+new_password
+#
+# A constant in the _init function need not be NUL terminated
+SELECT audit_log_filter_set_filter('log_all', '{"filter": {"log": true}}');
+audit_log_filter_set_filter('log_all', '{"filter": {"log": true}}')
+OK
+SELECT audit_log_filter_set_user(SUBSTRING('user1@localhostXYZ', 1, 15), 'log_all') AS result;
+result
+OK
+SELECT username, userhost, filtername FROM mysql.audit_log_user ORDER BY username, userhost;
+username	userhost	filtername
+user1	localhost	log_all
+SELECT audit_log_filter_remove_user(SUBSTRING('user1@localhostXYZ', 1, 15)) AS result;
+result
+OK
+SELECT username, userhost, filtername FROM mysql.audit_log_user ORDER BY username, userhost;
+username	userhost	filtername
+SELECT audit_log_filter_remove_filter('log_all');
+audit_log_filter_remove_filter('log_all')
+OK
+#
+# audit_log_read() with a NULL value or a NUL byte while a read sequence
+# is open
+SELECT audit_log_filter_set_filter('log_all', '{"filter": {"log": true}}');
+audit_log_filter_set_filter('log_all', '{"filter": {"log": true}}')
+OK
+SELECT audit_log_filter_set_user('%', 'log_all');
+audit_log_filter_set_user('%', 'log_all')
+OK
+SELECT 1;
+1
+1
+SELECT audit_log_read('{"start": {"timestamp": "2000-01-01 00:00:00"}, "max_array_length": 1}');
+SELECT audit_log_read(NULL);
+ERROR HY000: audit_log_read UDF failed; Bad JSON format
+SELECT audit_log_read(CONCAT('null', CHAR(0), 'x'));
+ERROR HY000: audit_log_read UDF failed; Bad JSON format
+SELECT audit_log_filter_remove_user('%');
+audit_log_filter_remove_user('%')
+OK
+SELECT audit_log_filter_remove_filter('log_all');
+audit_log_filter_remove_filter('log_all')
+OK
+#
+# Cleanup
+DROP TABLE filters, users, passwords, wide, long_definitions, keyring_ids;
+# ----------------------------------------------------------------------
+# Teardown
+# Removing manifest file for current MySQL server instance
+# Removing local keyring file for keyring component: component_keyring_file
+# Removing local configuration file for keyring component: component_keyring_file
+# Restarting server without the manifest file
+# ----------------------------------------------------------------------

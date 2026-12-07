@@ -86,7 +86,7 @@ class EncryptionOptions {
    *
    * @return JSON string representing EncryptionOptions instance
    */
-  [[nodiscard]] std::string to_json_string() const noexcept;
+  [[nodiscard]] std::string to_json_string() const;
 
  private:
   std::string m_password;

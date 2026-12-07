@@ -1,0 +1,7 @@
+--thread-handling=pool-of-threads
+--thread-pool-size=2
+--max-connections=2000
+--performance-schema-instrument='wait/synch/%=ON'
+--performance-schema-consumer-events-waits-current=ON
+--performance-schema-consumer-events-waits-history=ON
+--performance-schema-consumer-events-waits-history-long=ON

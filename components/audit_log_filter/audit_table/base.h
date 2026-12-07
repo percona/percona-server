@@ -31,16 +31,20 @@ inline constexpr const size_t kAuditFieldLengthFilter = 16 * 1024;
 
 enum class TableResult { Ok, Fail, Found, NotFound };
 
-/**
- * @brief Wrapper class holding table access session details.
+/** Borrowed table handle, valid for the lifetime of its table-access session.
  */
-struct TableAccessContext {
-  MYSQL_THD thd = nullptr;
+struct OpenAuditTable {
   Table_access ta_session = nullptr;
-  size_t table_ticket = 0;
   TA_table ta_table = nullptr;
+};
+
+/** Owns the table-access session. A registry read opens both tables in it. */
+struct TableAccessContext : OpenAuditTable {
+  OpenAuditTable related;
 
   TableAccessContext() = default;
+  TableAccessContext(const TableAccessContext &) = delete;
+  TableAccessContext &operator=(const TableAccessContext &) = delete;
   ~TableAccessContext();
 };
 
@@ -76,13 +80,25 @@ class AuditTableBase {
   explicit AuditTableBase(std::string db_name);
   virtual ~AuditTableBase() = default;
 
+  /** Open this table and its related table in a single repeatable read. */
+  std::unique_ptr<TableAccessContext> open_for_read(
+      AuditTableBase &related) noexcept {
+    return open_table(TA_READ, &related);
+  }
+
  protected:
   /**
    * @brief Open table.
    *
    * @return @ref TableAccessContext instance for an opened table.
    */
-  std::unique_ptr<TableAccessContext> open_table() noexcept;
+  std::unique_ptr<TableAccessContext> open_table(
+      TA_lock_type access = TA_WRITE,
+      AuditTableBase *related = nullptr) noexcept;
+
+  bool finish_scan(SERVICE_TYPE(table_access_scan_v1) * scan,
+                   const OpenAuditTable &context, int scan_status,
+                   std::string &error_message) noexcept;
 
  private:
   /**

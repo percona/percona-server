@@ -1,0 +1,76 @@
+# A page tracking group that was active at shutdown and whose reset block was
+# lost must not stop the server from starting.
+#
+# Recovery resumes page tracking from the last reset point of the active
+# group. Without a reset block, the group has no reset points, so recovery
+# keeps its files, marks it inactive and does not load it.
+
+--source include/not_valgrind.inc
+
+let MYSQLD_DATADIR = `SELECT @@datadir`;
+
+call mtr.add_suppression("Page archiver: active page-tracking group .* has no reset points");
+
+INSTALL COMPONENT 'file://component_mysqlbackup';
+CREATE TABLE t1 (a INT AUTO_INCREMENT PRIMARY KEY, b TEXT) ENGINE=InnoDB;
+
+--let $lsn = `SELECT mysqlbackup_page_track_set(1)`
+--let MYSQLD_GROUP_DIR = $MYSQLD_DATADIR/#ib_archive/page_group_$lsn
+
+--disable_query_log
+--let $i = 200
+while ($i)
+{
+  INSERT INTO t1 (b) VALUES (REPEAT('x', 1000));
+  --dec $i
+}
+--enable_query_log
+
+--source include/shutdown_mysqld.inc
+
+perl;
+my $dir = $ENV{'MYSQLD_GROUP_DIR'};
+my $file = "$dir/ib_page_0";
+die "$file has no data blocks\n" unless -s $file > 16384;
+
+# Zero the reset block of the file and its copies in the doublewrite buffer.
+open(my $fh, '+<', $file) or die "Cannot open $file: $!\n";
+binmode $fh;
+print $fh ("\0" x 16384);
+close $fh;
+
+for my $dblwr (glob("$dir/../ib_dblwr/dblwr_*")) {
+  my $size = -s $dblwr;
+  open(my $dh, '+<', $dblwr) or die "Cannot open $dblwr: $!\n";
+  binmode $dh;
+  print $dh ("\0" x $size);
+  close $dh;
+}
+EOF
+
+--echo #
+--echo # The server starts
+--echo #
+--source include/start_mysqld.inc
+
+perl;
+my $dir = $ENV{'MYSQLD_GROUP_DIR'};
+for my $file ('active', 'durable', 'ib_page_0') {
+  print "$file: ", (-e "$dir/$file" ? "exists" : "missing"), "\n";
+}
+EOF
+
+--echo #
+--echo # Page tracking starts and stops
+--echo #
+--disable_result_log
+SELECT mysqlbackup_page_track_set(1);
+SELECT mysqlbackup_page_track_set(0);
+--enable_result_log
+
+--echo #
+--echo # Cleanup
+--echo #
+DROP TABLE t1;
+UNINSTALL COMPONENT 'file://component_mysqlbackup';
+--force-rmdir $MYSQLD_DATADIR/#ib_archive

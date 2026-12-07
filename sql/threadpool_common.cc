@@ -193,14 +193,38 @@ void threadpool_remove_connection(THD *thd, bool logged_in) {
 
   thd->release_resources();
 
+  Global_THD_manager::get_instance()->remove_thd(thd);
+  Connection_handler_manager::dec_connection_count();
+
 #ifdef HAVE_PSI_THREAD_INTERFACE
-  PSI_THREAD_CALL(delete_thread)(thd->get_psi());
+  /* Stop telemetry, while THD is still available. */
+  PSI_thread *const psi = thd->get_psi();
+  if (psi != nullptr) {
+    PSI_THREAD_CALL(abort_telemetry)(psi);
+  }
+
+  /* Decouple THD and the thread instrumentation. */
+  thd->set_psi(nullptr);
   mysql_thread_set_psi_THD(nullptr);
 #endif
 
-  Global_THD_manager::get_instance()->remove_thd(thd);
-  Connection_handler_manager::dec_connection_count();
   delete thd;
+
+#ifdef HAVE_PSI_THREAD_INTERFACE
+  /*
+    Delete the connection's instrumentation last, and through
+    delete_current_thread(), which clears THR_PFS before the PFS_thread is
+    freed. Destroying it with delete_thread() left THR_PFS pointing at the
+    freed PFS_thread while this worker still ran instrumented code
+    (remove_thd(), dec_connection_count(), delete thd). Another worker
+    could reuse the record for a new connection meanwhile, and the two
+    threads then corrupted its wait event stack (PS-12249).
+    Worker_thread_context restores the worker's own instrumentation.
+  */
+  PSI_THREAD_CALL(delete_current_thread)();
+  /* Nothing may run on the freed instrumentation, see above. */
+  assert(PSI_THREAD_CALL(get_thread)() == nullptr);
+#endif
 }
 
 /**

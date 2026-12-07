@@ -1,0 +1,96 @@
+--source include/have_pool_of_threads.inc
+--source include/count_sessions.inc
+
+--echo #
+--echo # PS-12249: Thread pool clash with P_S leads to SIGSEGV at
+--echo # 0xffffffffffffff58 in pfs_start_*_wait.
+--echo #
+--echo # When a connection closed, the thread pool freed its P_S thread
+--echo # instrumentation while the worker's current-thread pointer (THR_PFS)
+--echo # still pointed at it, and the worker went on recording wait events
+--echo # there. A worker logging in a new connection could reuse the freed
+--echo # record at the same time, and the two threads corrupted its wait
+--echo # event stack. This needs wait instruments with the events_waits_*
+--echo # consumers enabled and connect/disconnect churn. Debug builds also
+--echo # assert at every disconnect that THR_PFS was cleared.
+--echo #
+
+--let $assert_text= Wait instruments are enabled
+--let $assert_cond= [SELECT COUNT(*) FROM performance_schema.setup_instruments WHERE NAME LIKE "wait/synch/%" AND ENABLED = "NO"] = 0
+--source include/assert.inc
+
+--let $assert_text= Wait event consumers are enabled
+--let $assert_cond= [SELECT COUNT(*) FROM performance_schema.setup_consumers WHERE NAME LIKE "events_waits_%" AND ENABLED = "YES"] = 3
+--source include/assert.inc
+
+--echo # Idle connections, so the processlist and status walkers have work to do
+--let $i= 0
+while ($i < 100)
+{
+  --disable_query_log
+  connect (idle$i,localhost,root,,);
+  --enable_query_log
+  --inc $i
+}
+connection default;
+
+--let $slap_socket= --create-schema=test --silent
+--let $slap_tcp= --create-schema=test --silent --protocol=TCP --host=127.0.0.1
+--let $command= $MYSQL_SLAP
+--let $redirect_stderr= 1
+
+--echo # Monitoring queries that walk all connections
+--let $command_opt= $slap_socket --concurrency=1 --iterations=200 --query="SHOW FULL PROCESSLIST"
+--let $output_file= $MYSQLTEST_VARDIR/tmp/ps12249_walk1.out
+--let $pid_file= $MYSQLTEST_VARDIR/tmp/ps12249_walk1.pid
+--source include/start_proc_in_background.inc
+--let $command_opt= $slap_socket --concurrency=1 --iterations=200 --query="SHOW GLOBAL STATUS"
+--let $output_file= $MYSQLTEST_VARDIR/tmp/ps12249_walk2.out
+--let $pid_file= $MYSQLTEST_VARDIR/tmp/ps12249_walk2.pid
+--source include/start_proc_in_background.inc
+
+--echo # Connect / query / disconnect churn over the socket and over TCP
+--let $command_opt= $slap_tcp --concurrency=50 --iterations=40 --query="SELECT 1"
+--let $output_file= $MYSQLTEST_VARDIR/tmp/ps12249_churn1.out
+--let $pid_file= $MYSQLTEST_VARDIR/tmp/ps12249_churn1.pid
+--source include/start_proc_in_background.inc
+--let $command_opt= $slap_tcp --concurrency=50 --iterations=40 --query="SELECT 1"
+--let $output_file= $MYSQLTEST_VARDIR/tmp/ps12249_churn2.out
+--let $pid_file= $MYSQLTEST_VARDIR/tmp/ps12249_churn2.pid
+--source include/start_proc_in_background.inc
+--exec $MYSQL_SLAP $slap_socket --concurrency=50 --iterations=40 --query="SELECT 1"
+--exec $MYSQL_SLAP $slap_socket --concurrency=50 --iterations=40 --query="SELECT 1"
+
+--echo # Wait for the background clients to finish
+--let $i= 1
+while ($i <= 2)
+{
+  --let $pid_file= $MYSQLTEST_VARDIR/tmp/ps12249_walk$i.pid
+  --source include/wait_proc_to_finish.inc
+  --remove_file $pid_file
+  --remove_file $MYSQLTEST_VARDIR/tmp/ps12249_walk$i.out
+  --let $pid_file= $MYSQLTEST_VARDIR/tmp/ps12249_churn$i.pid
+  --source include/wait_proc_to_finish.inc
+  --remove_file $pid_file
+  --remove_file $MYSQLTEST_VARDIR/tmp/ps12249_churn$i.out
+  --inc $i
+}
+
+--echo # Close the idle connections
+--let $i= 0
+while ($i < 100)
+{
+  --disable_query_log
+  disconnect idle$i;
+  --enable_query_log
+  --inc $i
+}
+connection default;
+
+--source include/wait_until_count_sessions.inc
+
+--echo # The server survived, and every connection was instrumented
+SELECT 1;
+--let $assert_text= No thread instrumentation was lost
+--let $assert_cond= [SELECT VARIABLE_VALUE FROM performance_schema.global_status WHERE VARIABLE_NAME = "Performance_schema_thread_instances_lost"] = 0
+--source include/assert.inc

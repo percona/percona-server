@@ -18,6 +18,8 @@
 
 #include <mysql/components/services/psi_memory.h>
 
+#include <utility>
+
 namespace audit_log_filter {
 
 extern PSI_memory_key key_memory_audit_log_filter_logger_handle;
@@ -31,7 +33,7 @@ extern PSI_memory_key key_memory_audit_log_filter_password_buffer;
 
 static const constexpr auto AUDIT_LOG_FILTER_PSI_CATEGORY = "audit_filter";
 
-PSI_memory_info *get_all_memory_info() noexcept;
+std::pair<PSI_memory_info *, int> get_memory_instruments() noexcept;
 
 }  // namespace audit_log_filter
 

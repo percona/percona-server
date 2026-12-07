@@ -450,7 +450,8 @@ bool generate_keyring_options_id(std::string &options_id,
 }
 
 bool set_keyring_options(const std::string &options_id,
-                         const std::string &options_json_str) {
+                         const encryption::EncryptionOptions &options) try {
+  const std::string options_json_str = options.to_json_string();
   my_service<SERVICE_TYPE(keyring_writer)> writer_srv(
       "keyring_writer", SysVars::get_comp_registry_srv());
 
@@ -476,6 +477,8 @@ bool set_keyring_options(const std::string &options_id,
   }
 
   return true;
+} catch (const std::bad_alloc &) {
+  return false;
 }
 
 bool generate_keyring_options(std::string &options_id,
@@ -502,7 +505,7 @@ bool generate_keyring_options(std::string &options_id,
     return false;
   }
 
-  return set_keyring_options(options_id, options->to_json_string());
+  return set_keyring_options(options_id, *options);
 }
 
 /**
@@ -633,7 +636,7 @@ bool set_encryption_options(const std::string &password) noexcept {
     return false;
   }
 
-  if (!set_keyring_options(options_id, options->to_json_string())) {
+  if (!set_keyring_options(options_id, *options)) {
     LogComponentErr(ERROR_LEVEL, ER_LOG_PRINTF_MSG, "Failed to set options");
     return false;
   }

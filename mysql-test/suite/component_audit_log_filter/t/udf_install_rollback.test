@@ -1,0 +1,96 @@
+--echo #
+--echo # INSTALL COMPONENT which fails leaves no audit UDF or system variable
+--echo # behind
+--echo #
+
+--source include/have_component_audit_log.inc
+--source include/have_debug.inc
+
+if (!$UDF_REG_3_FUNC) {
+  --skip Test requires the component_udf_reg_3_func test component
+}
+if (!$UDF_REG_ONLY_3_FUNC) {
+  --skip Test requires the component_udf_reg_only_3_func test component
+}
+
+# The server reads the grants at startup, and registers the privilege of the
+# component which the system accounts have. UNINSTALL COMPONENT in a test
+# which ran before has unregistered it.
+--source include/restart_mysqld.inc
+
+--source ../inc/audit_tables_init.inc
+
+call mtr.add_suppression("Component audit_log_filter reported: 'Cannot open log writer");
+call mtr.add_suppression("Audit log filter UDFs which are in use stay registered");
+
+--let $count_udfs = SELECT COUNT(*) AS audit_udfs FROM performance_schema.user_defined_functions WHERE UDF_NAME LIKE 'audit_log%'
+--let $count_sysvars = SELECT COUNT(*) AS audit_sysvars FROM performance_schema.global_variables WHERE VARIABLE_NAME LIKE 'audit_log_filter.%'
+
+# Makes UNINSTALL COMPONENT fail, as if another session ran an audit UDF
+SET SESSION debug = '+d,audit_log_filter_busy_udf';
+
+--echo #
+--echo # The initialization of the component fails after it has registered
+--echo # the UDFs. The server knows the AUDIT_ABORT_EXEMPT privilege, from the
+--echo # grants of the system accounts, and still does afterwards.
+--source ../inc/audit_abort_exempt_registered.inc
+SET SESSION debug = '+d,audit_log_filter_file_open_failure';
+--error ER_COMPONENTS_LOAD_CANT_INITIALIZE
+INSTALL COMPONENT 'file://component_audit_log_filter';
+SET SESSION debug = '-d,audit_log_filter_file_open_failure';
+--eval $count_udfs
+--eval $count_sysvars
+--source ../inc/audit_abort_exempt_registered.inc
+
+--echo #
+--echo # A component which the statement loads later fails. The audit component
+--echo # was initialized, and is unloaded as by UNINSTALL COMPONENT, which
+--echo # unregisters the privilege.
+# Both components register the same functions, so the second one fails
+INSTALL COMPONENT 'file://component_udf_reg_3_func';
+--error ER_COMPONENTS_LOAD_CANT_INITIALIZE
+INSTALL COMPONENT 'file://component_audit_log_filter', 'file://component_udf_reg_only_3_func';
+UNINSTALL COMPONENT 'file://component_udf_reg_3_func';
+SELECT COUNT(*) AS component_rows FROM mysql.component WHERE component_urn LIKE '%audit_log_filter%';
+--eval $count_udfs
+--eval $count_sysvars
+--source ../inc/audit_abort_exempt_registered.inc
+--error ER_SP_DOES_NOT_EXIST
+SELECT audit_log_filter_flush();
+
+--echo #
+--echo # A failed initialization does not register the privilege
+SET SESSION debug = '+d,audit_log_filter_file_open_failure';
+--error ER_COMPONENTS_LOAD_CANT_INITIALIZE
+INSTALL COMPONENT 'file://component_audit_log_filter';
+SET SESSION debug = '-d,audit_log_filter_file_open_failure';
+--eval $count_udfs
+--source ../inc/audit_abort_exempt_registered.inc
+
+SET SESSION debug = '-d,audit_log_filter_busy_udf';
+
+--echo #
+--echo # The component can be installed, which registers the privilege
+--source ../inc/audit_comp_install.inc
+SELECT audit_log_filter_flush() AS status;
+--source ../inc/audit_abort_exempt_registered.inc
+--source ../inc/audit_comp_uninstall.inc
+
+--echo #
+--echo # A UDF which the server does not unregister stays registered, and the
+--echo # other UDFs are not registered again
+INSTALL COMPONENT 'file://component_udf_reg_3_func';
+SET SESSION debug = '+d,audit_log_filter_unregister_busy_udf';
+--error ER_COMPONENTS_LOAD_CANT_INITIALIZE
+INSTALL COMPONENT 'file://component_audit_log_filter', 'file://component_udf_reg_only_3_func';
+SET SESSION debug = '-d,audit_log_filter_unregister_busy_udf';
+UNINSTALL COMPONENT 'file://component_udf_reg_3_func';
+SELECT UDF_NAME FROM performance_schema.user_defined_functions WHERE UDF_NAME LIKE 'audit_log%';
+--eval $count_sysvars
+--error ER_CANT_INITIALIZE_UDF
+SELECT audit_log_filter_flush();
+
+# The debug point left the UDF registered
+--source include/restart_mysqld.inc
+
+--source ../inc/audit_tables_cleanup.inc

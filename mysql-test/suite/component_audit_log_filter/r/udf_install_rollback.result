@@ -1,0 +1,79 @@
+#
+# INSTALL COMPONENT which fails leaves no audit UDF or system variable
+# behind
+#
+# restart
+call mtr.add_suppression("Component audit_log_filter reported: 'Cannot open log writer");
+call mtr.add_suppression("Audit log filter UDFs which are in use stay registered");
+SET SESSION debug = '+d,audit_log_filter_busy_udf';
+#
+# The initialization of the component fails after it has registered
+# the UDFs. The server knows the AUDIT_ABORT_EXEMPT privilege, from the
+# grants of the system accounts, and still does afterwards.
+AUDIT_ABORT_EXEMPT is registered: yes
+SET SESSION debug = '+d,audit_log_filter_file_open_failure';
+INSTALL COMPONENT 'file://component_audit_log_filter';
+ERROR HY000: Initialization method provided by component 'component_audit_log_filter' failed.
+SET SESSION debug = '-d,audit_log_filter_file_open_failure';
+SELECT COUNT(*) AS audit_udfs FROM performance_schema.user_defined_functions WHERE UDF_NAME LIKE 'audit_log%';
+audit_udfs
+0
+SELECT COUNT(*) AS audit_sysvars FROM performance_schema.global_variables WHERE VARIABLE_NAME LIKE 'audit_log_filter.%';
+audit_sysvars
+0
+AUDIT_ABORT_EXEMPT is registered: yes
+#
+# A component which the statement loads later fails. The audit component
+# was initialized, and is unloaded as by UNINSTALL COMPONENT, which
+# unregisters the privilege.
+INSTALL COMPONENT 'file://component_udf_reg_3_func';
+INSTALL COMPONENT 'file://component_audit_log_filter', 'file://component_udf_reg_only_3_func';
+ERROR HY000: Initialization method provided by component 'mysql:test_udf_registration' failed.
+UNINSTALL COMPONENT 'file://component_udf_reg_3_func';
+SELECT COUNT(*) AS component_rows FROM mysql.component WHERE component_urn LIKE '%audit_log_filter%';
+component_rows
+0
+SELECT COUNT(*) AS audit_udfs FROM performance_schema.user_defined_functions WHERE UDF_NAME LIKE 'audit_log%';
+audit_udfs
+0
+SELECT COUNT(*) AS audit_sysvars FROM performance_schema.global_variables WHERE VARIABLE_NAME LIKE 'audit_log_filter.%';
+audit_sysvars
+0
+AUDIT_ABORT_EXEMPT is registered: no
+SELECT audit_log_filter_flush();
+ERROR 42000: FUNCTION test.audit_log_filter_flush does not exist
+#
+# A failed initialization does not register the privilege
+SET SESSION debug = '+d,audit_log_filter_file_open_failure';
+INSTALL COMPONENT 'file://component_audit_log_filter';
+ERROR HY000: Initialization method provided by component 'component_audit_log_filter' failed.
+SET SESSION debug = '-d,audit_log_filter_file_open_failure';
+SELECT COUNT(*) AS audit_udfs FROM performance_schema.user_defined_functions WHERE UDF_NAME LIKE 'audit_log%';
+audit_udfs
+0
+AUDIT_ABORT_EXEMPT is registered: no
+SET SESSION debug = '-d,audit_log_filter_busy_udf';
+#
+# The component can be installed, which registers the privilege
+SELECT audit_log_filter_flush() AS status;
+status
+OK
+AUDIT_ABORT_EXEMPT is registered: yes
+#
+# A UDF which the server does not unregister stays registered, and the
+# other UDFs are not registered again
+INSTALL COMPONENT 'file://component_udf_reg_3_func';
+SET SESSION debug = '+d,audit_log_filter_unregister_busy_udf';
+INSTALL COMPONENT 'file://component_audit_log_filter', 'file://component_udf_reg_only_3_func';
+ERROR HY000: Initialization method provided by component 'mysql:test_udf_registration' failed.
+SET SESSION debug = '-d,audit_log_filter_unregister_busy_udf';
+UNINSTALL COMPONENT 'file://component_udf_reg_3_func';
+SELECT UDF_NAME FROM performance_schema.user_defined_functions WHERE UDF_NAME LIKE 'audit_log%';
+UDF_NAME
+audit_log_filter_flush
+SELECT COUNT(*) AS audit_sysvars FROM performance_schema.global_variables WHERE VARIABLE_NAME LIKE 'audit_log_filter.%';
+audit_sysvars
+0
+SELECT audit_log_filter_flush();
+ERROR HY000: Can't initialize function 'audit_log_filter_flush'; Audit log filter is unavailable
+# restart

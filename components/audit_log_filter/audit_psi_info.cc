@@ -15,6 +15,8 @@
 
 #include "components/audit_log_filter/audit_psi_info.h"
 
+#include <iterator>
+
 namespace audit_log_filter {
 
 PSI_memory_key key_memory_audit_log_filter_logger_handle;
@@ -26,7 +28,7 @@ PSI_memory_key key_memory_audit_log_filter_databases;
 PSI_memory_key key_memory_audit_log_filter_commands;
 PSI_memory_key key_memory_audit_log_filter_password_buffer;
 
-PSI_memory_info *get_all_memory_info() noexcept {
+std::pair<PSI_memory_info *, int> get_memory_instruments() noexcept {
   static PSI_memory_info all_audit_log_filter_memory[] = {
       {&key_memory_audit_log_filter_logger_handle,
        "audit_log_filter_logger_handle", PSI_FLAG_ONLY_GLOBAL_STAT,
@@ -48,7 +50,7 @@ PSI_memory_info *get_all_memory_info() noexcept {
        PSI_VOLATILITY_UNKNOWN, PSI_DOCUMENT_ME},
   };
 
-  return all_audit_log_filter_memory;
+  return {all_audit_log_filter_memory, std::size(all_audit_log_filter_memory)};
 }
 
 }  // namespace audit_log_filter

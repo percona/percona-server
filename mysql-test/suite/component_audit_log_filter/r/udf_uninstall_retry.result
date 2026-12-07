@@ -1,0 +1,73 @@
+#
+# UNINSTALL COMPONENT fails while an audit UDF is in use, and can be
+# repeated once it is not
+#
+#
+# While another session is connected, UNINSTALL COMPONENT fails before
+# it calls the deinit function of any component: nothing is unregistered,
+# also of a component which the same statement uninstalls
+INSTALL COMPONENT 'file://component_udf_reg_3_func';
+SELECT audit_log_filter_flush() AS status;
+status
+OK
+UNINSTALL COMPONENT 'file://component_udf_reg_3_func', 'file://component_audit_log_filter';
+ERROR HY000: Unregistration of service implementation '#' provided by component 'component_audit_log_filter' failed during unloading of the component.
+SELECT COUNT(*) AS audit_udfs FROM performance_schema.user_defined_functions WHERE UDF_NAME LIKE 'audit_log%';
+audit_udfs
+11
+SELECT audit_log_filter_flush() AS status;
+status
+OK
+SELECT myfunc_int(5) AS other_component;
+other_component
+5
+UNINSTALL COMPONENT 'file://component_udf_reg_3_func';
+#
+# A UDF call in progress: nothing is unregistered
+SET SESSION debug = '+d,audit_log_filter_busy_udf';
+UNINSTALL COMPONENT 'file://component_audit_log_filter';
+ERROR HY000: De-initialization method provided by component 'component_audit_log_filter' failed.
+SET SESSION debug = '-d,audit_log_filter_busy_udf';
+SELECT COUNT(*) AS audit_udfs FROM performance_schema.user_defined_functions WHERE UDF_NAME LIKE 'audit_log%';
+audit_udfs
+11
+SELECT audit_log_filter_flush() AS status;
+status
+OK
+#
+# A UDF which the server does not unregister, as a statement still uses
+# it outside of a call: the other UDFs are registered again
+SET SESSION debug = '+d,audit_log_filter_unregister_busy_udf';
+UNINSTALL COMPONENT 'file://component_audit_log_filter';
+ERROR HY000: De-initialization method provided by component 'component_audit_log_filter' failed.
+SELECT COUNT(*) AS audit_udfs FROM performance_schema.user_defined_functions WHERE UDF_NAME LIKE 'audit_log%';
+audit_udfs
+11
+SELECT audit_log_filter_flush() AS status;
+status
+OK
+SELECT audit_log_filter_remove_filter('no_such_filter') AS status;
+status
+OK
+#
+# A UDF which cannot be registered again is the only one missing
+SET SESSION debug = '+d,audit_log_filter_register_udf_failure';
+UNINSTALL COMPONENT 'file://component_audit_log_filter';
+ERROR HY000: De-initialization method provided by component 'component_audit_log_filter' failed.
+SET SESSION debug = '-d,audit_log_filter_unregister_busy_udf,audit_log_filter_register_udf_failure';
+SELECT COUNT(*) AS audit_udfs FROM performance_schema.user_defined_functions WHERE UDF_NAME LIKE 'audit_log%';
+audit_udfs
+10
+SELECT audit_log_rotate();
+ERROR 42000: FUNCTION test.audit_log_rotate does not exist
+SELECT audit_log_filter_flush() AS status;
+status
+OK
+# The statement can be repeated, and the component installed again
+UNINSTALL COMPONENT 'file://component_audit_log_filter';
+SELECT COUNT(*) AS audit_udfs FROM performance_schema.user_defined_functions WHERE UDF_NAME LIKE 'audit_log%';
+audit_udfs
+0
+SELECT COUNT(*) AS audit_udfs FROM performance_schema.user_defined_functions WHERE UDF_NAME LIKE 'audit_log%';
+audit_udfs
+11

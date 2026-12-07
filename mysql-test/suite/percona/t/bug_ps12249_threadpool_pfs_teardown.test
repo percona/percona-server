@@ -1,4 +1,6 @@
+--source include/not_windows.inc
 --source include/have_pool_of_threads.inc
+--source include/have_perfschema.inc
 --source include/count_sessions.inc
 
 --echo #
@@ -23,6 +25,29 @@
 --let $assert_cond= [SELECT COUNT(*) FROM performance_schema.setup_consumers WHERE NAME LIKE "events_waits_%" AND ENABLED = "YES"] = 3
 --source include/assert.inc
 
+--echo #
+--echo # The waits of a closing connection are aggregated to its account.
+--echo # With the old teardown order, the waits recorded after the
+--echo # instrumentation was freed (LOCK_thd_remove in remove_thd()) were lost.
+--echo #
+CREATE USER ps12249@localhost;
+connect (con_account,localhost,ps12249,,);
+SELECT 1;
+disconnect con_account;
+connection default;
+
+--echo # Wait until the connection's instrumentation is gone
+--let $wait_condition= SELECT COUNT(*) = 0 FROM performance_schema.threads WHERE PROCESSLIST_USER = 'ps12249'
+--source include/wait_condition.inc
+
+--let $assert_text= Teardown waits of the closed connection are aggregated to its account
+--let $assert_cond= [SELECT COUNT_STAR FROM performance_schema.events_waits_summary_by_account_by_event_name WHERE USER = "ps12249" AND EVENT_NAME = "wait/synch/mutex/sql/LOCK_thd_remove"] >= 1
+--source include/assert.inc
+DROP USER ps12249@localhost;
+
+--echo #
+--echo # Connection churn with walkers of the connection list
+--echo #
 --echo # Idle connections, so the processlist and status walkers have work to do
 --let $i= 0
 while ($i < 100)
@@ -34,8 +59,10 @@ while ($i < 100)
 }
 connection default;
 
+--let $connections_before= query_get_value(SHOW GLOBAL STATUS LIKE 'Connections', Value, 1)
+
 --let $slap_socket= --create-schema=test --silent
---let $slap_tcp= --create-schema=test --silent --protocol=TCP --host=127.0.0.1
+--let $slap_tcp= --create-schema=test --silent --protocol=TCP --host=127.0.0.1 --port=$MASTER_MYPORT
 --let $command= $MYSQL_SLAP
 --let $redirect_stderr= 1
 
@@ -61,20 +88,36 @@ connection default;
 --exec $MYSQL_SLAP $slap_socket --concurrency=50 --iterations=40 --query="SELECT 1"
 --exec $MYSQL_SLAP $slap_socket --concurrency=50 --iterations=40 --query="SELECT 1"
 
---echo # Wait for the background clients to finish
+--echo # Wait for the background clients to finish; none of them may fail
 --let $i= 1
 while ($i <= 2)
 {
   --let $pid_file= $MYSQLTEST_VARDIR/tmp/ps12249_walk$i.pid
   --source include/wait_proc_to_finish.inc
   --remove_file $pid_file
-  --remove_file $MYSQLTEST_VARDIR/tmp/ps12249_walk$i.out
   --let $pid_file= $MYSQLTEST_VARDIR/tmp/ps12249_churn$i.pid
   --source include/wait_proc_to_finish.inc
   --remove_file $pid_file
-  --remove_file $MYSQLTEST_VARDIR/tmp/ps12249_churn$i.out
   --inc $i
 }
+--let _PS12249_TMP= $MYSQLTEST_VARDIR/tmp
+--perl
+  my $dir = $ENV{'_PS12249_TMP'};
+  foreach my $name (qw(walk1 walk2 churn1 churn2)) {
+    my $file = "$dir/ps12249_$name.out";
+    open(my $fh, '<', $file) or die "Cannot open $file: $!\n";
+    my $errors = do { local $/; <$fh> };
+    close($fh);
+    die "Background client $name failed:\n$errors\n" if length($errors);
+    unlink($file);
+  }
+EOF
+
+--echo # The clients connected as many times as expected
+--let $connections_after= query_get_value(SHOW GLOBAL STATUS LIKE 'Connections', Value, 1)
+--let $assert_text= At least 8400 connections were made by the clients
+--let $assert_cond= $connections_after - $connections_before >= 8400
+--source include/assert.inc
 
 --echo # Close the idle connections
 --let $i= 0
@@ -89,8 +132,12 @@ connection default;
 
 --source include/wait_until_count_sessions.inc
 
---echo # The server survived, and every connection was instrumented
+--echo # The server survived, every connection was instrumented, and wait
+--echo # events were collected
 SELECT 1;
 --let $assert_text= No thread instrumentation was lost
 --let $assert_cond= [SELECT VARIABLE_VALUE FROM performance_schema.global_status WHERE VARIABLE_NAME = "Performance_schema_thread_instances_lost"] = 0
+--source include/assert.inc
+--let $assert_text= Wait events were collected
+--let $assert_cond= [SELECT COUNT(*) FROM performance_schema.events_waits_history_long WHERE EVENT_NAME LIKE "wait/synch/%"] > 0
 --source include/assert.inc

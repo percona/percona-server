@@ -1,0 +1,35 @@
+--source include/not_windows.inc
+--source include/have_pool_of_threads.inc
+--source include/have_perfschema.inc
+--source include/have_server_telemetry_traces.inc
+--source include/have_no_telemetry_component.inc
+--source include/count_sessions.inc
+
+--echo #
+--echo # PS-12249: the thread pool must end the telemetry session of a closed
+--echo # connection before it deletes the connection's instrumentation.
+--echo # Without that, debug builds failed the assertion
+--echo # "pfs->m_telemetry_session == nullptr" in destroy_thread() at the
+--echo # first disconnect.
+--echo #
+
+INSTALL COMPONENT 'file://component_test_server_telemetry_traces';
+
+--let $live_sessions_before= query_get_value(SELECT VARIABLE_VALUE AS v FROM performance_schema.global_status WHERE VARIABLE_NAME = "test_server_telemetry_traces.live_sessions", v, 1)
+
+connect (con1,localhost,root,,);
+SELECT 1;
+
+--let $assert_text= The new connection has a telemetry session
+--let $assert_cond= [SELECT VARIABLE_VALUE FROM performance_schema.global_status WHERE VARIABLE_NAME = "test_server_telemetry_traces.live_sessions"] = $live_sessions_before + 1
+--source include/assert.inc
+
+disconnect con1;
+connection default;
+--source include/wait_until_count_sessions.inc
+
+--echo # The telemetry session of the closed connection was ended
+--let $wait_condition= SELECT VARIABLE_VALUE = $live_sessions_before FROM performance_schema.global_status WHERE VARIABLE_NAME = "test_server_telemetry_traces.live_sessions"
+--source include/wait_condition.inc
+
+UNINSTALL COMPONENT 'file://component_test_server_telemetry_traces';

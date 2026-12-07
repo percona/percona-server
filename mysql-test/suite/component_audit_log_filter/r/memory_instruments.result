@@ -1,0 +1,11 @@
+SELECT NAME FROM performance_schema.setup_instruments
+WHERE NAME LIKE 'memory/audit_filter/%' ORDER BY NAME;
+NAME
+memory/audit_filter/audit_log_filter_accounts
+memory/audit_filter/audit_log_filter_buffer
+memory/audit_filter/audit_log_filter_commands
+memory/audit_filter/audit_log_filter_databases
+memory/audit_filter/audit_log_filter_handler
+memory/audit_filter/audit_log_filter_logger_handle
+memory/audit_filter/audit_log_filter_password_buffer
+memory/audit_filter/audit_log_filter_read_buffer

@@ -53,9 +53,31 @@ class AuditUdf {
   bool init(UdfFuncInfo *begin, UdfFuncInfo *end);
 
   /**
-   * @brief De-initialise audit log filter UDFs.
+   * @brief Unregister audit log filter UDFs.
+   *
+   * A UDF which a statement still uses cannot be unregistered. With
+   * keep_if_in_use, deinit() can be called again to unregister it.
+   * Otherwise it stays registered, and nothing more is done about it.
+   *
+   * @param keep_if_in_use Keep all UDFs registered when one of them is in
+   *                       use: unregister nothing while a UDF call is in
+   *                       progress, and register the unregistered UDFs
+   *                       again when the server still does not unregister
+   *                       one of them
+   * @return true if all UDFs are unregistered, false otherwise
    */
-  void deinit() noexcept;
+  bool deinit(bool keep_if_in_use = false) noexcept;
+
+  /**
+   * @brief Count a UDF call from the start of its _init function, until its
+   *        _deinit function ends or _init fails.
+   */
+  static void udf_call_started() noexcept;
+
+  /**
+   * @brief Uncount a UDF call counted by udf_call_started().
+   */
+  static void udf_call_ended() noexcept;
 
   /**
    * @brief Init function for audit_log_filter_set_filter UDF.
@@ -506,7 +528,7 @@ class AuditUdf {
       UDF_ARGS *udf_args, const std::string &charset_name = "utf8mb4") noexcept;
 
  private:
-  std::vector<std::string> m_active_udf_names;
+  std::vector<const UdfFuncInfo *> m_registered_udfs;
 };
 
 }  // namespace audit_log_filter

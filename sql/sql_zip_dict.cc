@@ -21,6 +21,8 @@ this program; if not, write to the Free Software Foundation, Inc.,
 #include "sql/sql_zip_dict.h"
 
 #include <iostream>
+
+#include "scope_guard.h"
 #include "sql/dd/impl/bootstrap/bootstrap_ctx.h"  // DD_bootstrap_ctx
 #include "sql/dd/impl/bootstrap/bootstrapper.h"
 #include "sql/dd/impl/transaction_impl.h"
@@ -516,6 +518,24 @@ int drop_zip_dict(THD *thd, const char *name, ulong name_len, bool if_exists) {
     values when we are out of this function scope
   */
   Save_and_Restore_binlog_format_state binlog_format_state(thd);
+
+  /*
+    A dictionary that is still used by a compressed column must not be
+    dropped, even if the session has set foreign_key_checks=0. If it were,
+    the table using it could no longer be opened once its definition is
+    reloaded, e.g. after FLUSH TABLES or a restart. The only thing that
+    refuses the drop is the foreign key from compression_dictionary_cols to
+    compression_dictionary, so foreign key checks are turned on for this
+    statement. InnoDB reads the setting when the table is locked, so it is
+    changed before the table is opened.
+  */
+  const bool no_fk_checks =
+      thd->variables.option_bits & OPTION_NO_FOREIGN_KEY_CHECKS;
+  thd->variables.option_bits &= ~OPTION_NO_FOREIGN_KEY_CHECKS;
+  auto restore_fk_checks = create_scope_guard([thd, no_fk_checks]() {
+    if (no_fk_checks)
+      thd->variables.option_bits |= OPTION_NO_FOREIGN_KEY_CHECKS;
+  });
 
   TABLE *table = open_dictionary_table_write(thd);
 

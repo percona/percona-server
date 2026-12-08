@@ -1,0 +1,57 @@
+--echo #
+--echo # PS-12107: Compressed columns: SET foreign_key_checks=0 lets any user
+--echo #  drop a dictionary in use; other users' tables become unreadable
+--echo #
+
+--source include/count_sessions.inc
+
+CREATE DATABASE db1;
+CREATE COMPRESSION_DICTIONARY vdict('abcabcabc');
+CREATE TABLE db1.t (
+  a INT PRIMARY KEY,
+  b BLOB COLUMN_FORMAT COMPRESSED WITH COMPRESSION_DICTIONARY vdict
+) ENGINE=InnoDB;
+INSERT INTO db1.t VALUES (1, REPEAT('abcabcabc', 1000));
+
+CREATE USER user1@localhost;
+SHOW GRANTS FOR user1@localhost;
+
+--connect (con1, localhost, user1,,)
+
+--echo # Control: DROP is refused while the dictionary is in use
+--error ER_COMPRESSION_DICTIONARY_IS_REFERENCED
+DROP COMPRESSION_DICTIONARY vdict;
+
+--echo # Same with foreign_key_checks switched off
+SET foreign_key_checks = 0;
+--error ER_COMPRESSION_DICTIONARY_IS_REFERENCED
+DROP COMPRESSION_DICTIONARY vdict;
+SET foreign_key_checks = DEFAULT;
+
+--disconnect con1
+--connection default
+
+--echo # The dictionary and its reference are still there
+SELECT dict_name FROM information_schema.compression_dictionary;
+SELECT table_schema, table_name, column_name, dict_name
+  FROM information_schema.compression_dictionary_tables;
+
+ALTER TABLE db1.t ADD COLUMN c INT;
+
+--echo # Evict the cached table definition and read the table again
+FLUSH TABLES;
+SELECT a, LENGTH(b) FROM db1.t;
+
+--echo # Also with foreign_key_checks off as root
+SET foreign_key_checks = 0;
+--error ER_COMPRESSION_DICTIONARY_IS_REFERENCED
+DROP COMPRESSION_DICTIONARY vdict;
+SET foreign_key_checks = DEFAULT;
+
+# Cleanup
+DROP USER user1@localhost;
+DROP TABLE db1.t;
+DROP COMPRESSION_DICTIONARY vdict;
+DROP DATABASE db1;
+
+--source include/wait_until_count_sessions.inc

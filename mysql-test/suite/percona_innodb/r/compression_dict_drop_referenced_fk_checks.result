@@ -1,0 +1,46 @@
+#
+# PS-12107: Compressed columns: SET foreign_key_checks=0 lets any user
+#  drop a dictionary in use; other users' tables become unreadable
+#
+CREATE DATABASE db1;
+CREATE COMPRESSION_DICTIONARY vdict('abcabcabc');
+CREATE TABLE db1.t (
+a INT PRIMARY KEY,
+b BLOB COLUMN_FORMAT COMPRESSED WITH COMPRESSION_DICTIONARY vdict
+) ENGINE=InnoDB;
+INSERT INTO db1.t VALUES (1, REPEAT('abcabcabc', 1000));
+CREATE USER user1@localhost;
+SHOW GRANTS FOR user1@localhost;
+Grants for user1@localhost
+GRANT USAGE ON *.* TO `user1`@`localhost`
+# Control: DROP is refused while the dictionary is in use
+DROP COMPRESSION_DICTIONARY vdict;
+ERROR HY000: Compression dictionary 'vdict' is in use
+# Same with foreign_key_checks switched off
+SET foreign_key_checks = 0;
+DROP COMPRESSION_DICTIONARY vdict;
+ERROR HY000: Compression dictionary 'vdict' is in use
+SET foreign_key_checks = DEFAULT;
+# The dictionary and its reference are still there
+SELECT dict_name FROM information_schema.compression_dictionary;
+DICT_NAME
+vdict
+SELECT table_schema, table_name, column_name, dict_name
+FROM information_schema.compression_dictionary_tables;
+TABLE_SCHEMA	TABLE_NAME	COLUMN_NAME	DICT_NAME
+db1	t	b	vdict
+ALTER TABLE db1.t ADD COLUMN c INT;
+# Evict the cached table definition and read the table again
+FLUSH TABLES;
+SELECT a, LENGTH(b) FROM db1.t;
+a	LENGTH(b)
+1	9000
+# Also with foreign_key_checks off as root
+SET foreign_key_checks = 0;
+DROP COMPRESSION_DICTIONARY vdict;
+ERROR HY000: Compression dictionary 'vdict' is in use
+SET foreign_key_checks = DEFAULT;
+DROP USER user1@localhost;
+DROP TABLE db1.t;
+DROP COMPRESSION_DICTIONARY vdict;
+DROP DATABASE db1;

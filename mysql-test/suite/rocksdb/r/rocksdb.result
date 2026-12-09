@@ -1063,6 +1063,7 @@ rocksdb_trace_block_cache_access
 rocksdb_trace_queries	
 rocksdb_trace_sst_api	OFF
 rocksdb_track_and_verify_wals_in_manifest	ON
+rocksdb_ttl_skip_missing_pk	ON
 rocksdb_two_write_queues	ON
 rocksdb_unsafe_for_binlog	OFF
 rocksdb_update_cf_options	
@@ -1608,6 +1609,7 @@ rocksdb_table_index_stats_success	#
 rocksdb_table_index_stats_failure	#
 rocksdb_table_index_stats_req_queue_length	#
 rocksdb_covered_secondary_key_lookups	#
+rocksdb_rows_skipped_missing_pk	#
 rocksdb_additional_compaction_triggers	#
 rocksdb_block_cache_add	#
 rocksdb_block_cache_add_failures	#
@@ -1731,6 +1733,7 @@ rocksdb_table_index_stats_success
 rocksdb_table_index_stats_failure
 rocksdb_table_index_stats_req_queue_length
 rocksdb_covered_secondary_key_lookups
+rocksdb_rows_skipped_missing_pk
 rocksdb_additional_compaction_triggers
 rocksdb_block_cache_add
 rocksdb_block_cache_add_failures
@@ -1856,6 +1859,7 @@ rocksdb_table_index_stats_success
 rocksdb_table_index_stats_failure
 rocksdb_table_index_stats_req_queue_length
 rocksdb_covered_secondary_key_lookups
+rocksdb_rows_skipped_missing_pk
 rocksdb_additional_compaction_triggers
 rocksdb_block_cache_add
 rocksdb_block_cache_add_failures

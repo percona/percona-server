@@ -789,6 +789,7 @@ class ha_rocksdb : public my_core::handler, public blob_buffer {
   void dec_table_n_rows();
 
   bool should_skip_invalidated_record(const int rc) const;
+  bool should_skip_missing_ttl_pk(const int rc, const bool skip_row) const;
   bool should_skip_locked_record(const int rc) const;
   bool should_recreate_snapshot(const int rc, const bool is_new_snapshot) const;
 

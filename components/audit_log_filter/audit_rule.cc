@@ -14,6 +14,7 @@
    Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA */
 
 #include "components/audit_log_filter/audit_rule.h"
+#include "components/audit_log_filter/sys_vars.h"
 
 #include <algorithm>
 #include <sstream>
@@ -22,19 +23,24 @@
 namespace audit_log_filter {
 
 AuditRule::AuditRule()
-    : m_filter_id{0}, m_rule_name{}, m_should_log_unmatched{false} {}
+    : m_filter_id{0},
+      m_rule_name{},
+      m_event_mode{AuditLogEventModeType::Reduced},
+      m_should_log_unmatched{false} {}
 
 AuditRule::AuditRule(const char *rule_name) : AuditRule{0, rule_name} {}
 
 AuditRule::AuditRule(uint64_t filter_id, const char *rule_name)
     : m_filter_id{filter_id},
       m_rule_name{rule_name},
+      m_event_mode{AuditLogEventModeType::Reduced},
       m_should_log_unmatched{false} {}
 
 AuditRule::AuditRule(AuditRule &&other) noexcept
     : m_filter_id{other.m_filter_id},
       m_rule_name{std::move(other.m_rule_name)},
       m_definition{std::move(other.m_definition)},
+      m_event_mode{other.m_event_mode},
       m_should_log_unmatched{other.m_should_log_unmatched},
       m_matched_event_to_action_map{
           std::move(other.m_matched_event_to_action_map)} {}
@@ -51,9 +57,18 @@ void AuditRule::set_definition(std::string definition) noexcept {
   m_definition = std::move(definition);
 }
 
+void AuditRule::set_event_mode(AuditLogEventModeType event_mode) noexcept {
+  m_event_mode = event_mode;
+}
+
+AuditLogEventModeType AuditRule::get_event_mode() const noexcept {
+  return m_event_mode;
+}
+
 bool AuditRule::is_same_filter(const AuditRule &other) const noexcept {
   return m_filter_id == other.m_filter_id && m_rule_name == other.m_rule_name &&
-         m_definition == other.m_definition;
+         m_definition == other.m_definition &&
+         m_event_mode == other.m_event_mode;
 }
 
 bool AuditRule::should_log_unmatched() const noexcept {

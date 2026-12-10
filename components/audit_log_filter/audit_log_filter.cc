@@ -815,14 +815,15 @@ int AuditLogFilter::notify_event(audit_event_class_t event_class,
     // progress, the user is resolved again only to pick up a changed
     // mapping. Keep the cached rule, and the replacement rule an event
     // activated in it, when the user still maps to the same filter: a
-    // reload only creates new rule objects for it. A changed generation
-    // requires the new rule objects, the rule parsing depends on the event
-    // mode.
+    // reload only creates new rule objects for it. The rule parsing depends
+    // on the event mode, and the rule may have been cached while the load
+    // for a changed mode was deferred or failed. A rule parsed for another
+    // mode is not the same filter.
     // The same filter id does not mean the same filter. A new filter gets
     // the highest id in use plus one, so the id of a removed filter can be
     // given to another filter, and the cached rule may be the removed one,
     // cached while audit_log_filter_remove_filter() reloaded the rules. The
-    // name and the definition are compared too.
+    // name, the definition and the event mode are compared too.
     if (!detach_session && rule_cache != nullptr &&
         rule_cache->rule != nullptr && rule_cache->generation == ~current_gen &&
         rule_cache->rule->is_same_filter(*filter_rule)) {

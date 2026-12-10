@@ -4736,7 +4736,16 @@ bool udf_handler::call_init_func() {
     f_args.attribute_lengths[i] = args[i]->item_name.length();
     m_args_extension.charset_info[i] = args[i]->collation.collation;
 
-    if (args[i]->const_for_execution() && !args[i]->has_subquery()) {
+    /*
+      SHOW CREATE resolves a view only to print its definition. Comparison
+      functions do not set up their comparators for this statement (see
+      Item_bool_func2::resolve_type()), so only literals can be evaluated,
+      as in Item::may_eval_const_item(). Other constant arguments are passed
+      to the init function as non-constant.
+    */
+    if (args[i]->const_for_execution() && !args[i]->has_subquery() &&
+        (thd->lex->sql_command != SQLCOM_SHOW_CREATE ||
+         args[i]->basic_const_item())) {
       switch (args[i]->result_type()) {
         case STRING_RESULT:
         case DECIMAL_RESULT: {

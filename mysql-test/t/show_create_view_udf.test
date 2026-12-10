@@ -1,0 +1,50 @@
+--source include/have_udf.inc
+
+--echo #
+--echo # PS-12271: SHOW CREATE VIEW crashes on a UDF with a comparison
+--echo #           in a constant argument
+--echo #
+
+--replace_result $UDF_EXAMPLE_LIB UDF_EXAMPLE_LIB
+eval CREATE FUNCTION myfunc_int RETURNS INTEGER SONAME "$UDF_EXAMPLE_LIB";
+--replace_result $UDF_EXAMPLE_LIB UDF_EXAMPLE_LIB
+eval CREATE FUNCTION metaphon RETURNS STRING SONAME "$UDF_EXAMPLE_LIB";
+--replace_result $UDF_EXAMPLE_LIB UDF_EXAMPLE_LIB
+eval CREATE FUNCTION sequence RETURNS INTEGER SONAME "$UDF_EXAMPLE_LIB";
+
+CREATE TABLE t1 (c VARCHAR(10));
+INSERT INTO t1 VALUES ('a'), ('b');
+
+--echo # A comparison as a direct constant argument.
+CREATE VIEW v1 AS SELECT myfunc_int(1 = 1) AS h;
+--echo # The reporter's shape: IF() over OR of comparisons.
+CREATE VIEW v2 AS SELECT myfunc_int(IF(1 = 2 OR 'a' = '', 'X', 'Y')) AS h FROM t1;
+--echo # A string UDF with a constant comparison.
+CREATE VIEW v3 AS SELECT metaphon(IF('a' = 'b', 'x', 'mysql')) AS h;
+--echo # Control: a comparison that is not constant.
+CREATE VIEW v4 AS SELECT myfunc_int(c = 'a') AS h FROM t1;
+--echo # A view over a view: SHOW CREATE VIEW resolves the inner view too.
+CREATE VIEW v5 AS SELECT h FROM v1;
+--echo # A UDF whose init function allocates memory, as an argument of a
+--echo # function which evaluates a constant argument during resolution.
+CREATE VIEW v6 AS SELECT REPEAT('x', sequence(1)) AS h;
+
+SELECT * FROM v1;
+SELECT * FROM v2;
+SELECT * FROM v3;
+SELECT * FROM v4;
+SELECT * FROM v5;
+SELECT * FROM v6;
+
+SHOW CREATE VIEW v1;
+SHOW CREATE VIEW v2;
+SHOW CREATE VIEW v3;
+SHOW CREATE VIEW v4;
+SHOW CREATE VIEW v5;
+SHOW CREATE VIEW v6;
+
+DROP VIEW v1, v2, v3, v4, v5, v6;
+DROP TABLE t1;
+DROP FUNCTION myfunc_int;
+DROP FUNCTION metaphon;
+DROP FUNCTION sequence;

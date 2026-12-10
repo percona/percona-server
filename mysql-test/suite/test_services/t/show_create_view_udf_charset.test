@@ -1,0 +1,30 @@
+--echo #
+--echo # PS-12271: SHOW CREATE VIEW on a view that calls a UDF whose init
+--echo #           function sets the character set of its result from a
+--echo #           constant argument
+--echo #
+
+--replace_result $TESTUDFEXTENSIONSERVICES TESTUDFEXTENSIONSERVICES
+eval INSTALL PLUGIN test_udf_extension_services SONAME '$TESTUDFEXTENSIONSERVICES';
+
+--echo # The init function must run and get the value of the literal for
+--echo # COLLATE to accept the result.
+CREATE VIEW v1 AS
+  SELECT test_result_charset_with_value('x', 'utf8mb4')
+         COLLATE utf8mb4_0900_ai_ci AS c;
+CREATE VIEW v2 AS
+  SELECT test_result_charset_with_value('x', 'latin1')
+         COLLATE latin1_swedish_ci AS c;
+CREATE VIEW v3 AS
+  SELECT CHARSET(test_result_charset_with_value('x', 'cp1251')) AS c;
+
+SELECT * FROM v1;
+SELECT * FROM v2;
+SELECT * FROM v3;
+
+SHOW CREATE VIEW v1;
+SHOW CREATE VIEW v2;
+SHOW CREATE VIEW v3;
+
+DROP VIEW v1, v2, v3;
+UNINSTALL PLUGIN test_udf_extension_services;

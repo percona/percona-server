@@ -70,6 +70,7 @@ static const std::unordered_map<Log_event_type, const std::string>
                             {ANONYMOUS_GTID_LOG_EVENT, "Anonymous_Gtid"},
                             {PREVIOUS_GTIDS_LOG_EVENT, "Previous_gtids"},
                             {HEARTBEAT_LOG_EVENT, "Heartbeat"},
+                            {HEARTBEAT_LOG_EVENT_V2, "Heartbeat"},
                             {TRANSACTION_CONTEXT_EVENT, "Transaction_context"},
                             {VIEW_CHANGE_EVENT, "View_change"},
                             {XA_PREPARE_LOG_EVENT, "XA_prepare"},

@@ -30,6 +30,8 @@ namespace audit_log_filter {
 using namespace event_field_condition;
 using namespace event_field_action;
 
+enum class AuditLogEventModeType;
+
 class AuditRule {
  public:
   AuditRule();
@@ -67,15 +69,32 @@ class AuditRule {
   void set_definition(std::string definition) noexcept;
 
   /**
+   * @brief Set the event mode the filtering rule is parsed for.
+   *
+   * @param event_mode Value of audit_log_filter.event_mode
+   */
+  void set_event_mode(AuditLogEventModeType event_mode) noexcept;
+
+  /**
+   * @brief Get the event mode the filtering rule was parsed for.
+   *
+   * @return Value of audit_log_filter.event_mode when the parsing of the
+   *         rule started
+   */
+  [[nodiscard]] AuditLogEventModeType get_event_mode() const noexcept;
+
+  /**
    * @brief Check if another rule object represents the same filter.
    *
    * A reload of the filtering rules creates new rule objects. The filter ID
    * alone does not identify a filter, the ID of a removed filter may be given
-   * to a filter created later.
+   * to a filter created later. A definition parsed for another event mode
+   * gives another rule: the parser leaves out the events which are disabled
+   * in the mode.
    *
    * @param other Rule to compare with
-   * @return true if both rules have the same ID, name and definition,
-   *         false otherwise
+   * @return true if both rules have the same ID, name and definition and
+   *         were parsed for the same event mode, false otherwise
    */
   [[nodiscard]] bool is_same_filter(const AuditRule &other) const noexcept;
 
@@ -154,6 +173,7 @@ class AuditRule {
   uint64_t m_filter_id;
   std::string m_rule_name;
   std::string m_definition;
+  AuditLogEventModeType m_event_mode;
 
   bool m_should_log_unmatched;
   std::unordered_map<std::string,

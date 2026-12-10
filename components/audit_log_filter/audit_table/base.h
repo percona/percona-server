@@ -86,6 +86,22 @@ class AuditTableBase {
     return open_table(TA_READ, &related);
   }
 
+  /**
+   * @brief Check whether the calling session holds any metadata lock on this
+   *        table.
+   *
+   * The table is accessed by a child session on the thread of the caller,
+   * which waits for the child. A lock of the caller can keep the child from
+   * opening the table even if it is compatible with the access: a request of
+   * another session which waits for that lock is served before the child,
+   * and a table which is being flushed is not opened while the caller has
+   * it open. The deadlock detection does not see the caller in such a wait,
+   * and neither a lock wait timeout nor KILL of the caller interrupts it.
+   *
+   * @return true if the caller holds a lock on the table, false otherwise
+   */
+  [[nodiscard]] bool is_used_by_caller() noexcept;
+
  protected:
   /**
    * @brief Open table.
@@ -101,6 +117,12 @@ class AuditTableBase {
                    std::string &error_message) noexcept;
 
  private:
+  /**
+   * @brief Check whether the session holds a metadata lock on this table
+   *        which the given access of a child session would wait for.
+   */
+  [[nodiscard]] bool is_locked_by(MYSQL_THD thd, TA_lock_type access) noexcept;
+
   /**
    * @brief Get table name.
    *

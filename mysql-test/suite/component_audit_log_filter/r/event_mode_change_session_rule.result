@@ -1,0 +1,103 @@
+#
+# PS-11934: a filter is parsed for the event mode in use, which leaves
+# out the events disabled in the mode. A session which resolved its
+# filter while the rules for a changed mode were not loaded yet gets
+# the filter parsed for the new mode once they are.
+#
+# audit_log_filter_flush() is not used after a session has connected:
+# it detaches the sessions from their filters.
+#
+CALL mtr.add_suppression("Failed to load filtering rules");
+CALL mtr.add_suppression("Skipping disabled event class");
+CREATE USER mode_user@localhost;
+CREATE USER mode_other@localhost;
+GRANT SELECT ON mysql.* TO mode_user@localhost;
+GRANT SYSTEM_VARIABLES_ADMIN ON *.* TO mode_user@localhost;
+SET GLOBAL audit_log_filter.event_mode = FULL;
+SELECT audit_log_filter_set_filter('query_only', '{"filter":{"class":{"name":"query"}}}');
+audit_log_filter_set_filter('query_only', '{"filter":{"class":{"name":"query"}}}')
+OK
+SELECT audit_log_filter_set_user('mode_user@localhost', 'query_only');
+audit_log_filter_set_user('mode_user@localhost', 'query_only')
+OK
+#
+# The load for the new mode is deferred: the session has read a rule
+# table in its transaction
+#
+SET GLOBAL audit_log_filter.event_mode = REDUCED;
+SELECT audit_log_filter_flush();
+audit_log_filter_flush()
+OK
+START TRANSACTION;
+SELECT COUNT(*) FROM mysql.audit_log_filter;
+COUNT(*)
+1
+SET GLOBAL audit_log_filter.event_mode = FULL;
+SELECT 'while the load is deferred' AS query;
+query
+while the load is deferred
+COMMIT;
+SELECT 'after the deferred load' AS query;
+query
+after the deferred load
+include/assert.inc [the session logs query events after the deferred load]
+#
+# The load for the new mode fails and is retried
+#
+SET GLOBAL audit_log_filter.event_mode = REDUCED;
+SELECT audit_log_filter_flush();
+audit_log_filter_flush()
+OK
+SET GLOBAL debug = '+d,audit_log_filter_fail_filters_flush';
+SET GLOBAL audit_log_filter.event_mode = FULL;
+SELECT 'while the load fails' AS query;
+query
+while the load fails
+SET GLOBAL debug = '-d,audit_log_filter_fail_filters_flush';
+SET GLOBAL debug = '+d,audit_log_filter_retry_load_without_delay';
+SELECT 'during the retried load' AS query;
+query
+during the retried load
+SET GLOBAL debug = '-d,audit_log_filter_retry_load_without_delay';
+SELECT 'after the retried load' AS query;
+query
+after the retried load
+include/assert.inc [the session logs query events after the retried load]
+#
+# The mode changes while another load is in progress
+#
+SET GLOBAL audit_log_filter.event_mode = REDUCED;
+SELECT audit_log_filter_flush();
+audit_log_filter_flush()
+OK
+SET DEBUG_SYNC = 'audit_log_filter_before_rules_swap SIGNAL rules_read WAIT_FOR install_rules';
+SELECT audit_log_filter_set_user('mode_other@localhost', 'query_only');
+SET DEBUG_SYNC = 'now WAIT_FOR rules_read';
+SET GLOBAL audit_log_filter.event_mode = FULL;
+SELECT 'while the load is in progress' AS query;
+query
+while the load is in progress
+SET DEBUG_SYNC = 'now SIGNAL install_rules';
+audit_log_filter_set_user('mode_other@localhost', 'query_only')
+OK
+SELECT 'during the load for the new mode' AS query;
+query
+during the load for the new mode
+SELECT 'after the concurrent load' AS query;
+query
+after the concurrent load
+include/assert.inc [the session logs query events after the concurrent load]
+#
+# Cleanup
+SET DEBUG_SYNC = 'RESET';
+SET GLOBAL audit_log_filter.event_mode = DEFAULT;
+SELECT audit_log_filter_remove_user('mode_user@localhost');
+audit_log_filter_remove_user('mode_user@localhost')
+OK
+SELECT audit_log_filter_remove_user('mode_other@localhost');
+audit_log_filter_remove_user('mode_other@localhost')
+OK
+SELECT audit_log_filter_remove_filter('query_only');
+audit_log_filter_remove_filter('query_only')
+OK
+DROP USER mode_user@localhost, mode_other@localhost;

@@ -18,6 +18,7 @@
 #include "components/audit_log_filter/sys_vars.h"
 #include "my_base.h"
 #include "sql/handler.h"
+#include "sql/mdl.h"
 #include "sql/sql_class.h"
 #include "sql/sql_lex.h"
 
@@ -27,6 +28,7 @@
 #include "my_sqlcommand.h"
 #include "mysql/components/services/log_builtins.h"
 #include "mysql/my_loglevel.h"
+#include "mysql/service_thd_alloc.h"
 #include "mysqld_error.h"
 
 namespace audit_log_filter::audit_table {
@@ -60,6 +62,26 @@ bool AuditTableBase::finish_scan(SERVICE_TYPE(table_access_scan_v1) * scan,
   return true;
 }
 
+bool AuditTableBase::is_locked_by(MYSQL_THD thd, TA_lock_type access) noexcept {
+  // The child session requests MDL_SHARED_READ to read and MDL_SHARED_WRITE
+  // to write. These are the weakest granted locks each of them waits for.
+  const auto blocking_lock =
+      access == TA_READ ? MDL_SHARED_NO_READ_WRITE : MDL_SHARED_READ_ONLY;
+  return thd != nullptr && thd->mdl_context.owns_equal_or_stronger_lock(
+                               MDL_key::TABLE, m_db_name.c_str(),
+                               get_table_name(), blocking_lock);
+}
+
+bool AuditTableBase::is_used_by_caller() noexcept {
+  my_service<SERVICE_TYPE(mysql_current_thread_reader)> thd_reader_srv(
+      "mysql_current_thread_reader", SysVars::get_comp_registry_srv());
+  MYSQL_THD thd = nullptr;
+  // Every lock on a table is at least as strong as MDL_SHARED.
+  return !thd_reader_srv->get(&thd) && thd != nullptr &&
+         thd->mdl_context.owns_equal_or_stronger_lock(
+             MDL_key::TABLE, m_db_name.c_str(), get_table_name(), MDL_SHARED);
+}
+
 std::unique_ptr<TableAccessContext> AuditTableBase::open_table(
     TA_lock_type access, AuditTableBase *related) noexcept {
   auto ta_context = std::make_unique<TableAccessContext>();
@@ -79,6 +101,16 @@ std::unique_ptr<TableAccessContext> AuditTableBase::open_table(
 
   MYSQL_THD parent = nullptr;
   thd_reader_srv->get(&parent);
+
+  for (auto *table : {this, related}) {
+    if (table != nullptr && table->is_locked_by(parent, access)) {
+      const std::string message =
+          "Cannot open " + table->m_db_name + "." + table->get_table_name() +
+          ": the session holds a lock on the table which blocks the access";
+      LogComponentErr(ERROR_LEVEL, ER_LOG_PRINTF_MSG, message.c_str());
+      return nullptr;
+    }
+  }
 
   ta_context->ta_session = ta_factory_srv->create(parent, related ? 2 : 1);
   if (ta_context->ta_session == nullptr) {

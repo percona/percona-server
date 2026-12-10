@@ -206,6 +206,11 @@ std::shared_ptr<EventFieldConditionBase> make_field_regex_condition(
 
 bool AuditRuleParser::parse(const char *rule_str, AuditRule *audit_rule,
                             bool skip_disabled_events) noexcept {
+  // The whole definition is parsed for one event mode, also when the mode
+  // changes meanwhile. The rule keeps it: a rule parsed for another mode is
+  // not the same rule.
+  audit_rule->set_event_mode(SysVars::get_event_mode_type());
+
   rapidjson::Document json_doc;
   json_doc.Parse(rule_str);
 
@@ -419,7 +424,7 @@ bool AuditRuleParser::parse_event_class_obj_json(
       return false;
     }
 
-    if (SysVars::get_event_mode_type() == AuditLogEventModeType::Reduced &&
+    if (audit_rule->get_event_mode() == AuditLogEventModeType::Reduced &&
         !is_event_class_allowed_in_reduced_mode(event_class_name)) {
       if (skip_disabled_events) {
         LogComponentErr(WARNING_LEVEL, ER_AUDIT_PARSE_SKIP_DISABLED_EVENT_CLASS,
@@ -519,7 +524,7 @@ bool AuditRuleParser::parse_event_class_obj_json(
         return false;
       }
 
-      if (SysVars::get_event_mode_type() == AuditLogEventModeType::Reduced &&
+      if (audit_rule->get_event_mode() == AuditLogEventModeType::Reduced &&
           !is_event_class_allowed_in_reduced_mode(event_class_name)) {
         if (skip_disabled_events) {
           LogComponentErr(
@@ -693,7 +698,7 @@ bool AuditRuleParser::parse_event_subclass_obj_json(
       return false;
     }
 
-    if (SysVars::get_event_mode_type() == AuditLogEventModeType::Reduced &&
+    if (audit_rule->get_event_mode() == AuditLogEventModeType::Reduced &&
         !is_event_subclass_allowed_in_reduced_mode(class_name, name)) {
       if (skip_disabled_events) {
         LogComponentErr(WARNING_LEVEL,
@@ -1783,6 +1788,8 @@ std::shared_ptr<AuditRule> AuditRuleParser::make_replacement_rule(
   const auto rule_name =
       audit_rule != nullptr ? audit_rule->get_rule_name() : std::string{};
   auto rule = std::make_shared<AuditRule>(rule_name.c_str());
+  rule->set_event_mode(audit_rule != nullptr ? audit_rule->get_event_mode()
+                                             : SysVars::get_event_mode_type());
 
   if (AuditRuleParser::parse(d, rule.get(), false)) {
     return rule;

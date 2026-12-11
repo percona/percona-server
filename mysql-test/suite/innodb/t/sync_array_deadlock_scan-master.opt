@@ -1,0 +1,6 @@
+--innodb-sync-array-size=1
+--max-connections=3000
+--thread-cache-size=3000
+--innodb-flush-method=O_DIRECT
+--skip-log-bin
+--innodb-flush-log-at-trx-commit=0

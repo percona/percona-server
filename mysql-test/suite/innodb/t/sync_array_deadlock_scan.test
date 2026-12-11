@@ -1,0 +1,67 @@
+# PS-12338: the error monitor's sync-array deadlock check holds the array
+# mutex for a time that grows with (waiting rw-lock cells)^2 x (threads
+# with an rw-lock holder table) x (slots per table). While it runs, no
+# thread can reserve or free a cell, so latch waiters cannot leave.
+#
+# The release build only: debug builds follow rw_lock_t::debug_list
+# instead of the per-thread holder tables.
+
+--source include/have_nodebug.inc
+--source include/big_test.inc
+--source include/not_valgrind.inc
+
+--echo #
+--echo # Threads that used InnoDB and stay in the thread cache keep their
+--echo # rw-lock holder tables registered. The sleep keeps all 2000
+--echo # connections open at once, so 2000 threads are created.
+--echo #
+CREATE TABLE t1 (id INT AUTO_INCREMENT PRIMARY KEY, c INT NOT NULL DEFAULT 0,
+                 p CHAR(100) NOT NULL DEFAULT '') ENGINE=InnoDB;
+INSERT INTO t1 () VALUES ();
+
+--exec $MYSQL_SLAP --silent --create-schema=test --concurrency=2000 --number-of-queries=2000 --query="SELECT c, SLEEP(2) FROM t1 WHERE id = 1"
+
+# Wait for all 2000 connections to be torn down - mysqlslap exiting
+# is not enough, as connection close is async.
+let $wait_timeout = 60;
+let $wait_condition = SELECT COUNT(*) = 0 FROM information_schema.processlist
+                      WHERE db = 'test' AND id <> CONNECTION_ID();
+--source include/wait_condition.inc
+
+# The next extension of the tablespace writes 512M while the insert
+# that splits the last leaf holds the leaf and the index lock.
+ALTER TABLE t1 AUTOEXTEND_SIZE = 512M;
+
+# Waits go to the sync array at the first conflict.
+SET GLOBAL innodb_sync_spin_loops = 0;
+
+--echo #
+--echo # 700 clients insert into and read the last leaf.
+--echo #
+--exec_in_background $MYSQL_SLAP --silent --create-schema=test --concurrency=700 --number-of-queries=70000 --query="INSERT INTO t1 () VALUES (); SELECT COUNT(*) FROM t1 WHERE id > (SELECT MAX(id) FROM t1) - 50"
+
+let $wait_timeout = 60;
+let $wait_condition = SELECT COUNT(*) > 0 FROM information_schema.processlist
+                      WHERE db = 'test' AND id <> CONNECTION_ID();
+--source include/wait_condition.inc
+
+# In general it is not feasible for the 700 threads that are created
+# in a loop to achieve a situation where only a small set of them
+# executed all 100 inserts, yet no other connected yet. Still, the test
+# is supposed to take seconds, so we can afford to wait a bit just in
+# case.
+--sleep 2
+
+# Without the fix the load stops for minutes at each check of the array.
+let $wait_timeout = 60;
+let $wait_condition = SELECT COUNT(*) = 0 FROM information_schema.processlist
+                      WHERE db = 'test' AND id <> CONNECTION_ID();
+--source include/wait_condition.inc
+if (!$success) {
+  --die The load did not finish in 60 seconds
+}
+
+SELECT COUNT(*) > 70000 AS all_rows_in FROM t1;
+
+SET GLOBAL innodb_sync_spin_loops = DEFAULT;
+DROP TABLE t1;

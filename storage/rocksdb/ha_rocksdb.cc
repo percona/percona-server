@@ -47,7 +47,9 @@
 #include <unicode/uregex.h>
 
 /* MySQL includes */
+#include "my_dbug.h"
 #include "my_sys.h"
+#include "mysql/strings/m_ctype.h"
 #include "mysql/thread_pool_priv.h"
 #include "mysqld_error.h"
 #include "mysys_err.h"
@@ -59,6 +61,7 @@
 #include "sql/debug_sync.h"
 #include "sql/derror.h"
 #include "sql/mysqld.h"
+#include "sql/mysqld_cs.h"
 #include "sql/sql_audit.h"
 #include "sql/sql_lex.h"
 #include "sql/sql_partition.h"
@@ -102,6 +105,7 @@
 #include "./rdb_cf_options.h"
 #include "./rdb_converter.h"
 #include "./rdb_datadic.h"
+#include "./rdb_global.h"
 #include "./rdb_i_s.h"
 #include "./rdb_index_merge.h"
 #include "./rdb_iterator.h"
@@ -9738,21 +9742,13 @@ bool rdb_should_hide_ttl_rec(const Rdb_key_def &kd,
     return false;
   }
 
-  /*
-    If the timestamp is max value, it means that this record will never expire
-    and should not be deleted. We will early return here to avoid overflow.
-   */
-  if (ts == std::numeric_limits<uint64_t>::max()) {
-    return false;
-  }
-
   /* Hide record if it has expired before the current snapshot time. */
-  uint64 read_filter_ts = 0;
+  uint64 read_filter_ts = static_cast<uint64>(curr_ts);
 #if !defined(NDEBUG)
-  read_filter_ts += rdb_dbug_set_ttl_read_filter_ts();
+  read_filter_ts -= rdb_dbug_set_ttl_read_filter_ts();
 #endif  // !defined(NDEBUG)
-  bool is_hide_ttl =
-      ts + kd.m_ttl_duration + read_filter_ts <= static_cast<uint64>(curr_ts);
+  bool is_hide_ttl = Rdb_key_def::is_ttl_expired(
+      ts, kd.uses_absolute_expiry(), kd.m_ttl_duration, read_filter_ts);
   if (is_hide_ttl) {
     rdb_update_global_stats(ROWS_FILTERED, 1);
 
@@ -10390,6 +10386,34 @@ int ha_rocksdb::create_key_defs(
     DBUG_RETURN(HA_EXIT_FAILURE);
   }
 
+  std::string expiry_column;
+  uint expiry_field_index = UINT_MAX;
+  if ((err = Rdb_key_def::extract_expiry_col(
+           table_arg, tbl_def_arg, expiry_column, expiry_field_index))) {
+    DBUG_RETURN(err);
+  }
+
+  if (!expiry_column.empty()) {
+    if (has_hidden_pk(table_arg)) {
+      my_error(ER_RDB_TTL_UNSUPPORTED, MYF(0));
+      DBUG_RETURN(HA_EXIT_FAILURE);
+    }
+    /*
+      With an implicit TTL the TTL field holds the insert time, which a row
+      expiry time would overwrite and could not be restored from.
+    */
+    if (ttl_duration > 0 && ttl_column.empty()) {
+      my_error(ER_RDB_EXPIRY_COL_IMPLICIT_TABLE_TTL, MYF(0),
+               expiry_column.c_str());
+      DBUG_RETURN(HA_EXIT_FAILURE);
+    }
+    if (!my_strcasecmp(system_charset_info, expiry_column.c_str(),
+                       ttl_column.c_str())) {
+      my_error(ER_RDB_EXPIRY_COL_FORMAT, MYF(0), expiry_column.c_str());
+      DBUG_RETURN(HA_EXIT_FAILURE);
+    }
+  }
+
   if (!old_tbl_def_arg) {
     /*
       old_tbl_def doesn't exist. this means we are in the process of creating
@@ -10400,7 +10424,7 @@ int ha_rocksdb::create_key_defs(
     */
     for (uint i = 0; i < tbl_def_arg.m_key_count; i++) {
       if (create_key_def(table_arg, i, tbl_def_arg, m_key_descr_arr[i], cfs[i],
-                         ttl_duration, ttl_column, is_dd_tbl)) {
+                         ttl_duration, ttl_column, expiry_column, is_dd_tbl)) {
         DBUG_RETURN(HA_EXIT_FAILURE);
       }
     }
@@ -10411,8 +10435,8 @@ int ha_rocksdb::create_key_defs(
       generate the necessary new key definitions if any.
     */
     if (create_inplace_key_defs(table_arg, tbl_def_arg, *old_table_arg,
-                                *old_tbl_def_arg, cfs, ttl_duration,
-                                ttl_column)) {
+                                *old_tbl_def_arg, cfs, ttl_duration, ttl_column,
+                                expiry_column)) {
       DBUG_RETURN(HA_EXIT_FAILURE);
     }
   }
@@ -10593,7 +10617,8 @@ bool ha_rocksdb::create_inplace_key_defs(
     const TABLE &table_arg, Rdb_tbl_def &tbl_def_arg,
     const TABLE &old_table_arg, const Rdb_tbl_def &old_tbl_def_arg,
     const std::array<key_def_cf_info, MAX_INDEXES + 1> &cfs,
-    uint64 ttl_duration, const std::string &ttl_column) const {
+    uint64 ttl_duration, const std::string &ttl_column,
+    const std::string &expiry_column) const {
   DBUG_TRACE;
 
   std::shared_ptr<Rdb_key_def> *const old_key_descr =
@@ -10627,12 +10652,8 @@ bool ha_rocksdb::create_inplace_key_defs(
         return true;
       }
 
-      uint32 ttl_rec_offset =
-          Rdb_key_def::has_index_flag(index_info.m_index_flags,
-                                      Rdb_key_def::TTL_FLAG)
-              ? Rdb_key_def::calculate_index_flag_offset(
-                    index_info.m_index_flags, Rdb_key_def::TTL_FLAG)
-              : UINT_MAX;
+      const uint32 ttl_rec_offset =
+          Rdb_key_def::calculate_ttl_rec_offset(index_info.m_index_flags);
 
       /*
         We can't use the copy constructor because we need to update the
@@ -10648,7 +10669,8 @@ bool ha_rocksdb::create_inplace_key_defs(
               ->get_stats(gl_index_id),
           index_info.m_index_flags, ttl_rec_offset, ttl_duration);
     } else if (create_key_def(table_arg, i, tbl_def_arg, new_key_descr[i],
-                              cfs[i], ttl_duration, ttl_column)) {
+                              cfs[i], ttl_duration, ttl_column,
+                              expiry_column)) {
       return true;
     }
 
@@ -10812,6 +10834,7 @@ int ha_rocksdb::create_key_def(const TABLE &table_arg, uint i,
                                const struct key_def_cf_info &cf_info,
                                uint64 ttl_duration,
                                const std::string &ttl_column,
+                               const std::string &expiry_column,
                                bool is_dd_tbl /* = false */) const {
   DBUG_ENTER_FUNC();
 
@@ -10858,12 +10881,21 @@ int ha_rocksdb::create_key_def(const TABLE &table_arg, uint i,
   });
 
   uint32 index_flags = (ttl_duration > 0 ? Rdb_key_def::TTL_FLAG : 0);
+  // The debug keyword creates the indexes as a binary without row TTL would.
+  const bool use_expiry_ts =
+      !expiry_column.empty() &&
+      !DBUG_EVALUATE_IF("myrocks_skip_expiry_ts_flag", true, false);
+  if (use_expiry_ts) {
+    index_flags = Rdb_key_def::EXPIRY_TS_FLAG;
+    // Older binaries do not know EXPIRY_TS_FLAG; the newer kv_version makes
+    // them refuse to open the index instead of misreading its TTL field.
+    kv_version = index_type == Rdb_key_def::INDEX_TYPE_SECONDARY
+                     ? Rdb_key_def::SECONDARY_FORMAT_VERSION_EXPIRY_TS
+                     : Rdb_key_def::PRIMARY_FORMAT_VERSION_EXPIRY_TS;
+  }
 
-  uint32 ttl_rec_offset =
-      Rdb_key_def::has_index_flag(index_flags, Rdb_key_def::TTL_FLAG)
-          ? Rdb_key_def::calculate_index_flag_offset(index_flags,
-                                                     Rdb_key_def::TTL_FLAG)
-          : UINT_MAX;
+  const uint32 ttl_rec_offset =
+      Rdb_key_def::calculate_ttl_rec_offset(index_flags);
 
   const char *const key_name = get_key_name(i, table_arg, *m_tbl_def);
   new_key_def = std::make_shared<Rdb_key_def>(
@@ -10873,6 +10905,9 @@ int ha_rocksdb::create_key_def(const TABLE &table_arg, uint i,
 
   if (!ttl_column.empty()) {
     new_key_def->m_ttl_column = ttl_column;
+  }
+  if (use_expiry_ts) {
+    new_key_def->m_expiry_column = expiry_column;
   }
 
   if (new_key_def->extract_partial_index_info(table_arg, tbl_def_arg)) {
@@ -13545,7 +13580,8 @@ int ha_rocksdb::update_write_row(const uchar *const old_data,
     // be rewritten. Take it from the TTL column in the old row image. Tables
     // with an implicit TTL read the row (PS-11903).
     if (m_in_rpl_update_rows && m_rpl_read_free && m_pk_descr->has_ttl() &&
-        !m_pk_descr->m_ttl_column.empty()) {
+        (!m_pk_descr->m_ttl_column.empty() ||
+         m_pk_descr->uses_absolute_expiry())) {
       m_converter->get_ttl_column_bytes(*m_pk_descr, old_data, m_ttl_bytes);
     }
 #endif  // defined(ROCKSDB_INCLUDE_RFR) && ROCKSDB_INCLUDE_RFR
@@ -16206,6 +16242,37 @@ ha_rocksdb::Instant_Type ha_rocksdb::rocksdb_support_instant(
 }
 
 /*
+  Whether altered_table changes how the stored expiry time of the rows is
+  computed: expiry_col added, removed or pointed at another column, or the TTL
+  duration of a table with expiry_col changed. Also true when the indexes do
+  not match an expiry_col in the comment, as for a table created by a binary
+  without row TTL. These need a table copy, which also validates the expiry
+  column.
+*/
+bool ha_rocksdb::expiry_ttl_changed(const TABLE *altered_table) const {
+  if (m_tbl_def == nullptr || m_tbl_def->m_key_count == 0) return false;
+  const auto &pk = m_tbl_def->m_key_descr_arr[pk_index(*table, *m_tbl_def)];
+
+  const std::string table_comment(altered_table->s->comment.str,
+                                  altered_table->s->comment.length);
+  bool per_part_match_found = false;
+  const std::string altered_expiry_col =
+      Rdb_key_def::parse_comment_for_qualifier(table_comment, *altered_table,
+                                               *m_tbl_def, per_part_match_found,
+                                               RDB_EXPIRY_COL_QUALIFIER);
+  if (my_strcasecmp(system_charset_info, pk->m_expiry_column.c_str(),
+                    altered_expiry_col.c_str()) != 0) {
+    return true;
+  }
+  if (!pk->uses_absolute_expiry()) return false;
+
+  uint64 altered_ttl_duration = 0;
+  return Rdb_key_def::extract_ttl_duration(*altered_table, *m_tbl_def,
+                                           altered_ttl_duration) ||
+         pk->m_ttl_duration != altered_ttl_duration;
+}
+
+/*
   Checks if inplace alter is supported for a given operation.
 */
 my_core::enum_alter_inplace_result ha_rocksdb::check_if_supported_inplace_alter(
@@ -16213,6 +16280,15 @@ my_core::enum_alter_inplace_result ha_rocksdb::check_if_supported_inplace_alter(
   DBUG_ENTER_FUNC();
 
   assert(ha_alter_info != nullptr);
+
+  /*
+    The TTL field of tables with expiry_col holds the final expiry time, so
+    changes to how it is computed, or indexes that disagree with the
+    comment, need a table copy.
+  */
+  if (expiry_ttl_changed(altered_table)) {
+    DBUG_RETURN(my_core::HA_ALTER_INPLACE_NOT_SUPPORTED);
+  }
 
   /* No need for a table rebuild when changing only index metadata */
   if (ha_alter_info->handler_flags == Alter_inplace_info::RENAME_INDEX &&
@@ -19196,8 +19272,10 @@ void ha_rocksdb::rpl_before_update_rows() {
   // An UPDATE keeps the implicit TTL timestamp of the stored row, which the
   // row image does not carry, so the row must be read (PS-11903). Deletes and
   // inserts do not need it.
-  m_rpl_read_free = use_read_free_rpl() && !(m_pk_descr->has_ttl() &&
-                                             m_pk_descr->m_ttl_column.empty());
+  m_rpl_read_free =
+      use_read_free_rpl() &&
+      !(m_pk_descr->has_ttl() && m_pk_descr->m_ttl_column.empty() &&
+        !m_pk_descr->uses_absolute_expiry());
   m_in_rpl_update_rows = true;
 
   DBUG_VOID_RETURN;

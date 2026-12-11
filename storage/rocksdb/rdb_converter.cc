@@ -19,17 +19,24 @@
 
 /* Standard C++ header files */
 #include <algorithm>
+#include <climits>
+#include <cstdint>
+#include <limits>
 #include <string>
 #include <vector>
 
 /* MySQL header files */
+#include "my_base.h"
+#include "my_byteorder.h"
 #include "my_checksum.h"
+#include "my_inttypes.h"
 #include "sql/debug_sync.h"
 #include "sql/field.h"
 
 /* MyRocks header files */
 #include "./ha_rocksdb.h"
 #include "./ha_rocksdb_proto.h"
+#include "./rdb_buff.h"
 #include "./rdb_datadic.h"
 #include "./rdb_psi.h"
 #include "./rdb_utils.h"
@@ -800,20 +807,12 @@ int Rdb_converter::verify_row_debug_checksum(const Rdb_key_def &pk_def,
 }
 
 /*
-  Store in ttl_bytes the TTL timestamp that encode_value_slice() writes for
-  record, a row of a table with a TTL column.
+  Read a TTL or expiry column value from a record, in unix seconds.
 */
-void Rdb_converter::get_ttl_column_bytes(const Rdb_key_def &pk_def,
-                                         const uchar *record,
-                                         char *ttl_bytes) const {
-  assert(pk_def.get_ttl_field_index() != UINT_MAX);
-  const auto *const field = m_table->field[pk_def.get_ttl_field_index()];
+static uint64 rdb_get_ttl_field_value(const Field *const field,
+                                      const uchar *const field_ptr) {
   assert(field->real_type() == MYSQL_TYPE_LONGLONG ||
          field->type() == MYSQL_TYPE_TIMESTAMP);
-  const uchar *const field_ptr = record + field->offset(m_table->record[0]);
-
-  uint64 ts;
-
   if (field->type() == MYSQL_TYPE_TIMESTAMP) {
     /*
       Timestamp packed length can be 4 to 7 bytes depending on precision.
@@ -826,12 +825,77 @@ void Rdb_converter::get_ttl_column_bytes(const Rdb_key_def &pk_def,
            field->real_type() == MYSQL_TYPE_TIMESTAMP2);
     assert(field->pack_length_in_rec() >= 4);
     assert(field->key_type() == HA_KEYTYPE_BINARY);
-    ts = (uint64)rdb_netbuf_to_uint32(field_ptr);
-  } else {
-    assert(field->key_type() == HA_KEYTYPE_ULONGLONG);
-    assert(field->pack_length_in_rec() == ROCKSDB_SIZEOF_TTL_RECORD);
-    ts = uint8korr(field_ptr);
+    return (uint64)rdb_netbuf_to_uint32(field_ptr);
   }
+  assert(field->key_type() == HA_KEYTYPE_ULONGLONG);
+  assert(field->pack_length_in_rec() == ROCKSDB_SIZEOF_TTL_RECORD);
+  return uint8korr(field_ptr);
+}
+
+/*
+  Compute the absolute expiry time stored in the TTL field of a row of a
+  table with expiry_col: the expiry column if it is non-NULL and non-zero,
+  else the TTL column plus the TTL duration (saturating), else UINT64_MAX
+  (the row never expires).
+*/
+uint64 Rdb_converter::get_expiry_ts(const Rdb_key_def &pk_def,
+                                    const uchar *record) const {
+  assert(pk_def.uses_absolute_expiry());
+  assert(pk_def.get_expiry_field_index() != UINT_MAX);
+  uint64 ts = 0;
+  const auto *const expiry_field =
+      m_table->field[pk_def.get_expiry_field_index()];
+  if (!expiry_field->is_null_in_record(record)) {
+    ts = rdb_get_ttl_field_value(
+        expiry_field, record + expiry_field->offset(m_table->record[0]));
+  }
+  if (ts == 0 && pk_def.m_ttl_duration > 0) {
+    assert(pk_def.get_ttl_field_index() != UINT_MAX);
+    const auto *const ttl_field = m_table->field[pk_def.get_ttl_field_index()];
+    const uint64 base = rdb_get_ttl_field_value(
+        ttl_field, record + ttl_field->offset(m_table->record[0]));
+    ts = base > std::numeric_limits<uint64_t>::max() - pk_def.m_ttl_duration
+             ? std::numeric_limits<uint64_t>::max()
+             : base + pk_def.m_ttl_duration;
+  }
+  if (ts == 0) {
+    return std::numeric_limits<uint64_t>::max();
+  }
+
+#ifndef NDEBUG
+  // UINT64_MAX means "never expires" and stays so.
+  const int64_t dbug_offset = rdb_dbug_set_ttl_rec_ts();
+  if (dbug_offset != 0 && ts != std::numeric_limits<uint64_t>::max()) {
+    if (dbug_offset > 0) {
+      const uint64 inc = static_cast<uint64>(dbug_offset);
+      ts = ts >= std::numeric_limits<uint64_t>::max() - inc
+               ? std::numeric_limits<uint64_t>::max() - 1
+               : ts + inc;
+    } else {
+      const uint64 dec = static_cast<uint64>(-dbug_offset);
+      ts = ts <= dec ? 0 : ts - dec;
+    }
+  }
+#endif
+  return ts;
+}
+
+/*
+  Store in ttl_bytes the TTL timestamp that encode_value_slice() writes for
+  record, a row of a table with a TTL column or with expiry_col.
+*/
+void Rdb_converter::get_ttl_column_bytes(const Rdb_key_def &pk_def,
+                                         const uchar *record,
+                                         char *ttl_bytes) const {
+  if (pk_def.uses_absolute_expiry()) {
+    rdb_netbuf_store_uint64(reinterpret_cast<uchar *>(ttl_bytes),
+                            get_expiry_ts(pk_def, record));
+    return;
+  }
+  assert(pk_def.get_ttl_field_index() != UINT_MAX);
+  const auto *const field = m_table->field[pk_def.get_ttl_field_index()];
+  uint64 ts = rdb_get_ttl_field_value(
+      field, record + field->offset(m_table->record[0]));
 
 #ifndef NDEBUG
   ts += rdb_dbug_set_ttl_rec_ts();
@@ -863,7 +927,8 @@ int Rdb_converter::encode_value_slice(
   assert_IMP(m_maybe_unpack_info, pk_unpack_info);
 
   const auto has_ttl = pk_def.has_ttl();
-  const auto has_ttl_column = !pk_def.m_ttl_column.empty();
+  const auto has_ttl_column =
+      !pk_def.m_ttl_column.empty() || pk_def.uses_absolute_expiry();
 
   m_storage_record.length(0);
 

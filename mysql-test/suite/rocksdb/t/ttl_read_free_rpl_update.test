@@ -74,7 +74,41 @@ SELECT a, b FROM t3 FORCE INDEX(PRIMARY) ORDER BY a;
 SELECT a, b FROM t3 FORCE INDEX(b) ORDER BY a;
 SET GLOBAL rocksdb_debug_ttl_read_filter_ts = DEFAULT;
 
+--echo # A table with expiry_col uses read-free replication, and an UPDATE that
+--echo # changes only the expiry column rewrites the secondary keys
 --source include/rpl/connection_source.inc
-DROP TABLE t1, t2, t3;
+CREATE TABLE t4 (a INT PRIMARY KEY, b INT, ts BIGINT UNSIGNED NOT NULL,
+  e BIGINT UNSIGNED NULL, KEY(b)) ENGINE=ROCKSDB
+  COMMENT 'ttl_duration=1;ttl_col=ts;expiry_col=e;';
+SET @future = UNIX_TIMESTAMP() + 3000;
+INSERT INTO t4 VALUES (1, 1, @future, @future - 1),
+  (2, 2, @future, @future - 2000), (3, 3, @future - 2000, NULL);
+--source include/rpl/sync_to_replica.inc
+FLUSH TABLES;
+SELECT variable_value INTO @get_for_update FROM performance_schema.global_status
+  WHERE variable_name = 'rocksdb_num_get_for_update_calls';
+--source include/rpl/connection_source.inc
+UPDATE t4 SET e = @future ORDER BY a;
+UPDATE t4 SET e = NULL WHERE a = 1;
+--source include/rpl/sync_to_replica.inc
+SELECT variable_value - @get_for_update > 0 AS rows_looked_up
+  FROM performance_schema.global_status
+  WHERE variable_name = 'rocksdb_num_get_for_update_calls';
+--echo # Expire the old expiry time of row 2, not its new one; row 1 falls
+--echo # back to ts + ttl_duration
+SET GLOBAL rocksdb_debug_ttl_read_filter_ts = -2500;
+SELECT a, b FROM t4 FORCE INDEX(PRIMARY) ORDER BY a;
+SELECT a, b FROM t4 FORCE INDEX(b) ORDER BY a;
+SET GLOBAL rocksdb_debug_ttl_read_filter_ts = DEFAULT;
+
+--echo # A read-free DELETE removes the row from both indexes
+--source include/rpl/connection_source.inc
+DELETE FROM t4 WHERE a = 3;
+--source include/rpl/sync_to_replica.inc
+SELECT a, b FROM t4 FORCE INDEX(PRIMARY) ORDER BY a;
+SELECT a, b FROM t4 FORCE INDEX(b) ORDER BY a;
+
+--source include/rpl/connection_source.inc
+DROP TABLE t1, t2, t3, t4;
 --source include/rpl/sync_to_replica.inc
 --source include/rpl/deinit.inc

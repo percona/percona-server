@@ -1,0 +1,91 @@
+# Row-level TTL (expiry_col) on partitioned tables: settings per partition.
+--source include/have_rocksdb.inc
+--source include/have_debug.inc
+
+--echo # Partition names that end like a qualifier must not confuse the parser:
+--echo # p0 uses the table settings, p1 its own expiry column, `row` its own
+--echo # duration and expiry column, p0_row its own expiry column, and
+--echo # `expiry` has no expiry column.
+CREATE TABLE t1 (id INT PRIMARY KEY, ts BIGINT UNSIGNED NOT NULL,
+  e1 BIGINT UNSIGNED NULL, e2 BIGINT UNSIGNED NULL, v INT, KEY kv (v))
+  ENGINE=ROCKSDB
+  COMMENT='ttl_duration=100;ttl_col=ts;expiry_col=e1;p1_expiry_col=e2;row_ttl_duration=1000;row_expiry_col=e2;p0_row_expiry_col=e2;expiry_expiry_col=;'
+  PARTITION BY LIST (id) (
+    PARTITION p0 VALUES IN (1, 2, 3),
+    PARTITION p1 VALUES IN (4, 5, 6),
+    PARTITION `row` VALUES IN (7, 8, 9),
+    PARTITION expiry VALUES IN (10, 11, 12),
+    PARTITION p0_row VALUES IN (15, 16));
+
+SELECT PARTITION_NAME, INDEX_NAME, KV_FORMAT_VERSION, TTL_DURATION,
+       INDEX_FLAGS
+  FROM INFORMATION_SCHEMA.ROCKSDB_DDL WHERE TABLE_NAME = 't1'
+  ORDER BY PARTITION_NAME, INDEX_NAME;
+
+INSERT INTO t1 VALUES
+  (1, UNIX_TIMESTAMP(), UNIX_TIMESTAMP() - 100, UNIX_TIMESTAMP() + 10000, 1),
+  (2, UNIX_TIMESTAMP(), UNIX_TIMESTAMP() + 10000, NULL, 2),
+  (3, UNIX_TIMESTAMP() - 1000, NULL, NULL, 3),
+  (4, UNIX_TIMESTAMP(), UNIX_TIMESTAMP() - 100, UNIX_TIMESTAMP() + 10000, 4),
+  (5, UNIX_TIMESTAMP(), NULL, UNIX_TIMESTAMP() - 100, 5),
+  (6, UNIX_TIMESTAMP(), NULL, NULL, 6),
+  (7, UNIX_TIMESTAMP() - 500, NULL, NULL, 7),
+  (8, UNIX_TIMESTAMP(), NULL, UNIX_TIMESTAMP() - 100, 8),
+  (9, UNIX_TIMESTAMP(), UNIX_TIMESTAMP() - 100, NULL, 9),
+  (10, UNIX_TIMESTAMP(), UNIX_TIMESTAMP() - 100, NULL, 10),
+  (11, UNIX_TIMESTAMP() - 1000, NULL, UNIX_TIMESTAMP() + 10000, 11),
+  (12, UNIX_TIMESTAMP(), NULL, UNIX_TIMESTAMP() - 100, 12),
+  (15, UNIX_TIMESTAMP(), UNIX_TIMESTAMP() - 100, UNIX_TIMESTAMP() + 10000, 15),
+  (16, UNIX_TIMESTAMP(), UNIX_TIMESTAMP() + 10000, UNIX_TIMESTAMP() - 100, 16);
+SET GLOBAL rocksdb_force_flush_memtable_now = 1;
+SET GLOBAL rocksdb_compact_cf = 'default';
+SELECT id FROM t1 FORCE INDEX (PRIMARY) ORDER BY id;
+SELECT id FROM t1 FORCE INDEX (kv) ORDER BY id;
+
+--echo # Partition maintenance keeps the per-partition settings
+ALTER TABLE t1 TRUNCATE PARTITION p0;
+ALTER TABLE t1 ADD PARTITION (PARTITION p3 VALUES IN (13, 14));
+ALTER TABLE t1 REORGANIZE PARTITION p1 INTO (
+  PARTITION p1 VALUES IN (4, 5),
+  PARTITION p4 VALUES IN (6));
+ALTER TABLE t1 DROP PARTITION expiry;
+SELECT PARTITION_NAME, INDEX_NAME, KV_FORMAT_VERSION, TTL_DURATION,
+       INDEX_FLAGS
+  FROM INFORMATION_SCHEMA.ROCKSDB_DDL WHERE TABLE_NAME = 't1'
+  ORDER BY PARTITION_NAME, INDEX_NAME;
+INSERT INTO t1 VALUES
+  (1, UNIX_TIMESTAMP(), UNIX_TIMESTAMP() - 100, NULL, 1),
+  (13, UNIX_TIMESTAMP(), UNIX_TIMESTAMP() - 100, NULL, 13),
+  (14, UNIX_TIMESTAMP(), UNIX_TIMESTAMP() + 10000, NULL, 14);
+SET GLOBAL rocksdb_force_flush_memtable_now = 1;
+SET GLOBAL rocksdb_compact_cf = 'default';
+SELECT id FROM t1 FORCE INDEX (PRIMARY) ORDER BY id;
+SELECT id FROM t1 FORCE INDEX (kv) ORDER BY id;
+
+--echo # Each partition is checked: changing one partition's expiry column
+--echo # copies the table even when comment changes may be done in place
+SET @saved_comment_inplace = @@GLOBAL.rocksdb_alter_table_comment_inplace;
+SET GLOBAL rocksdb_alter_table_comment_inplace = ON;
+--error ER_ALTER_OPERATION_NOT_SUPPORTED
+ALTER TABLE t1 COMMENT='ttl_duration=100;ttl_col=ts;expiry_col=e1;p1_expiry_col=e1;row_ttl_duration=1000;row_expiry_col=e2;p0_row_expiry_col=e2;expiry_expiry_col=;',
+  ALGORITHM=INPLACE;
+--error ER_ALTER_OPERATION_NOT_SUPPORTED
+ALTER TABLE t1 COMMENT='ttl_duration=100;ttl_col=ts;expiry_col=e1;p1_expiry_col=e2;row_ttl_duration=500;row_expiry_col=e2;p0_row_expiry_col=e2;expiry_expiry_col=;',
+  ALGORITHM=INPLACE;
+ALTER TABLE t1 COMMENT='ttl_duration=100;ttl_col=ts;expiry_col=e1;p1_expiry_col=e2;row_ttl_duration=1000;row_expiry_col=e2;p0_row_expiry_col=e2;expiry_expiry_col=;foo=bar;',
+  ALGORITHM=INPLACE;
+SET GLOBAL rocksdb_alter_table_comment_inplace = @saved_comment_inplace;
+
+--echo # A partition-level expiry column must be valid too
+--error ER_RDB_EXPIRY_COL_FORMAT
+ALTER TABLE t1 COMMENT='ttl_duration=100;ttl_col=ts;expiry_col=e1;p1_expiry_col=v;';
+DROP TABLE t1;
+
+--echo # MyRocks does not support EXCHANGE PARTITION
+CREATE TABLE t1 (id INT PRIMARY KEY, e BIGINT UNSIGNED) ENGINE=ROCKSDB
+  COMMENT='expiry_col=e;' PARTITION BY HASH (id) PARTITIONS 2;
+CREATE TABLE t2 (id INT PRIMARY KEY, e BIGINT UNSIGNED) ENGINE=ROCKSDB
+  COMMENT='expiry_col=e;';
+--error ER_PARTITION_MGMT_ON_NONPARTITIONED,ER_ILLEGAL_HA,ER_CHECK_NOT_IMPLEMENTED
+ALTER TABLE t1 EXCHANGE PARTITION p0 WITH TABLE t2;
+DROP TABLE t1, t2;

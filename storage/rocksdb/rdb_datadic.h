@@ -416,6 +416,7 @@ class Rdb_key_def {
   uint get_key_parts() const { return m_key_parts; }
 
   uint get_ttl_field_index() const { return m_ttl_field_index; }
+  uint get_expiry_field_index() const { return m_expiry_field_index; }
 
   /*
     Get a field object for key part #part_no
@@ -628,6 +629,11 @@ class Rdb_key_def {
                                             std::string &ttl_column,
                                             uint &ttl_field_index,
                                             bool skip_checks = false);
+  [[nodiscard]] static uint extract_expiry_col(const TABLE &table_arg,
+                                               const Rdb_tbl_def &tbl_def_arg,
+                                               std::string &expiry_column,
+                                               uint &expiry_field_index,
+                                               bool skip_checks = false);
   inline bool has_ttl() const {
     return m_ttl_duration > 0 || uses_absolute_expiry();
   }
@@ -1016,6 +1022,9 @@ class Rdb_key_def {
   /* TTL column (if defined by user, otherwise implicit TTL is used) */
   std::string m_ttl_column;
 
+  /* Row expiry column (expiry_col), empty if the table has no row TTL */
+  std::string m_expiry_column;
+
   /* Maximum total length of mem-comparable blob keys */
   uint m_max_blob_length;
 
@@ -1057,6 +1066,12 @@ class Rdb_key_def {
     Default is UINT_MAX to denote that it does not exist.
   */
   uint m_ttl_field_index;
+
+  /*
+    Index of the expiry column in table->s->fields, if it exists.
+    Default is UINT_MAX to denote that it does not exist.
+  */
+  uint m_expiry_field_index;
 
   uint m_partial_index_keyparts;
 

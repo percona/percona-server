@@ -1,0 +1,85 @@
+# Partial indexes on tables with a row expiry column (expiry_col): rows
+# materialized into the partial index carry the expiry time of their primary
+# key row, and the group sentinel never expires.
+--source include/have_rocksdb.inc
+--source include/have_debug.inc
+
+CREATE TABLE t (i INT, j INT, k INT, e BIGINT UNSIGNED NULL,
+  PRIMARY KEY (i, j),
+  KEY ik1 (i, k) COMMENT 'cfname=cf;partial_group_keyparts=1;partial_group_threshold=3',
+  KEY ik2 (i, k) COMMENT 'cfname=cf')
+  ENGINE=ROCKSDB COMMENT='expiry_col=e;';
+
+SELECT INDEX_NAME, KV_FORMAT_VERSION, INDEX_FLAGS
+  FROM INFORMATION_SCHEMA.ROCKSDB_DDL WHERE TABLE_NAME = 't'
+  ORDER BY INDEX_NAME;
+
+--echo # Group 1 stays below the threshold, groups 2 and 3 are materialized
+INSERT INTO t VALUES
+  (1, 1, 1, UNIX_TIMESTAMP() - 100), (1, 2, 2, UNIX_TIMESTAMP() + 10000),
+  (2, 1, 4, UNIX_TIMESTAMP() - 100), (2, 2, 3, UNIX_TIMESTAMP() + 10000),
+  (2, 3, 2, NULL), (2, 4, 1, UNIX_TIMESTAMP() - 100),
+  (3, 1, 4, UNIX_TIMESTAMP() + 10000), (3, 2, 3, UNIX_TIMESTAMP() + 10000),
+  (3, 3, 2, UNIX_TIMESTAMP() + 10000), (3, 4, 1, UNIX_TIMESTAMP() + 10000);
+
+CREATE TEMPORARY TABLE s1 AS SELECT * FROM performance_schema.global_status
+  WHERE variable_name = 'rocksdb_partial_index_groups_materialized';
+SELECT i, j, k FROM t FORCE INDEX (ik1) ORDER BY i, k;
+CREATE TEMPORARY TABLE s2 AS SELECT * FROM performance_schema.global_status
+  WHERE variable_name = 'rocksdb_partial_index_groups_materialized';
+SELECT s2.variable_value - s1.variable_value AS groups_materialized
+  FROM s1 JOIN s2 USING (variable_name);
+DROP TABLE s1, s2;
+
+--echo # A materialized row gets a new expiry time
+UPDATE t SET e = UNIX_TIMESTAMP() - 100 WHERE i = 3 AND j = 1;
+
+--echo # Expired rows are purged from all indexes, the sentinels stay
+SET GLOBAL rocksdb_force_flush_memtable_now = 1;
+SET GLOBAL rocksdb_compact_cf = 'default';
+SET GLOBAL rocksdb_compact_cf = 'cf';
+CREATE TEMPORARY TABLE s1 AS SELECT * FROM performance_schema.global_status
+  WHERE variable_name = 'rocksdb_partial_index_groups_materialized';
+SELECT i, j, k FROM t FORCE INDEX (PRIMARY) ORDER BY i, j;
+SELECT i, j, k FROM t FORCE INDEX (ik1) ORDER BY i, k;
+SELECT i, j, k FROM t FORCE INDEX (ik2) ORDER BY i, k;
+CREATE TEMPORARY TABLE s2 AS SELECT * FROM performance_schema.global_status
+  WHERE variable_name = 'rocksdb_partial_index_groups_materialized';
+SELECT s2.variable_value - s1.variable_value AS groups_materialized
+  FROM s1 JOIN s2 USING (variable_name);
+DROP TABLE s1, s2;
+
+--echo # Read filtering hides expired rows on both index types
+INSERT INTO t VALUES (2, 5, 5, UNIX_TIMESTAMP() + 50);
+SET GLOBAL rocksdb_enable_ttl_read_filtering = ON;
+SET GLOBAL rocksdb_debug_ttl_read_filter_ts = -1000;
+SELECT i, j, k FROM t FORCE INDEX (ik1) ORDER BY i, k;
+SELECT i, j, k FROM t FORCE INDEX (PRIMARY) ORDER BY i, j;
+SET GLOBAL rocksdb_debug_ttl_read_filter_ts = DEFAULT;
+SET GLOBAL rocksdb_enable_ttl_read_filtering = OFF;
+DROP TABLE t;
+
+--echo #
+--echo # Bulk load
+--echo #
+CREATE TABLE t (i INT, j INT, k INT, e BIGINT UNSIGNED NULL,
+  PRIMARY KEY (i, j),
+  KEY ik1 (i, k) COMMENT 'cfname=cf;partial_group_keyparts=1;partial_group_threshold=3',
+  KEY ik2 (i, k) COMMENT 'cfname=cf')
+  ENGINE=ROCKSDB COMMENT='expiry_col=e;';
+SET SESSION rocksdb_bulk_load_allow_sk = 1;
+SET SESSION rocksdb_bulk_load = 1;
+INSERT INTO t VALUES
+  (1, 1, 1, UNIX_TIMESTAMP() - 100), (1, 2, 2, UNIX_TIMESTAMP() + 10000),
+  (2, 1, 4, UNIX_TIMESTAMP() - 100), (2, 2, 3, UNIX_TIMESTAMP() + 10000),
+  (2, 3, 2, NULL), (2, 4, 1, 18446744073709551615);
+SET SESSION rocksdb_bulk_load = 0;
+SET SESSION rocksdb_bulk_load_allow_sk = DEFAULT;
+SELECT i, j, k FROM t FORCE INDEX (ik1) ORDER BY i, k;
+SET GLOBAL rocksdb_force_flush_memtable_now = 1;
+SET GLOBAL rocksdb_compact_cf = 'default';
+SET GLOBAL rocksdb_compact_cf = 'cf';
+SELECT i, j, k FROM t FORCE INDEX (PRIMARY) ORDER BY i, j;
+SELECT i, j, k FROM t FORCE INDEX (ik1) ORDER BY i, k;
+SELECT i, j, k FROM t FORCE INDEX (ik2) ORDER BY i, k;
+DROP TABLE t;

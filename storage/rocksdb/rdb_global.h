@@ -174,6 +174,12 @@ const constexpr char RDB_TTL_DURATION_QUALIFIER[] = "ttl_duration";
 const constexpr char RDB_TTL_COL_QUALIFIER[] = "ttl_col";
 
 /*
+  Qualifier name for a custom per partition row expiry column (absolute
+  expiry time per row, in unix seconds).
+*/
+const constexpr char RDB_EXPIRY_COL_QUALIFIER[] = "expiry_col";
+
+/*
   Qualifier name for number of prefix keyparts in partial index
 */
 const char *const RDB_PARTIAL_INDEX_KEYPARTS_QUALIFIER =

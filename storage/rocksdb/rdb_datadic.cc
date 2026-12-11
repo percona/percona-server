@@ -45,6 +45,8 @@
 #include "myisampack.h"
 #include "mysql/strings/m_ctype.h"
 #include "mysql/thread_pool_priv.h"
+#include "mysql_com.h"
+#include "mysqld_error.h"
 #include "sql/dd/cache/dictionary_client.h"  // dd::cache::Dictionary_client
 #include "sql/field.h"
 #include "sql/key.h"
@@ -323,6 +325,7 @@ Rdb_key_def::Rdb_key_def(
       m_key_parts(0),
       m_ttl_pk_key_part_offset(UINT_MAX),
       m_ttl_field_index(UINT_MAX),
+      m_expiry_field_index(UINT_MAX),
       m_partial_index_keyparts(0),
       m_partial_index_threshold(0),
       m_prefix_extractor(nullptr),
@@ -361,12 +364,14 @@ Rdb_key_def::Rdb_key_def(const Rdb_key_def &k)
       m_ttl_rec_offset(k.m_ttl_rec_offset),
       m_ttl_duration(k.m_ttl_duration),
       m_ttl_column(k.m_ttl_column),
+      m_expiry_column(k.m_expiry_column),
       m_pk_part_no(k.m_pk_part_no),
       m_pack_info(nullptr),
       m_keyno(k.m_keyno),
       m_key_parts(k.m_key_parts),
       m_ttl_pk_key_part_offset(k.m_ttl_pk_key_part_offset),
       m_ttl_field_index(UINT_MAX),
+      m_expiry_field_index(UINT_MAX),
       m_partial_index_keyparts(k.m_partial_index_keyparts),
       m_partial_index_threshold(k.m_partial_index_threshold),
       m_prefix_extractor(k.m_prefix_extractor),
@@ -501,6 +506,12 @@ void Rdb_key_def::setup(const TABLE &tbl, const Rdb_tbl_def &tbl_def) {
     const auto res [[maybe_unused]] = Rdb_key_def::extract_ttl_col(
         tbl, tbl_def, m_ttl_column, m_ttl_field_index, true);
     assert(res == HA_EXIT_SUCCESS);
+    if (uses_absolute_expiry()) {
+      const auto res1 [[maybe_unused]] = Rdb_key_def::extract_expiry_col(
+          tbl, tbl_def, m_expiry_column, m_expiry_field_index, true);
+      assert(res1 == HA_EXIT_SUCCESS);
+      assert(m_expiry_field_index != UINT_MAX);
+    }
     const auto res2 [[maybe_unused]] = extract_partial_index_info(tbl, tbl_def);
     assert(res2 == HA_EXIT_SUCCESS);
 
@@ -742,6 +753,74 @@ uint Rdb_key_def::extract_ttl_col(const TABLE &table_arg,
   return HA_EXIT_SUCCESS;
 }
 
+/*
+  Determine if the table has row TTL enabled by parsing the table comment.
+
+  @param[IN]  table_arg
+  @param[IN]  tbl_def_arg
+  @param[OUT] expiry_column       Row expiry column in the table
+  @param[OUT] expiry_field_index  Index of the column in table_arg.field
+  @param[IN]  skip_checks         Skip validation checks (when called in
+                                  setup())
+*/
+uint Rdb_key_def::extract_expiry_col(const TABLE &table_arg,
+                                     const Rdb_tbl_def &tbl_def_arg,
+                                     std::string &expiry_column,
+                                     uint &expiry_field_index,
+                                     bool skip_checks) {
+  std::string table_comment(table_arg.s->comment.str,
+                            table_arg.s->comment.length);
+  /*
+    Check if there is a row expiry column specified. It is optional; without
+    it the table has no row-level TTL.
+  */
+  bool expiry_col_per_part_match_found = false;
+  std::string expiry_col_str = Rdb_key_def::parse_comment_for_qualifier(
+      table_comment, table_arg, tbl_def_arg, expiry_col_per_part_match_found,
+      RDB_EXPIRY_COL_QUALIFIER);
+
+  if (skip_checks) {
+    for (uint i = 0; i < table_arg.s->fields; i++) {
+      Field *const field = table_arg.field[i];
+      if (my_strcasecmp(system_charset_info, field->field_name,
+                        expiry_col_str.c_str()) == 0) {
+        expiry_column = expiry_col_str;
+        expiry_field_index = i;
+      }
+    }
+    return HA_EXIT_SUCCESS;
+  }
+
+  /* Check if the expiry column exists in table */
+  if (!expiry_col_str.empty()) {
+    bool found = false;
+    for (uint i = 0; i < table_arg.s->fields; i++) {
+      Field *const field = table_arg.field[i];
+      // Unlike the TTL column it may be NULL (no expiry). A virtual column is
+      // not stored in the record; AUTO_INCREMENT values would expire at once.
+      if (my_strcasecmp(system_charset_info, field->field_name,
+                        expiry_col_str.c_str()) == 0 &&
+          (field->type() == MYSQL_TYPE_TIMESTAMP ||
+           (field->real_type() == MYSQL_TYPE_LONGLONG &&
+            field->key_type() == HA_KEYTYPE_ULONGLONG)) &&
+          !field->is_virtual_gcol() &&
+          !field->is_flag_set(AUTO_INCREMENT_FLAG)) {
+        expiry_column = expiry_col_str;
+        expiry_field_index = i;
+        found = true;
+        break;
+      }
+    }
+
+    if (!found) {
+      my_error(ER_RDB_EXPIRY_COL_FORMAT, MYF(0), expiry_col_str.c_str());
+      return HA_EXIT_FAILURE;
+    }
+  }
+
+  return HA_EXIT_SUCCESS;
+}
+
 uint Rdb_key_def::extract_partial_index_info(const TABLE &table_arg,
                                              const Rdb_tbl_def &tbl_def_arg) {
   // Nothing to parse if this is a hidden PK.
@@ -857,6 +936,7 @@ const std::string Rdb_key_def::gen_qualifier_for_table(
   if (!strcmp(qualifier, RDB_CF_NAME_QUALIFIER) ||
       !strcmp(qualifier, RDB_TTL_DURATION_QUALIFIER) ||
       !strcmp(qualifier, RDB_TTL_COL_QUALIFIER) ||
+      !strcmp(qualifier, RDB_EXPIRY_COL_QUALIFIER) ||
       !strcmp(qualifier, RDB_PARTIAL_INDEX_KEYPARTS_QUALIFIER) ||
       !strcmp(qualifier, RDB_PARTIAL_INDEX_THRESHOLD_QUALIFIER)) {
     qualifier_str += std::string(qualifier) + RDB_QUALIFIER_VALUE_SEP;

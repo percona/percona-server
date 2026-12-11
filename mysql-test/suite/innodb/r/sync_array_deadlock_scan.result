@@ -1,0 +1,24 @@
+#
+# Threads that used InnoDB and stay in the thread cache keep their
+# rw-lock holder tables registered. The sleep keeps all 2000
+# connections open at once, so 2000 threads are created.
+#
+CREATE TABLE t1 (id INT AUTO_INCREMENT PRIMARY KEY, c INT NOT NULL DEFAULT 0,
+p CHAR(100) NOT NULL DEFAULT '') ENGINE=InnoDB;
+INSERT INTO t1 () VALUES ();
+#
+# The next extension of the tablespace writes 512M while the insert
+# that splits the last leaf holds the leaf and the index lock.
+#
+ALTER TABLE t1 AUTOEXTEND_SIZE = 512M;
+# Waits go to the sync array at the first conflict.
+SET GLOBAL innodb_sync_spin_loops = 0;
+#
+# 700 clients insert into and read the last leaf.
+#
+# Without the fix the load stops for minutes at each check of the array.
+SELECT COUNT(*) > 70000 AS all_rows_in FROM t1;
+all_rows_in
+1
+SET GLOBAL innodb_sync_spin_loops = DEFAULT;
+DROP TABLE t1;

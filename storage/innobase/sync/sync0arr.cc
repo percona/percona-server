@@ -618,6 +618,10 @@ bool sync_array_detect_rwlock_deadlock(sync_cell_t *cell, sync_array_t *arr,
       return true;
     }
   }
+  /* Only a writer waiting for readers to leave waits for S holders. */
+  if (cell->request_type != RW_LOCK_X_WAIT) {
+    return false;
+  }
   /* S holders live in per-thread slots. A holder extends the cycle only when
   that thread is already waiting in this array, so it cannot release. */
   for (size_t i = 0; i <= arr->next_free_slot; ++i) {

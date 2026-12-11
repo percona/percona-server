@@ -339,6 +339,14 @@ Rdb_key_def::Rdb_key_def(
   assert_IMP(m_index_type == INDEX_TYPE_PRIMARY &&
                  m_kv_format_version <= PRIMARY_FORMAT_VERSION_UPDATE2,
              m_total_index_flags_length == 0);
+  // TTL_FLAG and EXPIRY_TS_FLAG describe the same 8-byte field.
+  assert(!(has_index_flag(m_index_flags_bitmap, TTL_FLAG) &&
+           has_index_flag(m_index_flags_bitmap, EXPIRY_TS_FLAG)));
+  assert_IMP(has_index_flag(m_index_flags_bitmap, EXPIRY_TS_FLAG),
+             m_kv_format_version >= (m_index_type == INDEX_TYPE_SECONDARY
+                                         ? SECONDARY_FORMAT_VERSION_EXPIRY_TS
+                                         : PRIMARY_FORMAT_VERSION_EXPIRY_TS));
+  assert_IMP(has_ttl(), m_ttl_rec_offset != UINT_MAX);
   assert(m_cf_handle);
 }
 
@@ -1400,7 +1408,7 @@ uint Rdb_key_def::pack_record(const TABLE *const tbl, uchar *const pack_buffer,
       if (has_ttl() && ttl_bytes) {
         write_index_flag_field(unpack_info,
                                reinterpret_cast<const uchar *>(ttl_bytes),
-                               Rdb_key_def::TTL_FLAG);
+                               ttl_flag());
       }
     }
 
@@ -4595,11 +4603,25 @@ time_t Rdb_tbl_def::get_create_time() {
 
 // Length that each index flag takes inside the record.
 // Each index in the array maps to the enum INDEX_FLAG
-static const std::array<uint, 1> index_flag_lengths = {
-    {ROCKSDB_SIZEOF_TTL_RECORD}};
+static const std::array<uint, 2> index_flag_lengths = {
+    {ROCKSDB_SIZEOF_TTL_RECORD, ROCKSDB_SIZEOF_TTL_RECORD}};
 
 bool Rdb_key_def::has_index_flag(uint32 index_flags, enum INDEX_FLAG flag) {
   return flag & index_flags;
+}
+
+/*
+  Offset of the 8-byte TTL field (TTL_FLAG or EXPIRY_TS_FLAG) in the records
+  of an index, or UINT_MAX if the index has no TTL field.
+*/
+uint32 Rdb_key_def::calculate_ttl_rec_offset(uint32 index_flags) {
+  if (has_index_flag(index_flags, EXPIRY_TS_FLAG)) {
+    return calculate_index_flag_offset(index_flags, EXPIRY_TS_FLAG);
+  }
+  if (has_index_flag(index_flags, TTL_FLAG)) {
+    return calculate_index_flag_offset(index_flags, TTL_FLAG);
+  }
+  return UINT_MAX;
 }
 
 uint32 Rdb_key_def::calculate_index_flag_offset(uint32 index_flags,
@@ -5045,12 +5067,8 @@ bool Rdb_ddl_manager::init(Rdb_dict_manager *const dict_arg,
           cf_manager->get_cf(gl_index_id.cf_id);
       assert(cfh);
 
-      uint32 ttl_rec_offset =
-          Rdb_key_def::has_index_flag(index_info.m_index_flags,
-                                      Rdb_key_def::TTL_FLAG)
-              ? Rdb_key_def::calculate_index_flag_offset(
-                    index_info.m_index_flags, Rdb_key_def::TTL_FLAG)
-              : UINT_MAX;
+      const uint32 ttl_rec_offset =
+          Rdb_key_def::calculate_ttl_rec_offset(index_info.m_index_flags);
 
       /*
         We can't fully initialize Rdb_key_def object here, because full
@@ -5835,13 +5853,13 @@ bool Rdb_dict_manager::get_index_info(
     switch (index_info->m_index_type) {
       case Rdb_key_def::INDEX_TYPE_PRIMARY:
       case Rdb_key_def::INDEX_TYPE_HIDDEN_PRIMARY: {
-        error = index_info->m_kv_version >
-                Rdb_key_def::PRIMARY_FORMAT_VERSION_LATEST;
+        error =
+            index_info->m_kv_version > Rdb_key_def::PRIMARY_FORMAT_VERSION_MAX;
         break;
       }
       case Rdb_key_def::INDEX_TYPE_SECONDARY:
         error = index_info->m_kv_version >
-                Rdb_key_def::SECONDARY_FORMAT_VERSION_LATEST;
+                Rdb_key_def::SECONDARY_FORMAT_VERSION_MAX;
         break;
       default:
         error = true;

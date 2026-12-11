@@ -9738,21 +9738,13 @@ bool rdb_should_hide_ttl_rec(const Rdb_key_def &kd,
     return false;
   }
 
-  /*
-    If the timestamp is max value, it means that this record will never expire
-    and should not be deleted. We will early return here to avoid overflow.
-   */
-  if (ts == std::numeric_limits<uint64_t>::max()) {
-    return false;
-  }
-
   /* Hide record if it has expired before the current snapshot time. */
-  uint64 read_filter_ts = 0;
+  uint64 read_filter_ts = static_cast<uint64>(curr_ts);
 #if !defined(NDEBUG)
-  read_filter_ts += rdb_dbug_set_ttl_read_filter_ts();
+  read_filter_ts -= rdb_dbug_set_ttl_read_filter_ts();
 #endif  // !defined(NDEBUG)
-  bool is_hide_ttl =
-      ts + kd.m_ttl_duration + read_filter_ts <= static_cast<uint64>(curr_ts);
+  bool is_hide_ttl = Rdb_key_def::is_ttl_expired(
+      ts, kd.uses_absolute_expiry(), kd.m_ttl_duration, read_filter_ts);
   if (is_hide_ttl) {
     rdb_update_global_stats(ROWS_FILTERED, 1);
 
@@ -10627,12 +10619,8 @@ bool ha_rocksdb::create_inplace_key_defs(
         return true;
       }
 
-      uint32 ttl_rec_offset =
-          Rdb_key_def::has_index_flag(index_info.m_index_flags,
-                                      Rdb_key_def::TTL_FLAG)
-              ? Rdb_key_def::calculate_index_flag_offset(
-                    index_info.m_index_flags, Rdb_key_def::TTL_FLAG)
-              : UINT_MAX;
+      const uint32 ttl_rec_offset =
+          Rdb_key_def::calculate_ttl_rec_offset(index_info.m_index_flags);
 
       /*
         We can't use the copy constructor because we need to update the
@@ -10859,11 +10847,8 @@ int ha_rocksdb::create_key_def(const TABLE &table_arg, uint i,
 
   uint32 index_flags = (ttl_duration > 0 ? Rdb_key_def::TTL_FLAG : 0);
 
-  uint32 ttl_rec_offset =
-      Rdb_key_def::has_index_flag(index_flags, Rdb_key_def::TTL_FLAG)
-          ? Rdb_key_def::calculate_index_flag_offset(index_flags,
-                                                     Rdb_key_def::TTL_FLAG)
-          : UINT_MAX;
+  const uint32 ttl_rec_offset =
+      Rdb_key_def::calculate_ttl_rec_offset(index_flags);
 
   const char *const key_name = get_key_name(i, table_arg, *m_tbl_def);
   new_key_def = std::make_shared<Rdb_key_def>(

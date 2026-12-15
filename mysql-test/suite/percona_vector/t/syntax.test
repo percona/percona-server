@@ -775,3 +775,13 @@ CREATE TABLE t (
   id BIGINT UNSIGNED PRIMARY KEY,
   VECTOR KEY ((to_vector('[1,2,3]'))) USING hnsw
 );
+
+--echo #
+--echo # SQL-2026 standard compliance
+--echo #
+
+--echo #
+--echo # VECTOR_DIMENSION_COUNT(vector)
+--echo #
+SELECT vector_dimension_count(to_vector('[1, 2, 3]'));
+SELECT vector_dimension_count(to_vector(concat('[1', repeat(', 1', 16382), ']')));

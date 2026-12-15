@@ -908,3 +908,15 @@ id BIGINT UNSIGNED PRIMARY KEY,
 VECTOR KEY ((to_vector('[1,2,3]'))) USING hnsw
 );
 ERROR HY000: Vector functional index is not supported.
+#
+# SQL-2026 standard compliance
+#
+#
+# VECTOR_DIMENSION_COUNT(vector)
+#
+SELECT vector_dimension_count(to_vector('[1, 2, 3]'));
+vector_dimension_count(to_vector('[1, 2, 3]'))
+3
+SELECT vector_dimension_count(to_vector(concat('[1', repeat(', 1', 16382), ']')));
+vector_dimension_count(to_vector(concat('[1', repeat(', 1', 16382), ']')))
+16383

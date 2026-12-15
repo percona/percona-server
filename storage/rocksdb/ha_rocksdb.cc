@@ -4116,6 +4116,67 @@ class Rdb_transaction {
                                   std::memory_order_relaxed);
   }
 
+  enum class Partial_group_state { NEW, MATERIALIZED, LAZY };
+
+  /*
+    Find out whether a group of a partial index that a bulk load adds keys to
+    is materialized (it has a sentinel), has rows that are read lazily from
+    the primary key, or had no rows before the load. Readers do not
+    materialize a group of a table that is being bulk loaded, and the shared
+    lock on the sentinel waits for a reader that started to materialize it
+    before the load.
+  */
+  int get_partial_group_state(const Rdb_key_def &kd,
+                              const std::string &table_name,
+                              const rocksdb::Slice &prefix,
+                              Partial_group_state *state) {
+    std::string full_name;
+    if (rdb_normalize_tablename(table_name, &full_name) != HA_EXIT_SUCCESS)
+      return HA_ERR_KEY_NOT_FOUND;
+    const Rdb_tbl_def *const tbl_def = ddl_manager.find(full_name);
+    if (tbl_def == nullptr) return HA_ERR_KEY_NOT_FOUND;
+
+    // This session's transaction may not be started here, so lock the
+    // sentinel in a transaction of its own, which only reads.
+    rocksdb::TransactionOptions tx_opts;
+    tx_opts.lock_timeout = rdb_convert_sec_to_ms(get_timeout_sec());
+    const std::unique_ptr<rocksdb::Transaction> lock_tx(
+        rdb->BeginTransaction(rocksdb::WriteOptions(), tx_opts));
+    rocksdb::PinnableSlice value;
+    const rocksdb::Status s =
+        lock_tx->GetForUpdate(rocksdb::ReadOptions(), kd.get_cf(), prefix,
+                              &value, false /* exclusive */);
+    lock_tx->Rollback();
+    if (s.ok()) {
+      *state = Partial_group_state::MATERIALIZED;
+      return HA_EXIT_SUCCESS;
+    }
+    if (!s.IsNotFound()) return set_status_error(m_thd, s, kd, tbl_def);
+
+    // The partial group key parts are a prefix of the primary key.
+    const Rdb_key_def &pkd = *tbl_def->get_pk_def();
+    std::string pk_prefix = prefix.ToString();
+    uint tmp;
+    pkd.get_infimum_key(reinterpret_cast<uchar *>(pk_prefix.data()), &tmp);
+    const rocksdb::Slice pk_prefix_slice(pk_prefix);
+    rocksdb::ReadOptions read_opts;
+    read_opts.total_order_seek = true;
+    const std::unique_ptr<rocksdb::Iterator> it(
+        rdb->NewIterator(read_opts, pkd.get_cf()));
+    // In a reverse column family the keys of the prefix sort before it.
+    if (pkd.m_is_reverse_cf) {
+      it->SeekForPrev(pk_prefix_slice);
+    } else {
+      it->Seek(pk_prefix_slice);
+    }
+    if (!it->status().ok())
+      return set_status_error(m_thd, it->status(), pkd, tbl_def);
+    *state = it->Valid() && it->key().starts_with(pk_prefix_slice)
+                 ? Partial_group_state::LAZY
+                 : Partial_group_state::NEW;
+    return HA_EXIT_SUCCESS;
+  }
+
   /* Finish bulk loading for all table handlers belongs to one connection */
   int commit_bulk_load(bool *is_critical_error = nullptr,
                        bool print_client_error = true,
@@ -4261,13 +4322,21 @@ class Rdb_transaction {
             THDVAR(m_thd, bulk_load_enable_unique_key_check);
 
         if (keydef->is_partial_index()) {
-          if (!THDVAR(m_thd, bulk_load_partial_index)) continue;
           // For partial indexes, we only want to materialize groups that reach
           // the materialization threshold. The idea is to buffer the rows up to
           // the threshold, and only actually insert the keys once we break the
           // threshold.
+          //
+          // An index build (table_arg) sees every row of a new index. A bulk
+          // load sees only its own rows: it adds its keys to a group that is
+          // already materialized, and writes none for a group that already
+          // has rows but no sentinel, which stays lazy (PS-12352).
+          // With bulk_load_partial_index=OFF, neither materializes a group.
+          const bool materialize_new = THDVAR(m_thd, bulk_load_partial_index);
+          if (table_arg && !materialize_new) continue;
           assert(!keydef->is_unique_sk());
           bool materialized = false;
+          auto group_state = Partial_group_state::NEW;
           rocksdb::Slice cur_prefix;
           std::vector<std::pair<rocksdb::Slice, rocksdb::Slice>> keys;
           MEM_ROOT mem_root;
@@ -4316,6 +4385,21 @@ class Rdb_transaction {
 
               // Set the current prefix.
               cur_prefix = rocksdb::Slice(key, cur_prefix_len);
+
+              if (!table_arg) {
+                rc2 = get_partial_group_state(*keydef, table_name, cur_prefix,
+                                              &group_state);
+                if (rc2) break;
+                if (group_state == Partial_group_state::NEW && !materialize_new)
+                  group_state = Partial_group_state::LAZY;
+              }
+            }
+
+            if (group_state == Partial_group_state::LAZY) continue;
+            if (group_state == Partial_group_state::MATERIALIZED) {
+              rc2 = sst_info->put(merge_key, merge_val);
+              if (rc2 != 0) break;
+              continue;
             }
 
             if (!materialized) {

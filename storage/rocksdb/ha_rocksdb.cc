@@ -3545,6 +3545,11 @@ static bool rdb_should_free_write_batch(size_t memory) {
   return free;
 }
 
+/** The table of the current bulk load as `db`.`table`, for messages */
+static std::string rdb_bulk_load_table_name(const Rdb_bulk_load_context &ctx) {
+  return std::string("`") + ctx.db_name() + "`.`" + ctx.table_name() + "`";
+}
+
 /* This is the base class for transactions when interacting with rocksdb.
  */
 class Rdb_transaction {
@@ -4101,6 +4106,11 @@ class Rdb_transaction {
     return get_bulk_load_ctx()->active();
   }
 
+  /** The table of the current bulk load as `db`.`table`, for messages */
+  [[nodiscard]] std::string bulk_load_table_name() {
+    return rdb_bulk_load_table_name(*get_bulk_load_ctx());
+  }
+
   void complete_bulk_load_session(int rtn) {
     get_bulk_load_ctx()->complete_bulk_load_session(rtn);
   }
@@ -4228,10 +4238,15 @@ class Rdb_transaction {
         std::shared_ptr<const Rdb_key_def> keydef =
             ddl_manager.safe_find(index_id);
         if (keydef == nullptr) {
-          if (is_critical_error) {
-            // We used to set the error but simply ignores it. This follows
-            // current behavior and we should revisit this later
-            *is_critical_error = false;
+          // A DDL statement dropped or replaced the index while it was being
+          // loaded (possible with rocksdb_skip_bulk_load_notify_ddl=ON). The
+          // load is not ingested, so this is an error the caller must see.
+          if (print_client_error) {
+            my_printf_error(ER_UNKNOWN_ERROR,
+                            "Bulk load of table %s failed: index %s was "
+                            "dropped or changed by another statement",
+                            MYF(0), rdb_bulk_load_table_name(*ctx).c_str(),
+                            rdb_merge.get_index_name().c_str());
           }
           return HA_ERR_KEY_NOT_FOUND;
         }
@@ -18918,6 +18933,7 @@ static int rocksdb_check_bulk_load(
 
   Rdb_transaction *tx = get_tx_from_thd(thd);
   if (tx != nullptr) {
+    const std::string table_name = tx->bulk_load_table_name();
     bool is_critical_error;
     const int rc = tx->finish_bulk_load(&is_critical_error);
     if (rc != 0 && is_critical_error) {
@@ -18926,6 +18942,14 @@ static int rocksdb_check_bulk_load(
                       "loading variable",
                       rc);
       THDVAR(thd, bulk_load) = 0;
+      // Without an error of its own the SET fails with the generic
+      // ER_WRONG_VALUE_FOR_VAR, which does not say that the load is lost.
+      if (!thd->is_error()) {
+        const char *const msg = my_get_err_msg(rc);
+        my_printf_error(ER_UNKNOWN_ERROR,
+                        "Bulk load of table %s failed: %s (error %d)", MYF(0),
+                        table_name.c_str(), msg ? msg : "unknown error", rc);
+      }
       return 1;
     }
   }

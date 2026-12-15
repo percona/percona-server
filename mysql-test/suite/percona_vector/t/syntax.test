@@ -775,3 +775,19 @@ CREATE TABLE t (
   id BIGINT UNSIGNED PRIMARY KEY,
   VECTOR KEY ((to_vector('[1,2,3]'))) USING hnsw
 );
+
+--echo #
+--echo # SQL-2026 standard compliance
+--echo #
+
+--error ER_PARSE_ERROR
+SELECT vector();
+SELECT vector(NULL);
+SELECT vector(' [ 1 ] ');
+SELECT vector('[1]', 1);
+SELECT vector('[1, 2]', 2);
+--error ER_TO_VECTOR_CONVERSION
+SELECT vector('[1]', 2);
+--error ER_TO_VECTOR_CONVERSION
+SELECT vector('[1]', 1, INT);
+SELECT vector('[1]', 1, FLOAT);

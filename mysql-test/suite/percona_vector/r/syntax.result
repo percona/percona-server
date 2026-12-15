@@ -908,3 +908,27 @@ id BIGINT UNSIGNED PRIMARY KEY,
 VECTOR KEY ((to_vector('[1,2,3]'))) USING hnsw
 );
 ERROR HY000: Vector functional index is not supported.
+#
+# SQL-2026 standard compliance
+#
+SELECT vector();
+ERROR 42000: You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near ')' at line 1
+SELECT vector(NULL);
+vector(NULL)
+NULL
+SELECT vector(' [ 1 ] ');
+vector(' [ 1 ] ')
+0x0000803F
+SELECT vector('[1]', 1);
+vector('[1]', 1)
+0x0000803F
+SELECT vector('[1, 2]', 2);
+vector('[1, 2]', 2)
+0x0000803F00000040
+SELECT vector('[1]', 2);
+ERROR HY000: Data cannot be converted to a valid vector: '[1]'
+SELECT vector('[1]', 1, INT);
+ERROR HY000: Data cannot be converted to a valid vector: ''[1'
+SELECT vector('[1]', 1, FLOAT);
+vector('[1]', 1, FLOAT)
+0x0000803F

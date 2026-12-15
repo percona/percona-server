@@ -4235,6 +4235,10 @@ String *Item_func_to_vector::val_str(String *str) {
     return error_str();
   }
 
+  if (arg_count >= 2 && args[1]->val_int() != output_dims) {
+    my_error(ER_TO_VECTOR_CONVERSION, MYF(0), res->length(), res->ptr());
+  }
+
   buffer.length(Field_vector::dimension_bytes(output_dims));
   return &buffer;
 }

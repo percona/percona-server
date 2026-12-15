@@ -1291,6 +1291,13 @@ class Item_func_to_vector final : public Item_str_func {
 
  public:
   Item_func_to_vector(const POS &pos, Item *a) : Item_str_func(pos, a) {}
+
+  Item_func_to_vector(const POS &pos, Item *a, Item *dv)
+      : Item_str_func(pos, a, dv) {}
+
+  Item_func_to_vector(const POS &pos, Item *a, Item *dv, Item *ct)
+      : Item_str_func(pos, a, dv, ct) {}
+
   bool resolve_type(THD *thd) override;
   const char *func_name() const override { return "to_vector"; }
   String *val_str(String *str) override;

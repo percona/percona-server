@@ -1656,6 +1656,7 @@ static const std::pair<const char *, Create_func *> func_array[] = {
     {"TO_VECTOR", SQL_FN(Item_func_to_vector, 1)},
     {"STRING_TO_VECTOR", SQL_FN(Item_func_to_vector, 1)},
     {"FROM_VECTOR", SQL_FN(Item_func_from_vector, 1)},
+    {"VECTOR", SQL_FN_V(Item_func_to_vector, 1, 3)},
     {"VECTOR_TO_STRING", SQL_FN(Item_func_from_vector, 1)},
     {"VECTOR_DIM", SQL_FN(Item_func_vector_dim, 1)},
     {"VECTOR_DISTANCE", SQL_FN(Item_func_vector_distance, 3)},

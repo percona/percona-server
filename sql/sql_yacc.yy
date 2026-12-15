@@ -11348,6 +11348,53 @@ function_call_nonkeyword:
           {
             $$= NEW_PTN Item_func_now_utc(@$, static_cast<uint8>($2));
           }
+        | VECTOR_SYM '(' expr ')'
+          {
+            LEX_STRING name;
+            name.str= YYTHD->strmake($1.str, $1.length);
+            if (name.str == nullptr)
+              MYSQL_YYABORT;
+            name.length= $1.length;
+
+            auto arguments = NEW_PTN PT_item_list(@$);
+            if (arguments == nullptr || arguments->push_back($3))
+              MYSQL_YYABORT;
+
+            $$= NEW_PTN PTI_function_call_generic_ident_sys(@$, name, arguments);
+          }
+        | VECTOR_SYM '(' expr ',' expr ')'
+          {
+            LEX_STRING name;
+            name.str= YYTHD->strmake($1.str, $1.length);
+            if (name.str == nullptr)
+              MYSQL_YYABORT;
+            name.length= $1.length;
+
+            auto arguments = NEW_PTN PT_item_list(@$);
+            if (arguments == nullptr || arguments->push_back($3) || arguments->push_back($5))
+              MYSQL_YYABORT;
+
+            $$= NEW_PTN PTI_function_call_generic_ident_sys(@$, name, arguments);
+          }
+        | VECTOR_SYM '(' expr ',' expr ',' type ')'
+          {
+            LEX_STRING name;
+            name.str= YYTHD->strmake($1.str, $1.length);
+            if (name.str == nullptr)
+              MYSQL_YYABORT;
+            name.length= $1.length;
+
+            auto args = NEW_PTN PT_item_list(@$);
+            if (args == nullptr || args->push_back($3) || args->push_back($5))
+              MYSQL_YYABORT;
+
+            if ($7->type != MYSQL_TYPE_FLOAT) {
+              my_error(ER_TO_VECTOR_CONVERSION, MYF(0),
+                       static_cast<int>(@7.raw.length()), @3.raw.start);
+            }
+
+            $$= NEW_PTN PTI_function_call_generic_ident_sys(@$, name, args);
+          }
         ;
 
 // JSON_VALUE's optional JSON returning clause.

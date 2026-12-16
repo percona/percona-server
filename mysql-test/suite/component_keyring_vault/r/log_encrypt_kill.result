@@ -49,6 +49,7 @@ status_key	status_value
 Component_name	component_keyring_vault
 Implementation_name	component_keyring_vault
 Component_status	Active
+vault_namespace	<NONE>
 SET GLOBAL innodb_redo_log_encrypt = 0;
 SELECT @@global.innodb_redo_log_encrypt;
 @@global.innodb_redo_log_encrypt
@@ -64,6 +65,7 @@ status_key	status_value
 Component_name	component_keyring_vault
 Implementation_name	component_keyring_vault
 Component_status	Active
+vault_namespace	<NONE>
 DROP TABLE IF EXISTS t1;
 DROP DATABASE IF EXISTS tde_db;
 CREATE DATABASE tde_db;

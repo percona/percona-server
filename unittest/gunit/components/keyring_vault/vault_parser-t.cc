@@ -182,6 +182,54 @@ TEST_F(Vault_parser_test, ParseKeyData) {
   EXPECT_STREQ("AES", key.type().c_str());
 }
 
+TEST_F(Vault_parser_test, ParseKeyDataEmptyValue) {
+  pfs_string payload(
+      "{\"request_id\":\"90ebfe49-3eb2-ac8c-bbcf-9e151fdbf2c5\","
+      "\"lease_id\":\"\",\"renewable\":false,\"lease_duration\""
+      ":2764800,\"data\":{\"type\":\"AES\",\"value\":\"\"},"
+      "\"wrap_info\":null,\"warnings\":null,\"auth\":null}");
+
+  auto key = Data("key1", "rob");
+  EXPECT_EQ(keyring_vault::backend::ParseStatus::Ok,
+            Keyring_vault_parser_composer::parse_key_data(
+                payload, &key, keyring_vault::config::Vault_version_v1));
+  EXPECT_TRUE(key.valid());
+  EXPECT_TRUE(key.data().decode().empty());
+  EXPECT_STREQ("AES", key.type().c_str());
+}
+
+TEST_F(Vault_parser_test, ParseKeyDataEmptyValueV2) {
+  pfs_string payload(
+      "{\"request_id\":\"f36b5390-6b21-8200-6d18-ae278177378d\","
+      "\"lease_id\":\"\",\"renewable\":false,\"lease_duration\":0,"
+      "\"data\":{\"data\":{\"type\":\"SECRET\",\"value\":\"\"},"
+      "\"metadata\":{\"created_time\":\"2026-11-19T07:16:10.619215119Z\","
+      "\"custom_metadata\":null,\"deletion_time\":\"\","
+      "\"destroyed\":false,\"version\":1}},"
+      "\"wrap_info\":null,\"warnings\":null,\"auth\":null}");
+
+  auto key = Data("key1", "rob");
+  EXPECT_EQ(keyring_vault::backend::ParseStatus::Ok,
+            Keyring_vault_parser_composer::parse_key_data(
+                payload, &key, keyring_vault::config::Vault_version_v2));
+  EXPECT_TRUE(key.valid());
+  EXPECT_TRUE(key.data().decode().empty());
+  EXPECT_STREQ("SECRET", key.type().c_str());
+}
+
+TEST_F(Vault_parser_test, ParseKeyDataInvalidBase64Value) {
+  pfs_string payload(
+      "{\"request_id\":\"77626d44-edbd-c82f-8220-c3c6b13ef2e1\","
+      "\"lease_id\":\"\",\"renewable\":false,\"lease_duration\""
+      ":2764800,\"data\":{\"type\":\"AES\",\"value\":\"#@!\"},"
+      "\"wrap_info\":null,\"warnings\":null,\"auth\":null}");
+
+  auto key_data = Data{"key1", "rob"};
+  EXPECT_EQ(keyring_vault::backend::ParseStatus::Fail,
+            Keyring_vault_parser_composer::parse_key_data(
+                payload, &key_data, keyring_vault::config::Vault_version_v1));
+}
+
 TEST_F(Vault_parser_test, ParseKeyDataMissingTypeTag) {
   pfs_string payload(
       "{\"request_id\":\"77626d44-edbd-c82f-8220-c3c6b13ef2e1\","

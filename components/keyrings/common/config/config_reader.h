@@ -46,20 +46,23 @@ class Config_reader {
 
   /**
     Get an element value from JSON document.
-    Assumption: Type is compatible with Get() function and
-                type of element is matching with template argument.
+    Assumption: Type is compatible with Get() function.
 
     @param [in]  element_name  Name of the element being searched
     @param [out] element_value Value of the element
 
     @returns status of search operation
       @retval false Element found. Refer to element_value
-      @retval true  Element missing.
+      @retval true  Element missing, or its value is not of type T.
+                    element_value is not changed.
   */
   template <typename T>
   bool get_element(const std::string element_name, T &element_value) {
     if (!valid_ || !data_.HasMember(element_name)) return true;
-    element_value = data_[element_name].Get<T>();
+    const rapidjson::Value &element = data_[element_name];
+    // this check allows avoiding crash if the type is not expected
+    if (!element.Is<T>()) return true;
+    element_value = element.Get<T>();
     return false;
   }
 

@@ -2513,6 +2513,21 @@ static fts_row_state fts_trx_row_get_new_state(
   return (result);
 }
 
+/** Pre-image of the state of one row in one FTS savepoint table, saved by
+fts_trx_table_add_op() before the state is changed. */
+struct fts_trx_row_undo_t {
+  /** FTS table (of the current transaction savepoint or of the last
+  statement) whose rows tree was changed */
+  fts_trx_table_t *ftt;
+
+  /** Doc id of the changed row */
+  doc_id_t doc_id;
+
+  /** State of the row before the change, FTS_INVALID if the row was not
+  in ftt->rows */
+  fts_row_state state;
+};
+
 /** Create a savepoint instance.
  @return savepoint instance */
 static fts_savepoint_t *fts_savepoint_create(
@@ -2557,6 +2572,9 @@ fts_trx_t *fts_trx_create(trx_t *trx) {
 
   ftt->last_stmt = static_cast<ib_vector_t *>(
       ib_vector_create(heap_alloc, sizeof(fts_savepoint_t), 4));
+
+  ftt->row_undo = static_cast<ib_vector_t *>(
+      ib_vector_create(heap_alloc, sizeof(fts_trx_row_undo_t), 16));
 
   /* Default instance has no name and no heap. */
   fts_savepoint_create(ftt->savepoints, nullptr, nullptr);
@@ -2667,10 +2685,24 @@ static void fts_trx_table_add_op(
   rows = ftt->rows;
   rbt_search(rows, &parent, &doc_id);
 
+  /* Remember the previous state of the row, so that the change can be
+  undone if the current row operation fails, see
+  fts_trx_row_undo_rollback(). All callers pass fts_indexes == nullptr,
+  so the pre-image does not need to keep the affected indexes. */
+  ut_ad(fts_indexes == nullptr);
+  fts_trx_row_undo_t *undo = static_cast<fts_trx_row_undo_t *>(
+      ib_vector_push(ftt->fts_trx->row_undo, nullptr));
+  undo->ftt = ftt;
+  undo->doc_id = doc_id;
+  undo->state = FTS_INVALID;
+
   /* Row id found, update state, and if new state is FTS_NOTHING,
   we delete the row from our tree. */
   if (parent.result == 0) {
     fts_trx_row_t *row = rbt_value(fts_trx_row_t, parent.last);
+
+    ut_ad(row->fts_indexes == nullptr);
+    undo->state = row->state;
 
     row->state = fts_trx_row_get_new_state(row->state, state);
 
@@ -5684,6 +5716,9 @@ void fts_savepoint_release(trx_t *trx,       /*!< in: transaction */
 {
   ut_a(name != nullptr);
 
+  /* The tables of the released savepoint are freed below. */
+  ib_vector_reset(trx->fts_trx->row_undo);
+
   ib_vector_t *savepoints = trx->fts_trx->savepoints;
 
   ut_a(ib_vector_size(savepoints) > 0);
@@ -5731,6 +5766,10 @@ void fts_savepoint_laststmt_refresh(trx_t *trx) /*!< in: transaction */
   savepoint = fts_savepoint_create(fts_trx->last_stmt, nullptr, nullptr);
   ut_ad(ib_vector_size(fts_trx->last_stmt) == 1);
   ut_ad(rbt_empty(savepoint->tables));
+
+  /* The recorded pre-images may point to the freed last statement
+  tables, they must not be used anymore. */
+  ib_vector_reset(fts_trx->row_undo);
 }
 
 /********************************************************************
@@ -5829,6 +5868,57 @@ void fts_savepoint_rollback_last_stmt(trx_t *trx) /*!< in: transaction */
   ut_ad(ib_vector_size(fts_trx->last_stmt) == n_last_stmt);
 }
 
+void fts_trx_row_undo_start_recording(trx_t *trx) {
+  if (trx->fts_trx != nullptr) {
+    ib_vector_reset(trx->fts_trx->row_undo);
+  }
+}
+
+void fts_trx_row_undo_rollback(trx_t *trx) {
+  ib_vector_t *row_undo = trx->fts_trx->row_undo;
+  ut_d(const auto n_savepoints = ib_vector_size(trx->fts_trx->savepoints));
+  ut_d(const auto n_last_stmt = ib_vector_size(trx->fts_trx->last_stmt));
+
+  /* Apply the pre-images in the reverse order of the changes, so that
+  the row ends up in the state it had before the first change recorded
+  for it. */
+  while (!ib_vector_is_empty(row_undo)) {
+    const fts_trx_row_undo_t *undo =
+        static_cast<const fts_trx_row_undo_t *>(ib_vector_pop(row_undo));
+    ib_rbt_t *rows = undo->ftt->rows;
+    ib_rbt_bound_t parent;
+
+    ut_ad(rows != nullptr);
+
+    rbt_search(rows, &parent, &undo->doc_id);
+
+    if (parent.result == 0) {
+      fts_trx_row_t *row = rbt_value(fts_trx_row_t, parent.last);
+
+      ut_ad(row->fts_indexes == nullptr);
+
+      if (undo->state == FTS_INVALID) {
+        ut::free(rbt_remove_node(rows, parent.last));
+      } else {
+        row->state = undo->state;
+      }
+
+    } else if (undo->state != FTS_INVALID) {
+      fts_trx_row_t row;
+
+      row.doc_id = undo->doc_id;
+      row.state = undo->state;
+      row.fts_indexes = nullptr;
+
+      rbt_add_node(rows, &parent, &row);
+    }
+  }
+
+  /* This should not alter transaction-level FTS savepoint stacks. */
+  ut_ad(ib_vector_size(trx->fts_trx->savepoints) == n_savepoints);
+  ut_ad(ib_vector_size(trx->fts_trx->last_stmt) == n_last_stmt);
+}
+
 /** Rollback to savepoint identified by name. */
 void fts_savepoint_rollback(trx_t *trx,       /*!< in: transaction */
                             const char *name) /*!< in: savepoint name */
@@ -5839,6 +5929,9 @@ void fts_savepoint_rollback(trx_t *trx,       /*!< in: transaction */
   ut_a(name != nullptr);
 
   savepoints = trx->fts_trx->savepoints;
+
+  /* The tables of the popped savepoints are freed below. */
+  ib_vector_reset(trx->fts_trx->row_undo);
 
   /* We pop all savepoints from the the top of the stack up to
   and including the instance that was found. */

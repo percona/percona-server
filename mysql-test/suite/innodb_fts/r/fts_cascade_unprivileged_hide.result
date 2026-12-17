@@ -1,0 +1,131 @@
+#
+# Follow-up to Bug#38547442: FTS operations of a foreign key cascade
+# must not be lost when a later row of the same statement fails.
+#
+# A user who may only update the parent table changes a parent key
+# back and forth. Every statement cascades into the child table, whose
+# FULLTEXT index covers the foreign key column and a column the user
+# cannot change, and then fails on a later row with an error that the
+# statement handles (IGNORE, or the duplicate key of
+# INSERT ... ON DUPLICATE KEY UPDATE). The child data ends up unchanged,
+# but the child row must still be found through the FULLTEXT index.
+#
+CREATE DATABASE fts_priv;
+USE fts_priv;
+CREATE TABLE parent (
+category VARCHAR(20) NOT NULL PRIMARY KEY
+) ENGINE=InnoDB;
+CREATE TABLE child (
+id INT NOT NULL PRIMARY KEY,
+category VARCHAR(20) NOT NULL,
+body TEXT NOT NULL,
+FULLTEXT KEY ft (category, body),
+CONSTRAINT fk FOREIGN KEY (category) REFERENCES parent (category)
+ON UPDATE CASCADE
+) ENGINE=InnoDB;
+INSERT INTO parent VALUES ('aaa'), ('ccc'), ('ddd'), ('zzz');
+INSERT INTO child VALUES
+(1, 'aaa', 'confidential quarterly report'),
+(2, 'ccc', 'public notice board'),
+(3, 'ddd', 'secret merger plan');
+CREATE USER parent_upd@localhost;
+GRANT SELECT, UPDATE ON fts_priv.parent TO parent_upd@localhost;
+CREATE USER parent_ins@localhost;
+GRANT SELECT, INSERT, UPDATE ON fts_priv.parent TO parent_ins@localhost;
+# Before: the child rows are found.
+SELECT id FROM child
+WHERE MATCH(category, body) AGAINST('confidential' IN BOOLEAN MODE);
+id
+1
+SELECT id FROM child
+WHERE MATCH(category, body) AGAINST('merger' IN BOOLEAN MODE);
+id
+3
+#
+# Case 1: UPDATE IGNORE. The row 'aaa' cascades into the child, the
+# row 'zzz' then fails with a duplicate key that IGNORE skips.
+#
+SELECT * FROM child;
+ERROR 42000: SELECT command denied to user 'parent_upd'@'localhost' for table 'child'
+UPDATE child SET body = 'x';
+ERROR 42000: UPDATE command denied to user 'parent_upd'@'localhost' for table 'child'
+UPDATE IGNORE parent SET category = 'bbb' WHERE category IN ('aaa', 'zzz');
+Warnings:
+Warning	1062	Duplicate entry 'bbb' for key 'parent.PRIMARY'
+UPDATE IGNORE parent SET category = 'aaa' WHERE category IN ('bbb', 'zzz');
+Warnings:
+Warning	1062	Duplicate entry 'aaa' for key 'parent.PRIMARY'
+SELECT * FROM parent ORDER BY category;
+category
+aaa
+ccc
+ddd
+zzz
+SELECT id, category, body FROM child ORDER BY id;
+id	category	body
+1	aaa	confidential quarterly report
+2	ccc	public notice board
+3	ddd	secret merger plan
+# The child row must still be found by every indexed word.
+SELECT id FROM child
+WHERE MATCH(category, body) AGAINST('confidential' IN BOOLEAN MODE);
+id
+1
+SELECT id FROM child
+WHERE MATCH(category, body) AGAINST('aaa' IN BOOLEAN MODE);
+id
+1
+SELECT id FROM child
+WHERE MATCH(category, body) AGAINST('bbb' IN BOOLEAN MODE);
+id
+SET @saved_optimize_fulltext_only = @@GLOBAL.innodb_optimize_fulltext_only;
+SET GLOBAL innodb_optimize_fulltext_only = ON;
+OPTIMIZE TABLE child;
+Table	Op	Msg_type	Msg_text
+fts_priv.child	optimize	status	OK
+SET GLOBAL innodb_optimize_fulltext_only = @saved_optimize_fulltext_only;
+SELECT id FROM child
+WHERE MATCH(category, body) AGAINST('confidential' IN BOOLEAN MODE);
+id
+1
+#
+# Case 2: INSERT ... ON DUPLICATE KEY UPDATE without IGNORE. The row
+# 'ddd' is updated and cascades into the child, the duplicate key of
+# the insert attempt of the row 'zzz' then rolls back to the row
+# savepoint.
+#
+INSERT INTO parent VALUES ('ddd'), ('zzz')
+ON DUPLICATE KEY UPDATE category = IF(category = 'ddd', 'eee', category);
+INSERT INTO parent VALUES ('eee'), ('zzz')
+ON DUPLICATE KEY UPDATE category = IF(category = 'eee', 'ddd', category);
+SELECT * FROM parent ORDER BY category;
+category
+aaa
+ccc
+ddd
+zzz
+SELECT id, category, body FROM child ORDER BY id;
+id	category	body
+1	aaa	confidential quarterly report
+2	ccc	public notice board
+3	ddd	secret merger plan
+SELECT id FROM child
+WHERE MATCH(category, body) AGAINST('merger' IN BOOLEAN MODE);
+id
+3
+SELECT id FROM child
+WHERE MATCH(category, body) AGAINST('ddd' IN BOOLEAN MODE);
+id
+3
+SELECT id FROM child
+WHERE MATCH(category, body) AGAINST('eee' IN BOOLEAN MODE);
+id
+# The rows not touched by the cascades are not affected.
+SELECT id FROM child
+WHERE MATCH(category, body) AGAINST('public' IN BOOLEAN MODE);
+id
+2
+DROP USER parent_upd@localhost;
+DROP USER parent_ins@localhost;
+DROP DATABASE fts_priv;
+USE test;

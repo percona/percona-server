@@ -136,7 +136,7 @@ Set the proximity attribute of a text node. */
 void fts_ast_text_set_distance(fts_ast_node_t *node, /*!< in/out: text node */
                                ulint distance);      /*!< in: the text proximity
                                                      distance */
-/** Free a fts_ast_node_t instance.
+/** Free a fts_ast_node_t instance and all nodes below it.
  @return next node to free */
 fts_ast_node_t *fts_ast_free_node(
     fts_ast_node_t *node); /*!< in: node to free */
@@ -146,7 +146,7 @@ extern fts_ast_node_t *fts_ast_add_node(
     fts_ast_node_t *list,  /*!< in: list node instance */
     fts_ast_node_t *node); /*!< in: (sub) expr to add */
 /********************************************************************
-Print the AST node recursively.*/
+Print the AST node and all nodes below it.*/
 extern void fts_ast_node_print(
     fts_ast_node_t *node); /*!< in: ast node to print */
 /********************************************************************

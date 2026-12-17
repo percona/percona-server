@@ -6327,6 +6327,10 @@ static Rdb_transaction *get_or_create_tx(THD *const thd) {
 }
 
 static int rocksdb_close_connection(handlerton *const hton, THD *const thd) {
+  for (auto *local_dict_manager :
+       dict_manager.get_all_dict_manager_selector()) {
+    local_dict_manager->release_reserved_index_ids(thd);
+  }
   Rdb_transaction *tx = get_tx_from_thd(thd);
   if (tx != nullptr) {
     // Finish a pending bulk load as SET rocksdb_bulk_load=0 would. Dumps
@@ -10397,7 +10401,8 @@ int ha_rocksdb::create_key_defs(
     const TABLE &table_arg, Rdb_tbl_def &tbl_def_arg,
     const std::string &actual_user_table_name, bool is_dd_tbl,
     const TABLE *const old_table_arg /* = nullptr */,
-    const Rdb_tbl_def *const old_tbl_def_arg /* = nullptr */) const {
+    const Rdb_tbl_def *const old_tbl_def_arg /* = nullptr */,
+    bool reserve_index_ids /* = false */) const {
   DBUG_ENTER_FUNC();
 
   assert(table_arg.s != nullptr);
@@ -10477,8 +10482,8 @@ int ha_rocksdb::create_key_defs(
       generate the necessary new key definitions if any.
     */
     if (create_inplace_key_defs(table_arg, tbl_def_arg, *old_table_arg,
-                                *old_tbl_def_arg, cfs, ttl_duration,
-                                ttl_column)) {
+                                *old_tbl_def_arg, cfs, ttl_duration, ttl_column,
+                                reserve_index_ids)) {
       DBUG_RETURN(HA_EXIT_FAILURE);
     }
   }
@@ -10659,7 +10664,8 @@ bool ha_rocksdb::create_inplace_key_defs(
     const TABLE &table_arg, Rdb_tbl_def &tbl_def_arg,
     const TABLE &old_table_arg, const Rdb_tbl_def &old_tbl_def_arg,
     const std::array<key_def_cf_info, MAX_INDEXES + 1> &cfs,
-    uint64 ttl_duration, const std::string &ttl_column) const {
+    uint64 ttl_duration, const std::string &ttl_column,
+    bool reserve_index_ids) const {
   DBUG_TRACE;
 
   std::shared_ptr<Rdb_key_def> *const old_key_descr =
@@ -10714,7 +10720,8 @@ bool ha_rocksdb::create_inplace_key_defs(
               ->get_stats(gl_index_id),
           index_info.m_index_flags, ttl_rec_offset, ttl_duration);
     } else if (create_key_def(table_arg, i, tbl_def_arg, new_key_descr[i],
-                              cfs[i], ttl_duration, ttl_column)) {
+                              cfs[i], ttl_duration, ttl_column,
+                              false /* is_dd_tbl */, reserve_index_ids)) {
       return true;
     }
 
@@ -10878,13 +10885,24 @@ int ha_rocksdb::create_key_def(const TABLE &table_arg, uint i,
                                const struct key_def_cf_info &cf_info,
                                uint64 ttl_duration,
                                const std::string &ttl_column,
-                               bool is_dd_tbl /* = false */) const {
+                               bool is_dd_tbl /* = false */,
+                               bool reserve_index_id /* = false */) const {
   DBUG_ENTER_FUNC();
 
   assert(new_key_def == nullptr);
 
-  const uint index_id = ddl_manager.get_and_update_next_number(
-      cf_info.cf_handle->GetID(), is_dd_tbl);
+  const uint cf_id = cf_info.cf_handle->GetID();
+  const auto allocate = [&]() {
+    return ddl_manager.get_and_update_next_number(cf_id, is_dd_tbl);
+  };
+  // The id of an index that INPLACE ADD INDEX builds is reserved until its
+  // SST files are ingested (see Rdb_dict_manager::allocate_reserved_index_id).
+  const uint index_id =
+      reserve_index_id
+          ? dict_manager.get_dict_manager_selector_non_const(cf_id)
+                ->allocate_reserved_index_id(cf_id, ha_thd(), allocate)
+          : allocate();
+  DEBUG_SYNC(ha_thd(), "rocksdb_create_key_def_after_index_id_allocated");
   const uint16_t index_dict_version = Rdb_key_def::INDEX_INFO_VERSION_LATEST;
   uchar index_type;
   uint16_t kv_version;
@@ -11192,6 +11210,21 @@ int ha_rocksdb::create_table(const std::string &table_name,
   }
 
   m_pk_descr = m_key_descr_arr[pk_index(table_arg, *m_tbl_def)];
+
+  // Rows of the new table must not land between the key ranges of older
+  // indexes and of an INPLACE ADD INDEX that has not ingested its files yet
+  // (PS-11842): wait until such index builds with lower index ids finish.
+  if (!is_dd_tbl) {
+    for (uint i = 0; i < n_keys; i++) {
+      const GL_INDEX_ID gl_index_id = m_key_descr_arr[i]->get_gl_index_id();
+      if (dict_manager.get_dict_manager_selector_non_const(gl_index_id.cf_id)
+              ->wait_for_lower_reserved_index_ids(gl_index_id, ha_thd(),
+                                                  ha_thd())) {
+        err = HA_ERR_QUERY_INTERRUPTED;
+        goto error;
+      }
+    }
+  }
 
   if (auto_increment_value) {
     m_tbl_def->m_auto_incr_val = auto_increment_value;
@@ -16494,7 +16527,7 @@ bool ha_rocksdb::prepare_inplace_alter_table(
 
     if (create_key_defs(*altered_table, *new_tdef,
                         "" /*actual_user_table_name*/, false /*is_dd_tbl*/,
-                        table, m_tbl_def)) {
+                        table, m_tbl_def, true /* reserve_index_ids */)) {
       /* Delete the new key descriptors */
       delete[] new_key_descr;
 
@@ -16858,6 +16891,13 @@ int ha_rocksdb::inplace_populate_sk(
   });
 
   for (const auto &index : indexes) {
+    const GL_INDEX_ID gl_index_id = index->get_gl_index_id();
+    auto *const index_dict_manager =
+        dict_manager.get_dict_manager_selector_non_const(gl_index_id.cf_id);
+    // The index id reservation ends when the index is written or fails.
+    const auto release_reservation = create_scope_guard(
+        [&]() { index_dict_manager->release_reserved_index_id(gl_index_id); });
+
     // Skip populating partial indexes.
     if (index->is_partial_index() && !THDVAR(thd, bulk_load_partial_index))
       continue;
@@ -16917,6 +16957,14 @@ int ha_rocksdb::inplace_populate_sk(
     }
 
     ha_rnd_end();
+
+    // Index builds with lower index ids ingest first, so that no index
+    // created later has rows next to the key range of theirs (PS-11842).
+    if (index_dict_manager->wait_for_lower_reserved_index_ids(gl_index_id, thd,
+                                                              thd)) {
+      res = HA_ERR_QUERY_INTERRUPTED;
+      DBUG_RETURN(res);
+    }
 
     // Write this index without completing the bulk-load session, which spans
     // all the indexes and partitions of the ALTER.
@@ -16994,6 +17042,13 @@ bool ha_rocksdb::commit_inplace_alter_table(
       static_cast<Rdb_inplace_alter_ctx *>(ha_alter_info->handler_ctx);
 
   DEBUG_SYNC(ha_thd(), "rocksdb.commit_in_place_alter_table");
+
+  // Index ids reserved in prepare_inplace_alter_table() that were not
+  // released by inplace_populate_sk(), e.g. when the ALTER failed before it.
+  for (auto *local_dict_manager :
+       dict_manager.get_all_dict_manager_selector()) {
+    local_dict_manager->release_reserved_index_ids(ha_thd());
+  }
 
   /*
     A failed commit must report a SQL error before requesting rollback. Any

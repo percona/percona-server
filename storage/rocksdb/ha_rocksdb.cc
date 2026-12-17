@@ -4558,7 +4558,9 @@ class Rdb_transaction {
 
     if (!s.ok()) {
       if (print_client_error) {
-        Rdb_sst_info::report_error_msg(s, nullptr);
+        // The ingest covers all SST files of the load; name the table.
+        Rdb_sst_info::report_error_msg(
+            s, ("table " + rdb_bulk_load_table_name(*ctx)).c_str());
       }
       LogPluginErrMsg(
           WARNING_LEVEL, ER_LOG_PRINTF_MSG,

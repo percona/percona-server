@@ -518,7 +518,8 @@ void Rdb_sst_info::report_error_msg(const rocksdb::Status &s,
                     MYF(0));
   } else {
     my_printf_error(ER_UNKNOWN_ERROR, "[%s] bulk load error: %s", MYF(0),
-                    sst_file_name, s.ToString().c_str());
+                    sst_file_name ? sst_file_name : "unknown file",
+                    s.ToString().c_str());
   }
 }
 

@@ -7,6 +7,10 @@
 #   KMIP_COMPONENT_ID_LENGTH    number of random hex digits that make the
 #                               keyring path and object group unique
 #
+# Optional, empty when not needed:
+#   KMIP_COMPONENT_EXTRA_JSON   JSON members appended to the configuration,
+#                               e.g. "tls_peer_verification": false
+#
 # Connection settings come from the KMIP_ADDR, KMIP_PORT, KMIP_CLIENT_CA,
 # KMIP_CLIENT_KEY and KMIP_SERVER_CA environment variables, falling back to
 # the defaults described in the suite README.
@@ -41,8 +45,10 @@
     [ 'server_ca',    $ENV{'KMIP_SERVER_CA'} || '/tmp/certs/vault-kmip-ca.pem' ],
     [ 'object_group', 'test-object-group-' . $group_part . $uuid ],
   );
+  my $extra_json = $ENV{'KMIP_COMPONENT_EXTRA_JSON'} // '';
   my $config_content =
-    '{ ' . join(', ', map { json_string($_->[0]) . ': ' . json_string($_->[1]) } @fields) . ' }';
+    '{ ' . join(', ', map { json_string($_->[0]) . ': ' . json_string($_->[1]) } @fields) .
+    ($extra_json eq '' ? '' : ', ' . $extra_json) . ' }';
 
   my $config_file = $ENV{'KMIP_COMPONENT_CONFIG_FILE'};
   open my $cfh, '>', $config_file or die "Cannot write $config_file: $!";

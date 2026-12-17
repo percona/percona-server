@@ -20,6 +20,8 @@
    along with this program; if not, write to the Free Software
    Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301  USA */
 
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 
 #define RAPIDJSON_HAS_STDSTRING 1
@@ -33,6 +35,9 @@
 
 #include <components/keyrings/common/config/config_reader.h> /* Config_reader */
 #include <include/mysql/components/component_implementation.h>
+#include <mysql/components/services/log_builtins.h> /* LogComponentErr */
+#include <mysql/my_loglevel.h>                      /* ERROR_LEVEL */
+#include <mysqld_error.h>
 
 using keyring_common::config::Config_reader;
 using keyring_kmip::g_config_pod;
@@ -74,6 +79,60 @@ const std::string config_options[] = {"read_local_config",
                                       "tls_peer_verification",
                                       "tls_hostname_verification"};
 
+namespace {
+/* What the value of an option must be, for the error message */
+const char *const kBoolean = "true or false (a JSON boolean, without quotes)";
+const char *const kString = "a JSON string";
+const char *const kInteger = "an integer";
+const char *const kNonNegativeInteger = "a non-negative integer";
+
+/**
+  Read an option whose value must be of type T.
+
+  @param [in]  config_reader Configuration
+  @param [in]  option_name   Name of the option
+  @param [out] option_value  Value of the option, not changed when the option
+                             is absent
+  @param [in]  expected      What the value must be, for the error message
+
+  @returns status of read operation
+    @retval false The option is absent, or its value is of type T
+    @retval true  The value of the option is of another type. The error is
+                  logged.
+*/
+template <typename T>
+bool read_option(Config_reader &config_reader, const std::string &option_name,
+                 T &option_value, const char *expected) {
+  /* has_element() returns false when the option is present */
+  if (config_reader.has_element(option_name)) return false;
+  if (!config_reader.get_element<T>(option_name, option_value)) return false;
+  LogComponentErr(
+      ERROR_LEVEL, ER_LOG_PRINTF_MSG,
+      ("The value of option \"" + option_name + "\" must be " + expected + ".")
+          .c_str());
+  return true;
+}
+
+/**
+  Read a required option whose value must be a string.
+
+  @param [in]  config_reader Configuration
+  @param [in]  option_name   Name of the option
+  @param [out] option_value  Value of the option
+
+  @returns status of read operation
+    @retval false Success
+    @retval true  The option is absent, or its value is not a string, which
+                  is logged.
+*/
+bool read_required_string(Config_reader &config_reader,
+                          const std::string &option_name,
+                          std::string &option_value) {
+  if (config_reader.has_element(option_name)) return true;
+  return read_option(config_reader, option_name, option_value, kString);
+}
+}  // namespace
+
 bool find_and_read_config_file(std::unique_ptr<Config_pod> &config_pod) {
   std::unique_ptr<Config_pod> config_pod_tmp = std::make_unique<Config_pod>();
   /* Get shared library location */
@@ -96,77 +155,78 @@ bool find_and_read_config_file(std::unique_ptr<Config_pod> &config_pod) {
 
   {
     bool read_local_config = false;
-    if ((config_reader->get_element<bool>(config_options[0],
-                                          read_local_config) == false)) {
-      if (read_local_config) {
-        config_reader.reset();
-        /*
-          Read config file from current working directory
-          We assume that when control reaches here, binary has set
-          current working directory appropriately.
-        */
-        std::string instance_path(g_instance_path);
-        if (set_config_path(instance_path)) instance_path = config_file_name;
-        config_reader = std::make_unique<Config_reader>(instance_path);
-      }
+    if (read_option(*config_reader, config_options[0], read_local_config,
+                    kBoolean)) {
+      return true;
+    }
+    if (read_local_config) {
+      config_reader.reset();
+      /*
+        Read config file from current working directory
+        We assume that when control reaches here, binary has set
+        current working directory appropriately.
+      */
+      std::string instance_path(g_instance_path);
+      if (set_config_path(instance_path)) instance_path = config_file_name;
+      config_reader = std::make_unique<Config_reader>(instance_path);
     }
   }
 
-  if (config_reader->get_element<std::string>(
-          config_options[1], config_pod_tmp.get()->server_addr)) {
+  if (read_required_string(*config_reader, config_options[1],
+                           config_pod_tmp->server_addr)) {
     return true;
   }
 
-  if (config_reader->get_element<std::string>(
-          config_options[2], config_pod_tmp.get()->server_port)) {
+  if (read_required_string(*config_reader, config_options[2],
+                           config_pod_tmp->server_port)) {
     return true;
   }
 
-  if (config_reader->get_element<std::string>(
-          config_options[3], config_pod_tmp.get()->client_ca)) {
+  if (read_required_string(*config_reader, config_options[3],
+                           config_pod_tmp->client_ca)) {
     return true;
   }
 
-  if (config_reader->get_element<std::string>(
-          config_options[4], config_pod_tmp.get()->client_key)) {
+  if (read_required_string(*config_reader, config_options[4],
+                           config_pod_tmp->client_key)) {
     return true;
   }
 
-  if (config_reader->get_element<std::string>(
-          config_options[5], config_pod_tmp.get()->server_ca)) {
+  if (read_required_string(*config_reader, config_options[5],
+                           config_pod_tmp->server_ca)) {
     return true;
   }
 
-  if (config_reader->get_element<std::string>(
-          config_options[6], config_pod_tmp.get()->object_group)) {
-    // optional attribute
+  if (read_option(*config_reader, config_options[6],
+                  config_pod_tmp->object_group, kString)) {
+    return true;
   }
 
   // rapidjson's TypeHelper has specializations for the fixed-width integer
   // typedefs (uint64_t etc.) but not for size_t. On macOS / Apple clang +
   // libc++, size_t is 'unsigned long' which has no TypeHelper specialization,
   // so get_element<size_t>() fails to compile. Read into a uint64_t and
-  // assign back on success; uint64_t is recognized on all platforms.
-  if (uint64_t max_objects_tmp = config_pod_tmp.get()->max_objects;
-      !config_reader->get_element<uint64_t>(config_options[7],
-                                            max_objects_tmp)) {
-    config_pod_tmp.get()->max_objects = static_cast<size_t>(max_objects_tmp);
+  // assign it back; uint64_t is recognized on all platforms.
+  uint64_t max_objects = config_pod_tmp->max_objects;
+  if (read_option(*config_reader, config_options[7], max_objects,
+                  kNonNegativeInteger)) {
+    return true;
+  }
+  config_pod_tmp->max_objects = static_cast<size_t>(max_objects);
+
+  if (read_option(*config_reader, config_options[8],
+                  config_pod_tmp->kmip_timeout_ms, kInteger)) {
+    return true;
   }
 
-  if (config_reader->get_element<int>(config_options[8],
-                                      config_pod_tmp.get()->kmip_timeout_ms)) {
-    // optional attribute
+  if (read_option(*config_reader, config_options[9],
+                  config_pod_tmp->tls_peer_verification, kBoolean)) {
+    return true;
   }
 
-  if (config_reader->get_element<bool>(
-          config_options[9], config_pod_tmp.get()->tls_peer_verification)) {
-    // optional attribute
-  }
-
-  if (config_reader->get_element<bool>(
-          config_options[10],
-          config_pod_tmp.get()->tls_hostname_verification)) {
-    // optional attribute
+  if (read_option(*config_reader, config_options[10],
+                  config_pod_tmp->tls_hostname_verification, kBoolean)) {
+    return true;
   }
 
   config_pod.swap(config_pod_tmp);

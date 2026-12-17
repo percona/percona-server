@@ -1292,8 +1292,10 @@ static MYSQL_THDVAR_BOOL(
     rocksdb_check_bulk_load, nullptr, false);
 
 static MYSQL_THDVAR_BOOL(bulk_load_allow_sk, PLUGIN_VAR_RQCMDARG,
-                         "Allow bulk loading of sk keys during bulk-load. "
-                         "Can be changed only when bulk load is disabled.",
+                         "Deprecated, has no effect. A bulk load always "
+                         "loads the secondary keys of a table with a "
+                         "primary key, and never those of a table without "
+                         "one.",
                          /* Intentionally reuse unsorted's check function */
                          rocksdb_check_bulk_load_allow_unsorted, nullptr,
                          false);
@@ -4086,6 +4088,67 @@ class Rdb_transaction {
         THDVAR(thd, merge_tmp_file_removal_delay_ms), key_merge);
   }
 
+  /*
+    Whether this bulk load can write the keys of a secondary index of a table
+    with a primary key. The ingest of the load is refused if its files overlap
+    keys that the index already has, so only an index without data takes the
+    bulk load path, together with the primary key. An index that has data
+    keeps the write batch for the whole load (PS-11899). Decided at the first
+    key of the index in this load.
+  */
+  [[nodiscard]] int bulk_load_sk_allowed(const Rdb_key_def &kd,
+                                         const Rdb_tbl_def *tbl_def,
+                                         bool *allowed) {
+    auto *const ctx = get_bulk_load_ctx();
+    const GL_INDEX_ID id = kd.get_gl_index_id();
+    if (ctx->find_sk_path(id, allowed)) return HA_EXIT_SUCCESS;
+
+    uchar lo_buf[Rdb_key_def::INDEX_NUMBER_SIZE];
+    uchar hi_buf[Rdb_key_def::INDEX_NUMBER_SIZE];
+    uint size;
+    kd.get_infimum_key(lo_buf, &size);
+    kd.get_supremum_key(hi_buf, &size);
+    const rocksdb::Slice lo(reinterpret_cast<const char *>(lo_buf), size);
+    const rocksdb::Slice hi(reinterpret_cast<const char *>(hi_buf), size);
+
+    // Only keys of the index count, not SST files whose range merely spans
+    // it: the ingest of all indexes of the load is atomic, so an overlap with
+    // such a file fails the whole load and leaves the indexes consistent,
+    // while the write batch would commit the secondary keys without the rows.
+    bool has_data = false;
+
+    // Keys that are still in the memtables. The ingest also sees deleted keys
+    // there, which an iterator skips: count the memtable entries of the range.
+    {
+      // The range in the order of the column family.
+      const rocksdb::Range range =
+          kd.m_is_reverse_cf ? rocksdb::Range(hi, lo) : rocksdb::Range(lo, hi);
+      uint64_t count = 0;
+      uint64_t bytes = 0;
+      rdb->GetApproximateMemTableStats(kd.get_cf(), range, &count, &bytes);
+      has_data = count > 0;
+    }
+    if (!has_data) {
+      rocksdb::ReadOptions read_opts;
+      read_opts.total_order_seek = true;
+      const std::unique_ptr<rocksdb::Iterator> it(
+          rdb->NewIterator(read_opts, kd.get_cf()));
+      // In a reverse column family the keys of the index sort before it.
+      if (kd.m_is_reverse_cf) {
+        it->SeekForPrev(lo);
+      } else {
+        it->Seek(lo);
+      }
+      if (!it->status().ok())
+        return set_status_error(m_thd, it->status(), kd, tbl_def);
+      has_data = it->Valid() && it->key().starts_with(lo);
+    }
+
+    *allowed = !has_data;
+    ctx->set_sk_path(id, *allowed);
+    return HA_EXIT_SUCCESS;
+  }
+
   int finish_bulk_load(bool *is_critical_error = nullptr,
                        bool print_client_error = true,
                        TABLE *table_arg = nullptr) {
@@ -4607,6 +4670,8 @@ class Rdb_transaction {
           "SST Tracing: Calling IngestExternalFile with '%zu' files",
           file_count);
     }
+
+    DEBUG_SYNC(m_thd, "rocksdb.bulk_load_before_ingest");
 
     const rocksdb::Status s = ingest_bulk_load_files(args);
     if (trace_sst_api) {
@@ -6414,10 +6479,7 @@ static int rocksdb_close_connection(handlerton *const hton, THD *const thd) {
   Rdb_transaction *tx = get_tx_from_thd(thd);
   if (tx != nullptr) {
     // Finish a pending bulk load as SET rocksdb_bulk_load=0 would. Dumps
-    // restored by the mysql client rely on it, and with
-    // rocksdb_bulk_load_allow_sk=OFF the secondary keys of the loaded rows are
-    // already committed, so discarding the primary key data would leave the
-    // table inconsistent.
+    // restored by the mysql client rely on it.
     bool is_critical_error;
     const int rc = tx->finish_bulk_load(&is_critical_error, false);
     if (rc != 0 && is_critical_error) {
@@ -13583,7 +13645,15 @@ int ha_rocksdb::update_write_sk(const TABLE *const table_arg,
     }
   }
 
-  if (kd.is_partial_index() && !bulk_load_sk) {
+  // A secondary key of an INSERT takes the bulk load path only if its index
+  // has no data yet.
+  bool bulk_load = bulk_load_sk;
+  if (bulk_load && row_info.old_data == nullptr) {
+    rc = row_info.tx->bulk_load_sk_allowed(kd, m_tbl_def, &bulk_load);
+    if (rc != HA_EXIT_SUCCESS) return rc;
+  }
+
+  if (kd.is_partial_index() && !bulk_load) {
     rc = check_partial_index_prefix(table_arg, kd, row_info.tx,
                                     row_info.new_data);
     if (rc == HA_ERR_KEY_NOT_FOUND) {
@@ -13600,7 +13670,7 @@ int ha_rocksdb::update_write_sk(const TABLE *const table_arg,
       rocksdb::Slice(reinterpret_cast<const char *>(m_sk_tails.ptr()),
                      m_sk_tails.get_current_pos());
 
-  if (bulk_load_sk && row_info.old_data == nullptr) {
+  if (bulk_load && row_info.old_data == nullptr) {
     rc = bulk_load_key(row_info.tx, kd, new_key_slice, new_value_slice, true);
   } else {
     row_info.tx->get_indexed_write_batch().Put(kd.get_cf(), new_key_slice,
@@ -13630,11 +13700,15 @@ int ha_rocksdb::update_write_indexes(const struct update_row_info &row_info,
     return rc;
   }
 
-  // Update the remaining indexes. Allow bulk loading only if
-  // allow_sk is enabled
+  // All keys of a row take the same path as its primary key: a bulk load
+  // writes the secondary keys of a table with an explicit primary key to the
+  // load as well, and with a hidden primary key, which is not bulk loaded,
+  // all keys go through the write batch. Otherwise a rollback, a failed
+  // ingest or a crash leaves the indexes inconsistent (PS-11899, PS-12218).
+  // A secondary index that already has data cannot be ingested and keeps the
+  // write batch (update_write_sk()). rocksdb_bulk_load_allow_sk is not read.
   bulk_load_sk = rocksdb_enable_bulk_load_api &&
-                 THDVAR(table->in_use, bulk_load) &&
-                 THDVAR(table->in_use, bulk_load_allow_sk);
+                 THDVAR(table->in_use, bulk_load) && !has_hidden_pk(*table);
   for (uint key_id = 0; key_id < m_tbl_def->m_key_count; key_id++) {
     if (is_pk(key_id, *table, *m_tbl_def)) {
       continue;

@@ -1,0 +1,27 @@
+--source include/have_rocksdb.inc
+
+# PS-11915, COPY ALTER: ALTER ... ADD UNIQUE KEY, ALGORITHM=COPY under
+# rocksdb_bulk_load=1 with the default rocksdb_bulk_load_allow_sk=0 and
+# rocksdb_bulk_load_enable_unique_key_check=1 must reject duplicates. The end
+# of a COPY ALTER checks a new unique key in commit_bulk_load(), also with the
+# check variable off (HA_EXTRA_END_ALTER_COPY), but only for keys in the
+# allow_sk=1 merge path; with allow_sk=0 the secondary key goes to the write
+# batch and is never checked, so the ALTER builds a UNIQUE index that holds
+# duplicates.
+# The test asserts the ticket's main expectation (ER_DUP_ENTRY, table
+# unchanged). The text of the duplicate-key message depends on the path that
+# reports it, so only the error code is compared. A fix that instead rejects
+# the combination of settings with an error would fail at the SET statements
+# and needs the test adapted.
+
+CREATE TABLE t1 (a INT PRIMARY KEY, b INT) ENGINE=ROCKSDB;
+INSERT INTO t1 VALUES (1, 1), (2, 1);
+SET rocksdb_bulk_load_enable_unique_key_check=1;
+SET rocksdb_bulk_load=1;
+--replace_regex /Duplicate entry .*/Duplicate entry <masked>/
+--error ER_DUP_ENTRY
+ALTER TABLE t1 ADD UNIQUE KEY ub(b), ALGORITHM=COPY;
+SET rocksdb_bulk_load=0;
+SET rocksdb_bulk_load_enable_unique_key_check=DEFAULT;
+SHOW CREATE TABLE t1;
+DROP TABLE t1;

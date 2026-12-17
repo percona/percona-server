@@ -4042,13 +4042,21 @@ class Rdb_transaction {
     auto &bulk_load_index_registry = ctx->bulk_load_index_registry();
     RDB_CRASH_POINT("bulk_load_ingest");
     rocksdb::Status s = rdb->IngestExternalFiles(args);
-    if (!s.ok() &&
-        bulk_load_index_registry.index_registered_in_sst_partitioner()) {
+    // A compaction that starts after the retry compaction can again produce a
+    // bottommost file over the loaded indexes, so retry a few times. The
+    // compaction is not exclusive: it waits for running compactions over the
+    // same key range and then cuts the bottommost files at the index
+    // boundaries (PS-11754).
+    constexpr int max_retries = 3;
+    for (int retry = 0;
+         retry < max_retries && !s.ok() &&
+         bulk_load_index_registry.index_registered_in_sst_partitioner();
+         retry++) {
       // NO_LINT_DEBUG
       LogPluginErrMsg(INFORMATION_LEVEL, ER_LOG_PRINTF_MSG,
-                      "MyRocks: failed to bulk load, retry with compaction. "
+                      "MyRocks: failed to bulk load, retry %d with compaction. "
                       "status code = %d, status = %s",
-                      s.code(), s.ToString().c_str());
+                      retry + 1, s.code(), s.ToString().c_str());
       s = bulk_load_index_registry.compact_index_ranges(
           rdb, getCompactRangeOptions());
       if (!s.ok()) {
@@ -4059,6 +4067,7 @@ class Rdb_transaction {
                         s.code(), s.ToString().c_str());
         return s;
       }
+      DEBUG_SYNC(m_thd, "rocksdb.bulk_load_after_retry_compaction");
       // try again after compaction
       RDB_CRASH_POINT("bulk_load_ingest_retry");
       s = rdb->IngestExternalFiles(args);

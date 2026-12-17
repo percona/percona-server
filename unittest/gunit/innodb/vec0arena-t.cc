@@ -210,9 +210,10 @@ TEST(Vec0HnswErrorTest, EveryResultMapsToItsOwnError) {
 
   EXPECT_EQ(DB_SUCCESS, vec_hnsw_dberr(HNSW_SUCCESS, &ctx));
 
-  /* The graph names a node its table does not have: the two disagree and
-  no retry changes that. Index-scoped, not DB_CORRUPTION, which would
-  report the base table as crashed. */
+  /* HNSW_NOT_FOUND only ends a streaming search, and the graph never
+  returns it for a failure. Should one reach here anyway, it is mapped
+  like corruption: index-scoped, not DB_CORRUPTION, which would report
+  the base table as crashed. */
   EXPECT_EQ(DB_INDEX_CORRUPT, vec_hnsw_dberr(HNSW_NOT_FOUND, &ctx));
   /* Structural inconsistency in the in-memory graph is the same kind of
   permanent, index-scoped failure. */

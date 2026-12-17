@@ -860,6 +860,8 @@ static std::atomic<uint64_t> rocksdb_snapshot_conflict_errors(0);
 static std::atomic<uint64_t> rocksdb_wal_group_syncs(0);
 static std::atomic<uint64_t> rocksdb_manual_compactions_processed(0);
 static std::atomic<uint64_t> rocksdb_manual_compactions_cancelled(0);
+// Bulk loads lost when the connection was closed (disconnect or shutdown)
+static std::atomic<uint64_t> rocksdb_bulk_load_failed_on_disconnect(0);
 static std::atomic<uint64_t> rocksdb_manual_compactions_running(0);
 static std::atomic<uint64_t> rocksdb_manual_compactions_pending(0);
 #ifndef NDEBUG
@@ -4111,6 +4113,13 @@ class Rdb_transaction {
     return rdb_bulk_load_table_name(*get_bulk_load_ctx());
   }
 
+  /** Rows (primary key entries) of the current bulk load not ingested yet */
+  [[nodiscard]] uint64_t bulk_load_num_rows() {
+    return get_bulk_load_ctx()->num_rows();
+  }
+
+  void bulk_load_row_added() { get_bulk_load_ctx()->add_row(); }
+
   void complete_bulk_load_session(int rtn) {
     get_bulk_load_ctx()->complete_bulk_load_session(rtn);
   }
@@ -6349,12 +6358,18 @@ static int rocksdb_close_connection(handlerton *const hton, THD *const thd) {
     // rocksdb_bulk_load_allow_sk=OFF the secondary keys of the loaded rows are
     // already committed, so discarding the primary key data would leave the
     // table inconsistent.
+    // Nobody can get an error now, so a load that fails here is reported in
+    // the error log and counted in rocksdb_bulk_load_failed_on_disconnect.
+    const std::string table_name = tx->bulk_load_table_name();
+    const uint64_t num_rows = tx->bulk_load_num_rows();
     bool is_critical_error;
     const int rc = tx->finish_bulk_load(&is_critical_error, false);
     if (rc != 0 && is_critical_error) {
+      rocksdb_bulk_load_failed_on_disconnect++;
       LogPluginErrMsg(ERROR_LEVEL, ER_LOG_PRINTF_MSG,
-                      "Error %d finalizing last SST file while disconnecting",
-                      rc);
+                      "Error %d finalizing last SST file while disconnecting: "
+                      "the bulk load of table %s with %" PRIu64 " rows is lost",
+                      rc, table_name.c_str(), num_rows);
     }
 
     // A prepared XA transaction survives the disconnect and can be finished
@@ -13288,6 +13303,10 @@ int ha_rocksdb::bulk_load_key(Rdb_transaction *const tx, const Rdb_key_def &kd,
     res = sst_info->put(key, value);
   }
 
+  if (res == HA_EXIT_SUCCESS && kd.is_primary_key()) {
+    tx->bulk_load_row_added();
+  }
+
   DBUG_RETURN(res);
 }
 
@@ -17752,6 +17771,8 @@ static SHOW_VAR rocksdb_status_vars[] = {
                        SHOW_LONGLONG),
     DEF_STATUS_VAR_PTR("number_sst_entry_other", &rocksdb_num_sst_entry_other,
                        SHOW_LONGLONG),
+    DEF_STATUS_VAR_PTR("bulk_load_failed_on_disconnect",
+                       &rocksdb_bulk_load_failed_on_disconnect, SHOW_LONGLONG),
     DEF_STATUS_VAR_PTR("additional_compaction_triggers",
                        &rocksdb_additional_compaction_triggers, SHOW_LONGLONG),
 #ifndef NDEBUG

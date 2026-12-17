@@ -231,6 +231,12 @@ class Rdb_bulk_load_context {
 
   const char *db_name() const { return m_curr_db_name.c_str(); }
 
+  /** count a row (primary key entry) added to the current bulk load */
+  void add_row() { m_curr_num_rows++; }
+
+  /** rows added to the current bulk load and not ingested yet */
+  uint64_t num_rows() const { return m_curr_num_rows; }
+
   std::map<GL_INDEX_ID, std::unique_ptr<Rdb_sst_info>> &curr_bulk_load() {
     return m_curr_bulk_load;
   }
@@ -256,6 +262,8 @@ class Rdb_bulk_load_context {
   std::map<GL_INDEX_ID, std::unique_ptr<Rdb_sst_info>> m_curr_bulk_load;
   std::string m_curr_table_name;
   std::string m_curr_db_name;
+  // primary key entries added to the current bulk load
+  uint64_t m_curr_num_rows = 0;
   uint m_num_commited_sst_files = 0;
 
   /* External merge sorts for bulk load: key ID -> merge sort instance */

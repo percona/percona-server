@@ -91,6 +91,7 @@
 #include "sql/sql_show.h"
 #include "sql/sys_vars_shared.h"
 #include "sql/thr_malloc.h"
+#include "sql/threadpool.h"  // threadpool_saved_settings_reset
 #include "sql_string.h"
 #include "template_utils.h"
 #include "thr_mutex.h"
@@ -2209,6 +2210,11 @@ bool Persisted_variables_cache::reset_persisted_variables(THD *thd,
          !m_persisted_static_sensitive_variables.empty()) &&
         check_priv(thd, true))
       goto end;
+
+#ifdef HAVE_POOL_OF_THREADS
+    /* Also the settings saved for the thread pool that is not in use. */
+    if (threadpool_saved_settings_reset(thd)) goto end;
+#endif
 
     auto clear_one = [&found](auto &variables) {
       if (!variables.empty()) {

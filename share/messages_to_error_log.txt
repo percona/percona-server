@@ -14073,6 +14073,27 @@ ER_THREADPOOL_OPTION_IGNORED
 ER_THREADPOOL_THREAD_HANDLING_NOT_SETTABLE
   eng "thread_handling cannot be set to 'loaded-dynamically': the server shows that value while a plugin such as thread_pool handles the connections. To use the thread_pool plugin, load it and keep the default thread_handling."
 
+ER_THREADPOOL_SAVED_SETTINGS_SWITCHED
+  eng "The built-in thread pool is %s now. Moved %u saved thread_pool_* setting(s) from mysqld-auto.cnf to '%s' and restored %u saved setting(s) from it."
+
+ER_THREADPOOL_SAVED_SETTINGS_BAD_LINE
+  eng "Ignoring line %u of '%s': not a thread pool setting."
+
+ER_THREADPOOL_SAVED_SETTINGS_CANNOT_READ
+  eng "Cannot read '%s' (errno: %d), which keeps the thread_pool_* settings saved for the thread pool that is not in use. Fix the problem, or move the file away; the next start then sorts the settings by their names."
+
+ER_THREADPOOL_SAVED_SETTINGS_CANNOT_WRITE
+  eng "Cannot write '%s' (errno: %d), which keeps the thread_pool_* settings saved for the thread pool that is not in use. Fix the problem: the server writes this file when it starts with another thread pool than the last time."
+
+ER_THREADPOOL_SAVED_SETTINGS_PERSIST_NOT_WRITTEN
+  eng "Cannot write mysqld-auto.cnf after moving saved thread_pool_* settings to '%s'. Fix the problem; the next start finishes the move."
+
+ER_THREADPOOL_SAVED_SETTINGS_FINISHED
+  eng "Finished moving saved thread_pool_* settings that an earlier start did not finish: removed %u setting(s) kept in '%s' from mysqld-auto.cnf and restored %u setting(s) from it."
+
+ER_THREADPOOL_SAVED_SETTINGS_FIRST_START
+  eng "'%s' does not exist yet. Of the %u saved thread_pool_* setting(s), %u are taken for settings of the built-in thread pool and %u for settings of the thread_pool plugin, by their names."
+
 #
 # End of Percona Server 9.7 error log messages
 #

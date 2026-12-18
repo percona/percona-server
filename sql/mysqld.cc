@@ -9731,6 +9731,12 @@ int mysqld_main(int argc, char **argv)
     flush_error_log_messages();
     return MYSQLD_ABORT_EXIT;
   }
+#ifdef HAVE_POOL_OF_THREADS
+  if (threadpool_saved_settings_load(argc, argv)) {
+    flush_error_log_messages();
+    return MYSQLD_ABORT_EXIT;
+  }
+#endif
 
   remaining_argc = argc;
   remaining_argv = argv;
@@ -10628,6 +10634,12 @@ int mysqld_main(int argc, char **argv)
     flush_error_log_messages();
     unireg_abort(MYSQLD_ABORT_EXIT);
   }
+#ifdef HAVE_POOL_OF_THREADS
+  if (threadpool_saved_settings_store()) {
+    flush_error_log_messages();
+    unireg_abort(MYSQLD_ABORT_EXIT);
+  }
+#endif
 
   /*
     Invoke the bootstrap thread, if required.

@@ -1,0 +1,153 @@
+# Percona Server: settings saved with SET PERSIST or SET PERSIST_ONLY belong
+# to the thread pool that was in use when they were saved. When the server
+# starts with the built-in thread pool after a start without it, or the other
+# way round, it moves them from mysqld-auto.cnf to mysqld-auto-thread-pool.cnf,
+# and moves back the settings saved for the thread pool that is now in use,
+# also with --persisted-globals-load=OFF.
+
+--source include/have_thread_pool.inc
+
+CALL mtr.add_suppression("Plugin 'thread_pool' cannot be used with the built-in thread pool");
+CALL mtr.add_suppression("Duplicate variable name 'thread_pool_");
+CALL mtr.add_suppression("Plugin 'thread_pool' has conflicting system variables");
+CALL mtr.add_suppression("Plugin 'thread_pool' registration as a DAEMON failed");
+CALL mtr.add_suppression("Currently unknown variable 'thread_pool_");
+CALL mtr.add_suppression("unknown variable 'loose_thread_pool_");
+
+--let $MYSQLD_DATADIR = `SELECT @@datadir`
+--let $saved_file = $MYSQLD_DATADIR/mysqld-auto-thread-pool.cnf
+--let $assert_file = $MYSQLTEST_VARDIR/log/mysqld.1.err
+--let $time_regex = /# saved [0-9-]+ [0-9:.]+ UTC by /# saved <time> UTC by /
+
+--echo # 1. The plugin is in use: the file records that the built-in thread
+--echo #    pool is not in use
+--file_exists $saved_file
+--cat_file $saved_file
+
+--echo # 2. Save settings for the built-in thread pool
+--let $restart_parameters = restart: --thread-handling=pool-of-threads
+--source include/restart_mysqld.inc
+SET PERSIST thread_pool_stall_limit = 100;
+SET PERSIST_ONLY thread_pool_size = 5;
+--cat_file $saved_file
+
+--echo # 3. Start with the plugin: the built-in settings are set aside
+--let $restart_parameters = restart:
+--source include/restart_mysqld.inc
+--let $assert_text = The settings of the built-in thread pool are set aside
+--let $assert_select = The built-in thread pool is not in use now. Moved 2 saved thread_pool_. setting.s. from mysqld-auto.cnf to .*mysqld-auto-thread-pool.cnf' and restored 0
+--let $assert_count = 1
+--source include/assert_grep.inc
+
+SELECT @@global.thread_pool_size <> 5 AS plugin_size,
+       @@global.thread_pool_stall_limit;
+SELECT VARIABLE_NAME FROM performance_schema.persisted_variables
+  WHERE VARIABLE_NAME LIKE 'thread\_pool\_%' ORDER BY VARIABLE_NAME;
+SET PERSIST thread_pool_max_unused_threads = 8;
+SET PERSIST_ONLY thread_pool_size = 6;
+--replace_regex $time_regex
+--cat_file $saved_file
+
+--echo # 4. Start with the built-in thread pool: its settings come back, with
+--echo #    who saved them
+--let $restart_parameters = restart: --thread-handling=pool-of-threads
+--source include/restart_mysqld.inc
+--let $assert_text = The settings of the built-in thread pool come back
+--let $assert_select = The built-in thread pool is in use now. Moved 2 saved thread_pool_. setting.s. from mysqld-auto.cnf to .*mysqld-auto-thread-pool.cnf' and restored 2
+--let $assert_count = 1
+--source include/assert_grep.inc
+
+SELECT @@global.thread_pool_size, @@global.thread_pool_stall_limit;
+SELECT VARIABLE_NAME, VARIABLE_VALUE FROM performance_schema.persisted_variables
+  WHERE VARIABLE_NAME LIKE 'thread\_pool\_%' ORDER BY VARIABLE_NAME;
+SELECT VARIABLE_NAME, VARIABLE_SOURCE, SET_USER, SET_HOST,
+       SET_TIME < NOW() - INTERVAL 1 SECOND AS saved_before_restart
+  FROM performance_schema.variables_info
+  WHERE VARIABLE_NAME IN ('thread_pool_size', 'thread_pool_stall_limit')
+  ORDER BY VARIABLE_NAME;
+--replace_regex $time_regex
+--cat_file $saved_file
+
+--echo # 5. Start with no thread pool at all: the built-in settings are set
+--echo #    aside, the plugin settings are back in mysqld-auto.cnf
+--let $restart_parameters = restart: --thread_pool=OFF
+--source include/restart_mysqld.inc
+--let $assert_text = The settings of the built-in thread pool are set aside again
+--let $assert_select = The built-in thread pool is not in use now. Moved 2 saved thread_pool_. setting.s. from mysqld-auto.cnf to .*mysqld-auto-thread-pool.cnf' and restored 2
+--let $assert_count = 1
+--source include/assert_grep.inc
+SELECT COUNT(*) AS thread_pool_variables FROM performance_schema.global_variables
+  WHERE VARIABLE_NAME LIKE 'thread\_pool\_%';
+--replace_regex $time_regex
+--cat_file $saved_file
+
+--echo # 6. Start with the built-in thread pool again
+--let $restart_parameters = restart: --thread-handling=pool-of-threads
+--source include/restart_mysqld.inc
+SELECT @@global.thread_pool_size, @@global.thread_pool_stall_limit;
+
+--echo # 7. RESET PERSIST also forgets the settings kept for the plugin
+RESET PERSIST thread_pool_stall_limit;
+RESET PERSIST thread_pool_size;
+--echo # Only with the privileges RESET PERSIST needs: thread_pool_size kept
+--echo # for the plugin needs PERSIST_RO_VARIABLES_ADMIN. The refused statement
+--echo # changes nothing, also not in mysqld-auto.cnf.
+SET PERSIST thread_pool_stall_limit = 100;
+CREATE USER tp_user;
+GRANT SYSTEM_VARIABLES_ADMIN ON *.* TO tp_user;
+--connect (tp_con, localhost, tp_user,,)
+--error ER_SPECIFIC_ACCESS_DENIED_ERROR,ER_PERSIST_ONLY_ACCESS_DENIED_ERROR
+RESET PERSIST;
+--disconnect tp_con
+--connection default
+DROP USER tp_user;
+SELECT VARIABLE_NAME, VARIABLE_VALUE FROM performance_schema.persisted_variables
+  WHERE VARIABLE_NAME LIKE 'thread\_pool\_%' ORDER BY VARIABLE_NAME;
+--replace_regex $time_regex
+--cat_file $saved_file
+RESET PERSIST;
+--replace_regex $time_regex
+--cat_file $saved_file
+--let $restart_parameters = restart:
+--source include/restart_mysqld.inc
+--let $assert_text = Nothing comes back for the plugin
+--let $assert_select = The built-in thread pool is not in use now. Moved 0 saved thread_pool_. setting.s. from mysqld-auto.cnf to .*mysqld-auto-thread-pool.cnf' and restored 0
+--let $assert_count = 1
+--source include/assert_grep.inc
+SELECT @@global.thread_pool_stall_limit;
+SELECT COUNT(*) AS saved_thread_pool_settings
+  FROM performance_schema.persisted_variables
+  WHERE VARIABLE_NAME LIKE 'thread\_pool\_%';
+
+--echo # 8. With --persisted-globals-load=OFF the settings are moved too, so a
+--echo #    setting saved in that run stays with the thread pool it was saved for
+--let $restart_parameters = restart: --thread-handling=pool-of-threads
+--source include/restart_mysqld.inc
+SET PERSIST thread_pool_stall_limit = 100;
+--let $restart_parameters = restart: --persisted-globals-load=OFF
+--source include/restart_mysqld.inc
+--echo # The plugin's own setting: 7 units of 10 ms
+SET PERSIST thread_pool_stall_limit = 7;
+--let $restart_parameters = restart: --thread-handling=pool-of-threads
+--source include/restart_mysqld.inc
+SELECT @@global.thread_pool_stall_limit;
+--replace_regex $time_regex
+--cat_file $saved_file
+--let $restart_parameters = restart:
+--source include/restart_mysqld.inc
+SELECT @@global.thread_pool_stall_limit;
+RESET PERSIST;
+
+--echo # 9. With --persisted-globals-load=OFF a saved thread_handling is not
+--echo #    applied, so it does not decide which thread pool is in use
+SET PERSIST_ONLY thread_handling = 'pool-of-threads';
+--let $restart_parameters = restart: --persisted-globals-load=OFF
+--source include/restart_mysqld.inc
+SELECT @@global.thread_handling;
+--cat_file $saved_file
+RESET PERSIST;
+
+--echo # Clean up
+--remove_file $saved_file
+--let $restart_parameters = restart:
+--source include/restart_mysqld.inc

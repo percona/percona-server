@@ -4130,6 +4130,10 @@ static const char *thread_handling_names[] = {"one-thread-per-connection",
 #define DEFAULT_THREAD_HANDLING 0
 #endif
 
+TYPELIB thread_handling_typelib = {array_elements(thread_handling_names) - 1,
+                                   "", thread_handling_names, nullptr};
+const unsigned long thread_handling_default = DEFAULT_THREAD_HANDLING;
+
 static Sys_var_enum Sys_thread_handling(
     "thread_handling",
     "Define threads usage for handling queries, one of "

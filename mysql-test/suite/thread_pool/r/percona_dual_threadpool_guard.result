@@ -1,0 +1,41 @@
+CALL mtr.add_suppression("Ignoring option 'thread_pool_oversubscribe': the built-in thread pool is not enabled");
+CALL mtr.add_suppression("Plugin 'thread_pool' cannot be used with the built-in thread pool");
+CALL mtr.add_suppression("Duplicate variable name 'thread_pool_");
+CALL mtr.add_suppression("Plugin 'thread_pool' has conflicting system variables");
+CALL mtr.add_suppression("Plugin 'thread_pool' registration as a DAEMON failed");
+CALL mtr.add_suppression("Couldn't load plugin named 'thread_pool' with soname");
+# The plugin owns the thread_pool_* names
+# restart: --thread_pool_size=4 --thread_pool_oversubscribe=5
+SELECT PLUGIN_NAME, PLUGIN_STATUS FROM information_schema.plugins
+WHERE PLUGIN_NAME = 'thread_pool';
+PLUGIN_NAME	PLUGIN_STATUS
+thread_pool	ACTIVE
+SELECT @@global.thread_pool_size, @@global.thread_pool_stall_limit;
+@@global.thread_pool_size	@@global.thread_pool_stall_limit
+4	6
+SELECT @@global.thread_pool_oversubscribe;
+ERROR HY000: Unknown system variable 'thread_pool_oversubscribe'
+include/assert_grep.inc [The option of the built-in thread pool is ignored]
+# Both thread pools: the plugin is refused
+# restart: --thread-handling=pool-of-threads --thread_pool_size=4 --thread_pool_oversubscribe=5
+include/assert_grep.inc [The plugin is refused]
+SELECT PLUGIN_NAME, PLUGIN_STATUS FROM information_schema.plugins
+WHERE PLUGIN_NAME = 'thread_pool';
+PLUGIN_NAME	PLUGIN_STATUS
+thread_pool	DISABLED
+SELECT @@global.thread_handling, @@global.thread_pool_size,
+@@global.thread_pool_oversubscribe;
+@@global.thread_handling	@@global.thread_pool_size	@@global.thread_pool_oversubscribe
+pool-of-threads	4	5
+# Restart with the plugin only
+# restart:
+SELECT PLUGIN_NAME, PLUGIN_STATUS FROM information_schema.plugins
+WHERE PLUGIN_NAME = 'thread_pool';
+PLUGIN_NAME	PLUGIN_STATUS
+thread_pool	ACTIVE
+# --help and --validate-config with the plugin: no conflict, and help
+# lists the options of the plugin
+Pattern "Duplicate variable name|conflicting system variables" not found
+Pattern "--thread-pool-algorithm=" found
+Pattern "--thread-pool-oversubscribe" not found
+Pattern "Duplicate variable name|conflicting system variables" not found

@@ -1,0 +1,73 @@
+# Percona Server: the thread_pool plugin and the built-in thread pool
+# (--thread-handling=pool-of-threads) have system variables with the same
+# names. They are never registered together:
+# - without the built-in thread pool the names belong to the plugin, and the
+#   options of the built-in thread pool are ignored with a warning;
+# - with the built-in thread pool the plugin is refused and the server starts
+#   with the built-in thread pool.
+
+--source include/have_thread_pool.inc
+
+CALL mtr.add_suppression("Ignoring option 'thread_pool_oversubscribe': the built-in thread pool is not enabled");
+CALL mtr.add_suppression("Plugin 'thread_pool' cannot be used with the built-in thread pool");
+CALL mtr.add_suppression("Duplicate variable name 'thread_pool_");
+CALL mtr.add_suppression("Plugin 'thread_pool' has conflicting system variables");
+CALL mtr.add_suppression("Plugin 'thread_pool' registration as a DAEMON failed");
+CALL mtr.add_suppression("Couldn't load plugin named 'thread_pool' with soname");
+
+--let $assert_file = $MYSQLTEST_VARDIR/log/mysqld.1.err
+
+--echo # The plugin owns the thread_pool_* names
+--let $restart_parameters = restart: --thread_pool_size=4 --thread_pool_oversubscribe=5
+--source include/restart_mysqld.inc
+
+SELECT PLUGIN_NAME, PLUGIN_STATUS FROM information_schema.plugins
+  WHERE PLUGIN_NAME = 'thread_pool';
+SELECT @@global.thread_pool_size, @@global.thread_pool_stall_limit;
+--error ER_UNKNOWN_SYSTEM_VARIABLE
+SELECT @@global.thread_pool_oversubscribe;
+
+--let $assert_text = The option of the built-in thread pool is ignored
+--let $assert_select = Ignoring option 'thread_pool_oversubscribe': the built-in thread pool is not enabled
+--let $assert_count = 1
+--source include/assert_grep.inc
+
+--echo # Both thread pools: the plugin is refused
+--let $restart_parameters = restart: --thread-handling=pool-of-threads --thread_pool_size=4 --thread_pool_oversubscribe=5
+--source include/restart_mysqld.inc
+
+--let $assert_text = The plugin is refused
+--let $assert_select = Plugin 'thread_pool' cannot be used with the built-in thread pool .--thread-handling=pool-of-threads.: both have the system variable 'thread_pool_
+--let $assert_count = 1
+--source include/assert_grep.inc
+
+SELECT PLUGIN_NAME, PLUGIN_STATUS FROM information_schema.plugins
+  WHERE PLUGIN_NAME = 'thread_pool';
+SELECT @@global.thread_handling, @@global.thread_pool_size,
+       @@global.thread_pool_oversubscribe;
+
+--echo # Restart with the plugin only
+--let $restart_parameters = restart:
+--source include/restart_mysqld.inc
+
+SELECT PLUGIN_NAME, PLUGIN_STATUS FROM information_schema.plugins
+  WHERE PLUGIN_NAME = 'thread_pool';
+
+--echo # --help and --validate-config with the plugin: no conflict, and help
+--echo # lists the options of the plugin
+--let $help_out = $MYSQL_TMP_DIR/tp_help.txt
+--exec $MYSQLD --no-defaults --plugin-dir=$THREADPOOL_PLUGIN_DIR --plugin-load-add=$THREADPOOL_PLUGIN --help --verbose > $help_out 2>&1
+--let SEARCH_FILE = $help_out
+--let SEARCH_PATTERN = Duplicate variable name|conflicting system variables
+--source include/search_pattern.inc
+--let SEARCH_PATTERN = --thread-pool-algorithm=
+--source include/search_pattern.inc
+--let SEARCH_PATTERN = --thread-pool-oversubscribe
+--source include/search_pattern.inc
+--remove_file $help_out
+--let $validate_log = $MYSQL_TMP_DIR/tp_validate.log
+--exec $MYSQLD --no-defaults --secure-file-priv="" --plugin-dir=$THREADPOOL_PLUGIN_DIR --plugin-load-add=$THREADPOOL_PLUGIN --validate-config --thread_pool_algorithm=1 > $validate_log 2>&1
+--let SEARCH_FILE = $validate_log
+--let SEARCH_PATTERN = Duplicate variable name|conflicting system variables
+--source include/search_pattern.inc
+--remove_file $validate_log

@@ -2038,6 +2038,9 @@ ulong opt_ssl_fips_mode = SSL_FIPS_MODE_OFF;
 
 static int mysql_init_variables();
 static int get_options(int *argc_ptr, char ***argv_ptr);
+#ifdef HAVE_POOL_OF_THREADS
+static int ignore_threadpool_options(int *argc_ptr, char ***argv_ptr);
+#endif
 static void add_terminator(vector<my_option> *options);
 extern "C" bool mysqld_get_one_option(int, const struct my_option *, char *);
 static void set_server_version(void);
@@ -9110,6 +9113,13 @@ static int init_server_components() {
   }
   if (tmp_str) my_free(tmp_str);
 
+#ifdef HAVE_POOL_OF_THREADS
+  /* Validate the configuration the way a real start reads it. */
+  if (opt_validate_config &&
+      ignore_threadpool_options(&remaining_argc, &remaining_argv))
+    unireg_abort(MYSQLD_ABORT_EXIT);
+#endif
+
   // Validate the configuration if --validate-config was specified.
   if (opt_validate_config && (remaining_argc > 1)) {
     const bool saved_getopt_skip_unknown = my_getopt_skip_unknown;
@@ -10498,6 +10508,10 @@ int mysqld_main(int argc, char **argv)
       mysql_rm_tmp_tables()) {
     abort = true;
   }
+
+#ifdef HAVE_POOL_OF_THREADS
+  if (ignore_threadpool_options(&remaining_argc, &remaining_argv)) abort = true;
+#endif
 
   /* we do want to exit if there are any other unknown options */
   if (remaining_argc > 1) {
@@ -13986,6 +14000,84 @@ static void *mysql_getopt_value(const char *keyname, size_t key_length,
   @todo
   - FIXME add EXIT_TOO_MANY_ARGUMENTS to "mysys_err.h" and return that code?
 */
+#ifdef HAVE_POOL_OF_THREADS
+static void add_threadpool_options(vector<my_option> *options) {
+  for (sys_var *var = threadpool_detached_sys_vars(); var != nullptr;
+       var = var->next)
+    var->register_option(options, sys_var::PARSE_NORMAL);
+  add_terminator(options);
+}
+
+/**
+  Called after the main option pass, when --thread-handling is known. If the
+  built-in thread pool is enabled, parses its options; otherwise removes its
+  system variables, so that their names are free for the thread_pool plugin.
+*/
+static int handle_threadpool_options(int *argc_ptr, char ***argv_ptr) {
+  /* Only a plugin that handles the connections sets this value. */
+  if (Connection_handler_manager::thread_handling ==
+      Connection_handler_manager::SCHEDULER_TYPES_COUNT) {
+    LogErr(ERROR_LEVEL, ER_THREADPOOL_THREAD_HANDLING_NOT_SETTABLE);
+    return EXIT_ARGUMENT_INVALID;
+  }
+
+  if (threadpool_detached_sys_vars() == nullptr) return 0;
+
+  if (!threadpool_enabled()) {
+    threadpool_unregister_sys_vars();
+    return 0;
+  }
+
+  vector<my_option> options;
+  add_threadpool_options(&options);
+  my_getopt_skip_unknown = true;
+  const int ho_error =
+      handle_options(argc_ptr, argv_ptr, &options[0], mysqld_get_one_option);
+  if (ho_error) return ho_error;
+
+  /* --help lists the options of the main pass: add the thread pool ones. */
+  if (is_help_or_validate_option()) {
+    all_options.pop_back();
+    options.pop_back();
+    all_options.insert(all_options.end(), options.begin(), options.end());
+    add_terminator(&all_options);
+  }
+
+  /* Add back the program name handle_options removes */
+  (*argc_ptr)++;
+  (*argv_ptr)--;
+  return 0;
+}
+
+static bool ignore_threadpool_option(int, const struct my_option *opt, char *) {
+  LogErr(WARNING_LEVEL, ER_THREADPOOL_OPTION_IGNORED, opt->name);
+  return false;
+}
+
+/**
+  Called when all plugins have read their options. Options of the built-in
+  thread pool that are left while it is not enabled are ignored with a
+  warning, so that such a configuration still starts.
+*/
+static int ignore_threadpool_options(int *argc_ptr, char ***argv_ptr) {
+  if (threadpool_detached_sys_vars() == nullptr || threadpool_enabled() ||
+      *argc_ptr <= 1)
+    return 0;
+
+  vector<my_option> options;
+  add_threadpool_options(&options);
+  my_getopt_skip_unknown = true;
+  const int ho_error =
+      handle_options(argc_ptr, argv_ptr, &options[0], ignore_threadpool_option);
+  if (ho_error) return ho_error;
+
+  /* Add back the program name handle_options removes */
+  (*argc_ptr)++;
+  (*argv_ptr)--;
+  return 0;
+}
+#endif /* HAVE_POOL_OF_THREADS */
+
 static int get_options(int *argc_ptr, char ***argv_ptr) {
   int ho_error;
 
@@ -13997,6 +14089,13 @@ static int get_options(int *argc_ptr, char ***argv_ptr) {
        opt < my_long_options + array_elements(my_long_options) - 1; opt++) {
     all_options.push_back(*opt);
   }
+#ifdef HAVE_POOL_OF_THREADS
+  /*
+    The thread pool options are parsed after this pass, and only when the
+    thread pool is enabled: see handle_threadpool_options().
+  */
+  threadpool_detach_sys_vars();
+#endif
   sys_var_add_options(&all_options, sys_var::PARSE_NORMAL);
   add_terminator(&all_options);
 
@@ -14053,6 +14152,11 @@ static int get_options(int *argc_ptr, char ***argv_ptr) {
   /* Add back the program name handle_options removes */
   (*argc_ptr)++;
   (*argv_ptr)--;
+
+#ifdef HAVE_POOL_OF_THREADS
+  if ((ho_error = handle_threadpool_options(argc_ptr, argv_ptr)))
+    return ho_error;
+#endif
 
   /*
     Options have been parsed. Now some of them need additional special

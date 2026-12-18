@@ -54,6 +54,23 @@ extern int threadpool_add_connection(THD *thd, bool &logged_in);
   threadpool_unix.cc or threadpool_win.cc
 */
 extern bool tp_init();
+
+/*
+  The system variables of the built-in thread pool exist only when it is
+  enabled (--thread-handling=pool-of-threads); see sys_vars.cc.
+*/
+class sys_var;
+/** Moves the thread pool variables out of the server's option list. */
+sys_var *threadpool_detach_sys_vars();
+/** The thread pool variables, or nullptr if they were not detached. */
+sys_var *threadpool_detached_sys_vars();
+/** True if --thread-handling=pool-of-threads. */
+bool threadpool_enabled();
+/** Removes the thread pool variables from the system variables. */
+void threadpool_unregister_sys_vars();
+/** Explains a plugin's variable name conflict with the thread pool. */
+void threadpool_report_conflicting_plugin(const char *plugin_name,
+                                          const sys_var *plugin_vars);
 extern void tp_wait_begin(THD *, int);
 extern void tp_wait_end(THD *);
 extern void tp_post_kill_notification(THD *thd) noexcept;

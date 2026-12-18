@@ -1,0 +1,57 @@
+--echo #
+--echo # PS-12271: SHOW CREATE VIEW on a view that calls a UDF whose init
+--echo #           function sets the character set of its result from a
+--echo #           constant argument
+--echo #
+
+--replace_result $TESTUDFEXTENSIONSERVICES TESTUDFEXTENSIONSERVICES
+eval INSTALL PLUGIN test_udf_extension_services SONAME '$TESTUDFEXTENSIONSERVICES';
+
+--echo # The init function must run and get the value of the constant
+--echo # argument for COLLATE to accept the result.
+CREATE VIEW v1 AS
+  SELECT test_result_charset_with_value('x', 'utf8mb4')
+         COLLATE utf8mb4_0900_ai_ci AS c;
+CREATE VIEW v2 AS
+  SELECT test_result_charset_with_value('x', 'latin1')
+         COLLATE latin1_swedish_ci AS c;
+CREATE VIEW v3 AS
+  SELECT CHARSET(test_result_charset_with_value('x', 'cp1251')) AS c;
+--echo # A constant argument that is not a literal.
+CREATE VIEW v4 AS
+  SELECT test_result_charset_with_value('x', CONCAT('utf8', 'mb4'))
+         COLLATE utf8mb4_0900_ai_ci AS c;
+--echo # Constant arguments with functions that inherit Item_bool_func2 but
+--echo # do not compare with Arg_comparator::compare(). They are evaluated.
+CREATE VIEW v5 AS
+  SELECT test_result_charset_with_value('x',
+           IF('a' LIKE 'a', 'utf8mb4', 'latin1'))
+         COLLATE utf8mb4_0900_ai_ci AS c;
+CREATE VIEW v6 AS
+  SELECT test_result_charset_with_value('x',
+           IF(STRCMP('a', 'b'), 'latin1', 'utf8mb4'))
+         COLLATE latin1_swedish_ci AS c;
+CREATE VIEW v7 AS
+  SELECT test_result_charset_with_value('x',
+           IF(MBRContains(ST_GeomFromText('POINT(1 1)'),
+                          ST_GeomFromText('POINT(1 1)')), 'utf8mb4', 'latin1'))
+         COLLATE utf8mb4_0900_ai_ci AS c;
+
+SELECT * FROM v1;
+SELECT * FROM v2;
+SELECT * FROM v3;
+SELECT * FROM v4;
+SELECT * FROM v5;
+SELECT * FROM v6;
+SELECT * FROM v7;
+
+SHOW CREATE VIEW v1;
+SHOW CREATE VIEW v2;
+SHOW CREATE VIEW v3;
+SHOW CREATE VIEW v4;
+SHOW CREATE VIEW v5;
+SHOW CREATE VIEW v6;
+SHOW CREATE VIEW v7;
+
+DROP VIEW v1, v2, v3, v4, v5, v6, v7;
+UNINSTALL PLUGIN test_udf_extension_services;

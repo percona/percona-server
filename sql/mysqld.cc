@@ -2400,8 +2400,9 @@ class Set_kill_conn : public Do_THD_Impl {
     } else {
       killing_thd->killed = THD::KILL_CONNECTION;
 
-      MYSQL_CALLBACK(killing_thd->scheduler, post_kill_notification,
-                     (killing_thd));
+      MYSQL_CALLBACK(
+          Connection_handler_manager::event_functions_for(killing_thd),
+          post_kill_notification, (killing_thd));
     }
 
     if (killing_thd->is_killable && killing_thd->kill_immunizer == nullptr) {

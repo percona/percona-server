@@ -680,7 +680,8 @@ void thd_wait_begin(MYSQL_THD thd, int wait_type) {
     thd = current_thd;
     if (!unlikely(thd)) return;
   }
-  MYSQL_CALLBACK(thd->scheduler, thd_wait_begin, (thd, wait_type));
+  MYSQL_CALLBACK(Connection_handler_manager::event_functions_for(thd),
+                 thd_wait_begin, (thd, wait_type));
 }
 
 /**
@@ -701,7 +702,8 @@ void thd_wait_end(MYSQL_THD thd) {
     thd = current_thd;
     if (!unlikely(thd)) return;
   }
-  MYSQL_CALLBACK(thd->scheduler, thd_wait_end, (thd));
+  MYSQL_CALLBACK(Connection_handler_manager::event_functions_for(thd),
+                 thd_wait_end, (thd));
 }
 
 //////////////////////////////////////////////////////////

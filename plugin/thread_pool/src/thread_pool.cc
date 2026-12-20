@@ -2010,7 +2010,7 @@ static inline bool query_worker_thread_loop(tp_group_t *my_tp_group,
       std::uint32_t txnlim =
           configured_max_transactions_limit_per_group(my_tp_group);
       if (txnlim != 0 && my_tp_group->query_threads_count > txnlim) return true;
-      handle_worker_thread_sleep(my_tp_group, my_thread_data);
+      if (handle_worker_thread_sleep(my_tp_group, my_thread_data)) return true;
     }
   }
   return false;

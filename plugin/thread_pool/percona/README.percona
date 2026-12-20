@@ -5,6 +5,15 @@ plugin/thread_pool and its test suites (mysql-test/suite/thread_pool,
 thread_pool_noload, thread_pool_rpl) come from Oracle's MySQL. Keep them as
 Oracle ships them, so that every upstream refresh merges them cleanly.
 
+Percona's changes to Oracle's plugin code (keep the list short; report each
+one to Oracle and drop it once Oracle's release has the fix):
+
+- query_worker_thread_loop(): with dedicated listeners, a worker that is not
+  needed as a reserve thread ends, as in the other algorithms. Oracle's code
+  ignored the result of handle_worker_thread_sleep(), so the worker looped
+  while holding LOCK_group and the group stopped serving queries
+  (test thread_pool.percona_thread_pool_reserve_exit).
+
 What Percona Server does around the plugin, in Percona's own code:
 
 - The built-in thread pool (--thread-handling=pool-of-threads) and the plugin
@@ -44,7 +53,8 @@ Upstream refresh
 
 1. Merge Oracle's release as usual.
 2. For conflicts in plugin/thread_pool and in the three suites, take Oracle's
-   version.
+   version, then reapply each Percona change listed above that Oracle's
+   release does not fix yet.
 3. For each thread_pool test in collections/disabled.def, compare Oracle's
    new version with the old one and apply the change to its
    percona_thread_pool_* copy.

@@ -1,0 +1,48 @@
+SELECT @@global.thread_pool_size, @@global.thread_pool_dedicated_listeners,
+@@global.thread_pool_max_unused_threads;
+@@global.thread_pool_size	@@global.thread_pool_dedicated_listeners	@@global.thread_pool_max_unused_threads
+1	1	1
+# Round 1: 12 connections wait in SLEEP() together
+SELECT SLEEP(0.5);
+SELECT SLEEP(0.5);
+SELECT SLEEP(0.5);
+SELECT SLEEP(0.5);
+SELECT SLEEP(0.5);
+SELECT SLEEP(0.5);
+SELECT SLEEP(0.5);
+SELECT SLEEP(0.5);
+SELECT SLEEP(0.5);
+SELECT SLEEP(0.5);
+SELECT SLEEP(0.5);
+SELECT SLEEP(0.5);
+SELECT RESERVE_THREADS < @@global.thread_pool_max_unused_threads
+AS reserve_threads_within_limit
+FROM performance_schema.tp_thread_group_state;
+reserve_threads_within_limit
+1
+1
+SELECT 1 AS new_connection_served;
+new_connection_served
+1
+# Round 2: 12 connections wait in SLEEP() together
+SELECT SLEEP(0.5);
+SELECT SLEEP(0.5);
+SELECT SLEEP(0.5);
+SELECT SLEEP(0.5);
+SELECT SLEEP(0.5);
+SELECT SLEEP(0.5);
+SELECT SLEEP(0.5);
+SELECT SLEEP(0.5);
+SELECT SLEEP(0.5);
+SELECT SLEEP(0.5);
+SELECT SLEEP(0.5);
+SELECT SLEEP(0.5);
+SELECT RESERVE_THREADS < @@global.thread_pool_max_unused_threads
+AS reserve_threads_within_limit
+FROM performance_schema.tp_thread_group_state;
+reserve_threads_within_limit
+1
+1
+SELECT 1 AS new_connection_served;
+new_connection_served
+1

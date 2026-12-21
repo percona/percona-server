@@ -17,7 +17,7 @@ FROM t ORDER BY d LIMIT 2;
 id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
 1	SIMPLE	t	NULL	vector_ann	vk	vk	0	const	#	#	NULL
 Warnings:
-Note	1003	/* select#1 */ select `test`.`t`.`id` AS `id`,distance(`test`.`t`.`v`,to_vector('[0,0,0,0]'),'EUCLIDEAN') AS `d` from `test`.`t` order by `d` limit 2
+Note	1003	/* select#1 */ select `test`.`t`.`id` AS `id`,vector_distance(`test`.`t`.`v`,to_vector('[0,0,0,0]'),'EUCLIDEAN') AS `d` from `test`.`t` order by `d` limit 2
 SELECT id, DISTANCE(v, STRING_TO_VECTOR('[0,0,0,0]'), 'EUCLIDEAN') AS d
 FROM t ORDER BY d LIMIT 2;
 id	d
@@ -30,14 +30,14 @@ ORDER BY d LIMIT 2;
 id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
 1	SIMPLE	t	NULL	vector_ann	vk	vk	0	const	#	#	Using where
 Warnings:
-Note	1003	/* select#1 */ select `test`.`t`.`id` AS `id`,distance(`test`.`t`.`v`,to_vector('[0,0,0,0]'),'EUCLIDEAN') AS `d` from `test`.`t` where (distance(`test`.`t`.`v`,<cache>(to_vector('[9,0,0,0]')),'EUCLIDEAN') > 0) order by `d` limit 2
+Note	1003	/* select#1 */ select `test`.`t`.`id` AS `id`,vector_distance(`test`.`t`.`v`,to_vector('[0,0,0,0]'),'EUCLIDEAN') AS `d` from `test`.`t` where (vector_distance(`test`.`t`.`v`,<cache>(to_vector('[9,0,0,0]')),'EUCLIDEAN') > 0) order by `d` limit 2
 # And by position.
 EXPLAIN SELECT id, DISTANCE(v, STRING_TO_VECTOR('[0,0,0,0]'), 'EUCLIDEAN') AS d
 FROM t ORDER BY 2 LIMIT 2;
 id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
 1	SIMPLE	t	NULL	vector_ann	vk	vk	0	const	#	#	NULL
 Warnings:
-Note	1003	/* select#1 */ select `test`.`t`.`id` AS `id`,distance(`test`.`t`.`v`,to_vector('[0,0,0,0]'),'EUCLIDEAN') AS `d` from `test`.`t` order by distance(`test`.`t`.`v`,to_vector('[0,0,0,0]'),'EUCLIDEAN') limit 2
+Note	1003	/* select#1 */ select `test`.`t`.`id` AS `id`,vector_distance(`test`.`t`.`v`,to_vector('[0,0,0,0]'),'EUCLIDEAN') AS `d` from `test`.`t` order by vector_distance(`test`.`t`.`v`,to_vector('[0,0,0,0]'),'EUCLIDEAN') limit 2
 # Through a view: the ORDER BY names the view's DISTANCE() column, and
 # the plan's own check must look through the view reference too.
 CREATE VIEW vw AS
@@ -47,7 +47,7 @@ EXPLAIN SELECT id FROM vw ORDER BY d LIMIT 2;
 id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
 1	SIMPLE	t	NULL	vector_ann	vk	vk	0	const	#	#	NULL
 Warnings:
-Note	1003	/* select#1 */ select `test`.`t`.`id` AS `id` from `test`.`t` order by distance(`test`.`t`.`v`,to_vector('[0,0,0,0]'),'EUCLIDEAN') limit 2
+Note	1003	/* select#1 */ select `test`.`t`.`id` AS `id` from `test`.`t` order by vector_distance(`test`.`t`.`v`,to_vector('[0,0,0,0]'),'EUCLIDEAN') limit 2
 SELECT id FROM vw ORDER BY d LIMIT 2;
 id
 1

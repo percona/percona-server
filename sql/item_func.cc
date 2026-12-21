@@ -4542,9 +4542,7 @@ void Item_func_vector_distance::print(const THD *thd, String *str,
 }
 
 bool Item_func_vector_distance::resolve_type(THD *thd) {
-  if (param_type_is_default(thd, 0, 2, MYSQL_TYPE_VECTOR)) {
-    return true;
-  }
+  if (param_type_is_default(thd, 0, 2, MYSQL_TYPE_VECTOR)) return true;
   if (m_metric == vector_constants::Metric::kHamming) {
     my_error(ER_NOT_SUPPORTED_YET, MYF(0), "the specified distance metric");
     return true;
@@ -4552,7 +4550,8 @@ bool Item_func_vector_distance::resolve_type(THD *thd) {
 
   for (uint i = 0; i < 2; ++i) {
     if (!(args[i]->data_type() == MYSQL_TYPE_VECTOR ||
-          (args[i]->result_type() == STRING_RESULT &&
+          args[i]->data_type() == MYSQL_TYPE_NULL ||
+          (is_string_type(args[i]->data_type()) &&
            args[i]->collation.collation == &my_charset_bin))) {
       my_error(ER_WRONG_ARGUMENTS, MYF(0), func_name());
       return true;
@@ -4572,66 +4571,56 @@ double Item_func_vector_distance::val_real() {
   assert(fixed);
   null_value = false;
 
-  String buff_a, buff_b;
-  String *a = args[0]->val_str(&buff_a);
-  if (a == nullptr || a->ptr() == nullptr) {
+  String *res1 = args[0]->val_str(&m_operand_buffers[0]);
+  if (res1 == nullptr || res1->ptr() == nullptr) {
     return error_real();
   }
 
-  uint32 a_dims = get_dimensions(a->length(), Field_vector::precision);
-  if (a_dims == UINT32_MAX) {
-    my_error(ER_TO_VECTOR_CONVERSION, MYF(0), a->length(), a->ptr());
+  String *res2 = args[1]->val_str(&m_operand_buffers[1]);
+  if (res2 == nullptr || res2->ptr() == nullptr) {
     return error_real();
   }
-  if (a_dims > Field_vector::max_dimensions) {
+
+  const uint32 dims1 = get_dimensions(res1->length(), Field_vector::precision);
+  if (dims1 == UINT32_MAX) {
+    my_error(ER_TO_VECTOR_CONVERSION, MYF(0), res1->length(), res1->ptr());
+    return error_real();
+  }
+  const uint32 dims2 = get_dimensions(res2->length(), Field_vector::precision);
+  if (dims2 == UINT32_MAX) {
+    my_error(ER_TO_VECTOR_CONVERSION, MYF(0), res2->length(), res2->ptr());
+    return error_real();
+  }
+  if (dims1 != dims2) {
+    my_error(ER_DIMENSION_UNSUPPORTED, MYF(0), func_name(), dims1, dims2);
+    return error_real();
+  }
+  if (dims1 > Field_vector::max_dimensions) {
     my_error(ER_WRONG_ARGUMENTS, MYF(0), func_name());
     return error_real();
   }
 
-  String *b = args[1]->val_str(&buff_b);
-  if (b == nullptr || b->ptr() == nullptr) {
-    return error_real();
-  }
-
-  uint32 b_dims = get_dimensions(b->length(), Field_vector::precision);
-  if (b_dims == UINT32_MAX) {
-    my_error(ER_TO_VECTOR_CONVERSION, MYF(0), b->length(), b->ptr());
-    return error_real();
-  }
-  if (b_dims > Field_vector::max_dimensions) {
-    my_error(ER_WRONG_ARGUMENTS, MYF(0), func_name());
-    return error_real();
-  }
-
-  if (a_dims != b_dims) {
-    my_error(ER_WRONG_ARGUMENTS, MYF(0), func_name());
-    return error_real();
-  }
+  const char *ptr1 = res1->ptr(), *ptr2 = res2->ptr();
 
   switch (m_metric) {
     case Metric::kEuclidean:
-      return check_float_overflow(std::sqrt(
-          vector_distance_euclidean_squared(a->ptr(), b->ptr(), a_dims)));
+      return check_float_overflow(
+          std::sqrt(vector_distance_euclidean_squared(ptr1, ptr2, dims1)));
     case Metric::kEuclideanSquared:
       return check_float_overflow(
-          vector_distance_euclidean_squared(a->ptr(), b->ptr(), a_dims));
+          vector_distance_euclidean_squared(ptr1, ptr2, dims1));
     case Metric::kCosine: {
-      const double dist = vector_distance_cosine(a->ptr(), b->ptr(), a_dims);
-      if (std::isinf(dist)) {
-        // +Inf sentinel from vector_distance_cosine: zero-vector(s) → undefined
-        // cosine → NULL
-        null_value = true;
+      const double distance = vector_distance_cosine(ptr1, ptr2, dims1);
+      if (std::isinf(distance)) {
+        null_value = true;  // The kernel's sentinel for an undefined zero norm.
         return 0.0;
       }
-      // NaN/Inf input elements propagated through → ER_DATA_OUT_OF_RANGE
-      return check_float_overflow(dist);
+      return check_float_overflow(distance);
     }
     case Metric::kDotProduct:
-      return check_float_overflow(
-          -vector_distance_dot(a->ptr(), b->ptr(), a_dims));
+      return check_float_overflow(-vector_distance_dot(ptr1, ptr2, dims1));
     case Metric::kManhattan:
-      return check_float_overflow(
-          vector_distance_manhattan(a->ptr(), b->ptr(), a_dims));
+      return check_float_overflow(vector_distance_manhattan(ptr1, ptr2, dims1));
     default:
       assert(false);
       return 0.0;

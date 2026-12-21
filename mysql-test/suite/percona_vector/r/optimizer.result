@@ -95,7 +95,7 @@ SELECT id FROM t2 WHERE flag=1 ORDER BY DISTANCE(v, TO_VECTOR('[0, 0]'), 'EUCLID
 id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
 1	SIMPLE	t2	NULL	vector_ann	v	v	0	const	X	10.00	Using where
 Warnings:
-Note	1003	/* select#1 */ select `test`.`t2`.`id` AS `id` from `test`.`t2` where (`test`.`t2`.`flag` = 1) order by distance(`test`.`t2`.`v`,to_vector('[0, 0]'),'EUCLIDEAN') limit 3
+Note	1003	/* select#1 */ select `test`.`t2`.`id` AS `id` from `test`.`t2` where (`test`.`t2`.`flag` = 1) order by vector_distance(`test`.`t2`.`v`,to_vector('[0, 0]'),'EUCLIDEAN') limit 3
 SELECT id FROM t2 WHERE flag=1 ORDER BY DISTANCE(v, TO_VECTOR('[0, 0]'), 'EUCLIDEAN') LIMIT 3;
 id
 2
@@ -104,7 +104,7 @@ id
 EXPLAIN FORMAT=TREE
 SELECT id FROM t2 WHERE flag=1 ORDER BY DISTANCE(v, TO_VECTOR('[0, 0]'), 'EUCLIDEAN') DESC;
 EXPLAIN
--> Sort: distance(t2.v,to_vector('[0, 0]'),'EUCLIDEAN') DESC  (cost=X rows=X)
+-> Sort: vector_distance(t2.v,to_vector('[0, 0]'),'EUCLIDEAN') DESC  (cost=X rows=X)
     -> Filter: (t2.flag = 1)  (cost=X rows=X)
         -> Table scan on t2  (cost=X rows=X)
 
@@ -115,7 +115,7 @@ ORDER BY
 DISTANCE(v, TO_VECTOR('[0, 0]'), 'EUCLIDEAN') DESC,
 DISTANCE(v, TO_VECTOR('[10, 10]'), 'EUCLIDEAN');
 EXPLAIN
--> Sort: distance(t2.v,to_vector('[0, 0]'),'EUCLIDEAN') DESC, distance(t2.v,to_vector('[10, 10]'),'EUCLIDEAN')  (cost=X rows=X)
+-> Sort: vector_distance(t2.v,to_vector('[0, 0]'),'EUCLIDEAN') DESC, vector_distance(t2.v,to_vector('[10, 10]'),'EUCLIDEAN')  (cost=X rows=X)
     -> Table scan on t2  (cost=X rows=X)
 
 EXPLAIN FORMAT=TRADITIONAL
@@ -127,7 +127,7 @@ DISTANCE(v, TO_VECTOR('[10, 10]'), 'EUCLIDEAN');
 id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
 1	SIMPLE	t2	NULL	ALL	NULL	NULL	NULL	NULL	X	100.00	Using filesort
 Warnings:
-Note	1003	/* select#1 */ select `test`.`t2`.`id` AS `id` from `test`.`t2` order by distance(`test`.`t2`.`v`,to_vector('[0, 0]'),'EUCLIDEAN') desc,distance(`test`.`t2`.`v`,to_vector('[10, 10]'),'EUCLIDEAN')
+Note	1003	/* select#1 */ select `test`.`t2`.`id` AS `id` from `test`.`t2` order by vector_distance(`test`.`t2`.`v`,to_vector('[0, 0]'),'EUCLIDEAN') desc,vector_distance(`test`.`t2`.`v`,to_vector('[10, 10]'),'EUCLIDEAN')
 SELECT id
 FROM t2
 ORDER BY
@@ -202,7 +202,7 @@ FROM t2 JOIN t3 USING (id)
 WHERE distance( t2.v, to_vector('[0, 0, 0]'), 'EUCLIDEAN' ) <= 2.5;
 EXPLAIN
 -> Nested loop inner join  (cost=X rows=X)
-    -> Filter: (distance(t2.v,<cache>(to_vector('[0, 0, 0]')),'EUCLIDEAN') <= 2.5)  (cost=X rows=X)
+    -> Filter: (vector_distance(t2.v,<cache>(to_vector('[0, 0, 0]')),'EUCLIDEAN') <= 2.5)  (cost=X rows=X)
         -> Table scan on t2  (cost=X rows=X)
     -> Single-row covering index lookup on t3 using PRIMARY (id = t2.id)  (cost=X rows=X)
 
@@ -221,7 +221,7 @@ FROM ( SELECT id, v FROM t2 WHERE id < 3 ) t2i JOIN t3 USING (id)
 WHERE distance( t2i.v, to_vector('[0, 0, 0]'), 'EUCLIDEAN' ) <= 2.5;
 EXPLAIN
 -> Nested loop inner join  (cost=X rows=X)
-    -> Filter: ((distance(t2.v,<cache>(to_vector('[0, 0, 0]')),'EUCLIDEAN') <= 2.5) and (t2.id < 3))  (cost=X rows=X)
+    -> Filter: ((vector_distance(t2.v,<cache>(to_vector('[0, 0, 0]')),'EUCLIDEAN') <= 2.5) and (t2.id < 3))  (cost=X rows=X)
         -> Index range scan on t2 using PRIMARY over (id < 3)  (cost=X rows=X)
     -> Single-row covering index lookup on t3 using PRIMARY (id = t2.id)  (cost=X rows=X)
 
@@ -237,7 +237,7 @@ FROM ( SELECT id, t2.v FROM t2 WHERE id < 3 ) t2i JOIN t3 USING (id)
 WHERE 2.5 >= distance( t2i.v, to_vector('[0, 0, 0]'), 'EUCLIDEAN' );
 EXPLAIN
 -> Nested loop inner join  (cost=X rows=X)
-    -> Filter: ((2.5 >= distance(t2.v,<cache>(to_vector('[0, 0, 0]')),'EUCLIDEAN')) and (t2.id < 3))  (cost=X rows=X)
+    -> Filter: ((2.5 >= vector_distance(t2.v,<cache>(to_vector('[0, 0, 0]')),'EUCLIDEAN')) and (t2.id < 3))  (cost=X rows=X)
         -> Index range scan on t2 using PRIMARY over (id < 3)  (cost=X rows=X)
     -> Single-row covering index lookup on t3 using PRIMARY (id = t2.id)  (cost=X rows=X)
 
@@ -297,7 +297,7 @@ EXPLAIN FORMAT=TREE SELECT id FROM t1 IGNORE INDEX (v)
 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[0, 0, 0]'), 'EUCLIDEAN') LIMIT 2;
 EXPLAIN
 -> Limit: 2 row(s)  (cost=X rows=X)
-    -> Sort: distance(t1.v,to_vector('[0, 0, 0]'),'EUCLIDEAN'), limit input to 2 row(s) per chunk  (cost=X rows=X)
+    -> Sort: vector_distance(t1.v,to_vector('[0, 0, 0]'),'EUCLIDEAN'), limit input to 2 row(s) per chunk  (cost=X rows=X)
         -> Table scan on t1  (cost=X rows=X)
 
 EXPLAIN FORMAT=TREE
@@ -305,7 +305,7 @@ SELECT id FROM t1 IGNORE INDEX FOR ORDER BY (v)
 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[0, 0, 0]'), 'EUCLIDEAN') LIMIT 2;
 EXPLAIN
 -> Limit: 2 row(s)  (cost=X rows=X)
-    -> Sort: distance(t1.v,to_vector('[0, 0, 0]'),'EUCLIDEAN'), limit input to 2 row(s) per chunk  (cost=X rows=X)
+    -> Sort: vector_distance(t1.v,to_vector('[0, 0, 0]'),'EUCLIDEAN'), limit input to 2 row(s) per chunk  (cost=X rows=X)
         -> Table scan on t1  (cost=X rows=X)
 
 EXPLAIN FORMAT=TREE
@@ -313,7 +313,7 @@ SELECT id FROM t1 USE INDEX (PRIMARY)
 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[0, 0, 0]'), 'EUCLIDEAN') LIMIT 2;
 EXPLAIN
 -> Limit: 2 row(s)  (cost=X rows=X)
-    -> Sort: distance(t1.v,to_vector('[0, 0, 0]'),'EUCLIDEAN'), limit input to 2 row(s) per chunk  (cost=X rows=X)
+    -> Sort: vector_distance(t1.v,to_vector('[0, 0, 0]'),'EUCLIDEAN'), limit input to 2 row(s) per chunk  (cost=X rows=X)
         -> Table scan on t1  (cost=X rows=X)
 
 EXPLAIN FORMAT=TREE
@@ -321,7 +321,7 @@ SELECT id FROM t1 USE INDEX FOR ORDER BY (PRIMARY)
 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[0, 0, 0]'), 'EUCLIDEAN') LIMIT 2;
 EXPLAIN
 -> Limit: 2 row(s)  (cost=X rows=X)
-    -> Sort: distance(t1.v,to_vector('[0, 0, 0]'),'EUCLIDEAN'), limit input to 2 row(s) per chunk  (cost=X rows=X)
+    -> Sort: vector_distance(t1.v,to_vector('[0, 0, 0]'),'EUCLIDEAN'), limit input to 2 row(s) per chunk  (cost=X rows=X)
         -> Table scan on t1  (cost=X rows=X)
 
 #
@@ -334,9 +334,9 @@ WHERE distance(t1.v, to_vector('[0, 0, 0]'), 'EUCLIDEAN') <= 2.5 AND
 distance(t2.v, to_vector('[0, 0, 0]'), 'EUCLIDEAN') <= 2.5;
 EXPLAIN
 -> Nested loop inner join  (cost=X rows=X)
-    -> Filter: (distance(t1.v,<cache>(to_vector('[0, 0, 0]')),'EUCLIDEAN') <= 2.5)  (cost=X rows=X)
+    -> Filter: (vector_distance(t1.v,<cache>(to_vector('[0, 0, 0]')),'EUCLIDEAN') <= 2.5)  (cost=X rows=X)
         -> Table scan on t1  (cost=X rows=X)
-    -> Filter: (distance(t2.v,<cache>(to_vector('[0, 0, 0]')),'EUCLIDEAN') <= 2.5)  (cost=X rows=X)
+    -> Filter: (vector_distance(t2.v,<cache>(to_vector('[0, 0, 0]')),'EUCLIDEAN') <= 2.5)  (cost=X rows=X)
         -> Single-row index lookup on t2 using PRIMARY (id = t1.id)  (cost=X rows=X)
 
 SELECT /*+ NO_INDEX(t1) */ *
@@ -354,10 +354,10 @@ WHERE distance(t1.v, to_vector('[0, 0, 0]'), 'EUCLIDEAN') <= 2.5 AND
 distance(t2.v, to_vector('[0, 0, 0]'), 'EUCLIDEAN') <= 2.5;
 EXPLAIN
 -> Inner hash join (t2.id = t1.id)  (cost=X rows=X)
-    -> Filter: (distance(t2.v,<cache>(to_vector('[0, 0, 0]')),'EUCLIDEAN') <= 2.5)  (cost=X rows=X)
+    -> Filter: (vector_distance(t2.v,<cache>(to_vector('[0, 0, 0]')),'EUCLIDEAN') <= 2.5)  (cost=X rows=X)
         -> Table scan on t2  (cost=X rows=X)
     -> Hash
-        -> Filter: (distance(t1.v,<cache>(to_vector('[0, 0, 0]')),'EUCLIDEAN') <= 2.5)  (cost=X rows=X)
+        -> Filter: (vector_distance(t1.v,<cache>(to_vector('[0, 0, 0]')),'EUCLIDEAN') <= 2.5)  (cost=X rows=X)
             -> Table scan on t1  (cost=X rows=X)
 
 SELECT /*+ NO_INDEX(t2) */ *
@@ -375,10 +375,10 @@ WHERE distance(t1.v, to_vector('[0, 0, 0]'), 'EUCLIDEAN') <= 2.5 AND
 distance(t2.v, to_vector('[0, 0, 0]'), 'EUCLIDEAN') <= 2.5;
 EXPLAIN
 -> Inner hash join (t2.id = t1.id)  (cost=X rows=X)
-    -> Filter: (distance(t2.v,<cache>(to_vector('[0, 0, 0]')),'EUCLIDEAN') <= 2.5)  (cost=X rows=X)
+    -> Filter: (vector_distance(t2.v,<cache>(to_vector('[0, 0, 0]')),'EUCLIDEAN') <= 2.5)  (cost=X rows=X)
         -> Table scan on t2  (cost=X rows=X)
     -> Hash
-        -> Filter: (distance(t1.v,<cache>(to_vector('[0, 0, 0]')),'EUCLIDEAN') <= 2.5)  (cost=X rows=X)
+        -> Filter: (vector_distance(t1.v,<cache>(to_vector('[0, 0, 0]')),'EUCLIDEAN') <= 2.5)  (cost=X rows=X)
             -> Table scan on t1  (cost=X rows=X)
 
 SELECT /*+ NO_INDEX(t1) NO_INDEX(t2) */ *
@@ -393,7 +393,7 @@ EXPLAIN FORMAT=TREE
 SELECT /*+ NO_INDEX(t1) */ id FROM t1 ORDER BY distance(v, to_vector('[0, 0, 0]'), 'EUCLIDEAN') LIMIT 2;
 EXPLAIN
 -> Limit: 2 row(s)  (cost=X rows=X)
-    -> Sort: distance(t1.v,to_vector('[0, 0, 0]'),'EUCLIDEAN'), limit input to 2 row(s) per chunk  (cost=X rows=X)
+    -> Sort: vector_distance(t1.v,to_vector('[0, 0, 0]'),'EUCLIDEAN'), limit input to 2 row(s) per chunk  (cost=X rows=X)
         -> Table scan on t1  (cost=X rows=X)
 
 SELECT /*+ NO_INDEX(t1) */ id FROM t1 ORDER BY distance(v, to_vector('[0, 0, 0]'), 'EUCLIDEAN') LIMIT 2;
@@ -405,7 +405,7 @@ SELECT /*+ INDEX(t1 PRIMARY) */ id FROM t1
 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[0, 0, 0]'), 'EUCLIDEAN') LIMIT 2;
 EXPLAIN
 -> Limit: 2 row(s)  (cost=X rows=X)
-    -> Sort: distance(t1.v,to_vector('[0, 0, 0]'),'EUCLIDEAN'), limit input to 2 row(s) per chunk  (cost=X rows=X)
+    -> Sort: vector_distance(t1.v,to_vector('[0, 0, 0]'),'EUCLIDEAN'), limit input to 2 row(s) per chunk  (cost=X rows=X)
         -> Table scan on t1  (cost=X rows=X)
 
 EXPLAIN FORMAT=TREE
@@ -413,7 +413,7 @@ SELECT /*+ ORDER_INDEX (t1 PRIMARY) */ id FROM t1
 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[0, 0, 0]'), 'EUCLIDEAN') LIMIT 2;
 EXPLAIN
 -> Limit: 2 row(s)  (cost=X rows=X)
-    -> Sort: distance(t1.v,to_vector('[0, 0, 0]'),'EUCLIDEAN'), limit input to 2 row(s) per chunk  (cost=X rows=X)
+    -> Sort: vector_distance(t1.v,to_vector('[0, 0, 0]'),'EUCLIDEAN'), limit input to 2 row(s) per chunk  (cost=X rows=X)
         -> Table scan on t1  (cost=X rows=X)
 
 EXPLAIN FORMAT=TREE
@@ -421,7 +421,7 @@ SELECT /*+ NO_ORDER_INDEX(t1) */ id FROM t1
 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[0, 0, 0]'), 'EUCLIDEAN') LIMIT 2;
 EXPLAIN
 -> Limit: 2 row(s)  (cost=X rows=X)
-    -> Sort: distance(t1.v,to_vector('[0, 0, 0]'),'EUCLIDEAN'), limit input to 2 row(s) per chunk  (cost=X rows=X)
+    -> Sort: vector_distance(t1.v,to_vector('[0, 0, 0]'),'EUCLIDEAN'), limit input to 2 row(s) per chunk  (cost=X rows=X)
         -> Table scan on t1  (cost=X rows=X)
 
 #
@@ -491,7 +491,7 @@ FROM t1 ORDER BY distance(v1, to_vector('[0, 0, 0]'), 'euclidean');
 id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
 1	SIMPLE	t1	NULL	ALL	v1	NULL	NULL	NULL	X	100.00	Using filesort
 Warnings:
-Note	1003	/* select#1 */ select `test`.`t1`.`id` AS `id`,from_vector(`test`.`t1`.`v1`) AS `vector_to_string( v1 )`,distance(`test`.`t1`.`v1`,to_vector('[0, 0, 0]'),'EUCLIDEAN') AS `distance( v1, to_vector('[0, 0, 0]'), 'euclidean')` from `test`.`t1` order by distance(`test`.`t1`.`v1`,to_vector('[0, 0, 0]'),'EUCLIDEAN')
+Note	1003	/* select#1 */ select `test`.`t1`.`id` AS `id`,from_vector(`test`.`t1`.`v1`) AS `vector_to_string( v1 )`,vector_distance(`test`.`t1`.`v1`,to_vector('[0, 0, 0]'),'EUCLIDEAN') AS `distance( v1, to_vector('[0, 0, 0]'), 'euclidean')` from `test`.`t1` order by vector_distance(`test`.`t1`.`v1`,to_vector('[0, 0, 0]'),'EUCLIDEAN')
 DROP TABLE t1;
 #
 # Determine which optimizer path sets up the vector access for each
@@ -544,7 +544,7 @@ SELECT id FROM t1 WHERE c > 0 ORDER BY DISTANCE(v, TO_VECTOR('[0, 0]'), 'EUCLIDE
 id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
 1	SIMPLE	t1	NULL	vector_ann	c_idx,v	v	0	const	X	100.00	Using where
 Warnings:
-Note	1003	/* select#1 */ select `test`.`t1`.`id` AS `id` from `test`.`t1` where (`test`.`t1`.`c` > 0) order by distance(`test`.`t1`.`v`,to_vector('[0, 0]'),'EUCLIDEAN') limit 3
+Note	1003	/* select#1 */ select `test`.`t1`.`id` AS `id` from `test`.`t1` where (`test`.`t1`.`c` > 0) order by vector_distance(`test`.`t1`.`v`,to_vector('[0, 0]'),'EUCLIDEAN') limit 3
 SELECT id FROM t1 WHERE c > 0 ORDER BY DISTANCE(v, TO_VECTOR('[0, 0]'), 'EUCLIDEAN') LIMIT 3;
 id
 1
@@ -569,7 +569,7 @@ SELECT id FROM t1 WHERE c >= 30 ORDER BY DISTANCE(v, TO_VECTOR('[0, 0]'), 'EUCLI
 id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
 1	SIMPLE	t1	NULL	vector_ann	c_idx,v	v	0	const	X	80.00	Using where
 Warnings:
-Note	1003	/* select#1 */ select `test`.`t1`.`id` AS `id` from `test`.`t1` where (`test`.`t1`.`c` >= 30) order by distance(`test`.`t1`.`v`,to_vector('[0, 0]'),'EUCLIDEAN') limit 2
+Note	1003	/* select#1 */ select `test`.`t1`.`id` AS `id` from `test`.`t1` where (`test`.`t1`.`c` >= 30) order by vector_distance(`test`.`t1`.`v`,to_vector('[0, 0]'),'EUCLIDEAN') limit 2
 SELECT id FROM t1 WHERE c >= 30 ORDER BY DISTANCE(v, TO_VECTOR('[0, 0]'), 'EUCLIDEAN') LIMIT 2;
 id
 3
@@ -615,7 +615,7 @@ id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered
 1	SIMPLE	t2	NULL	ALL	NULL	NULL	NULL	NULL	X	100.00	Using where; Using temporary; Using filesort
 1	SIMPLE	t1	NULL	eq_ref	u,v	u	4	test.t2.a	X	100.00	NULL
 Warnings:
-Note	1003	/* select#1 */ select `test`.`t1`.`id` AS `id` from `test`.`t2` join `test`.`t1` where (`test`.`t1`.`u` = `test`.`t2`.`a`) order by distance(`test`.`t1`.`v`,to_vector('[0, 0, 0]'),'EUCLIDEAN') limit 2
+Note	1003	/* select#1 */ select `test`.`t1`.`id` AS `id` from `test`.`t2` join `test`.`t1` where (`test`.`t1`.`u` = `test`.`t2`.`a`) order by vector_distance(`test`.`t1`.`v`,to_vector('[0, 0, 0]'),'EUCLIDEAN') limit 2
 SELECT jt.*
 FROM information_schema.optimizer_trace,
 JSON_TABLE(JSON_EXTRACT(trace, '$**.considered_access_paths'), '$[*][*]'
@@ -679,7 +679,7 @@ EXPLAIN FORMAT=TREE
 SELECT id FROM t1 ORDER BY DISTANCE(v, TO_VECTOR('[0, 0, 0]'), 'DOT') LIMIT 2;
 EXPLAIN
 -> Limit: 2 row(s)  (cost=X rows=X)
-    -> Sort: distance(t1.v,to_vector('[0, 0, 0]'),'DOT'), limit input to 2 row(s) per chunk  (cost=X rows=X)
+    -> Sort: vector_distance(t1.v,to_vector('[0, 0, 0]'),'DOT'), limit input to 2 row(s) per chunk  (cost=X rows=X)
         -> Table scan on t1  (cost=X rows=X)
 
 SELECT JSON_PRETTY(JSON_EXTRACT(trace,
@@ -703,7 +703,7 @@ EXPLAIN FORMAT=TREE
 SELECT id FROM t1 ORDER BY DISTANCE(v, TO_VECTOR('[0, 0, 0]'), 'MANHATTAN') LIMIT 2;
 EXPLAIN
 -> Limit: 2 row(s)  (cost=X rows=X)
-    -> Sort: distance(t1.v,to_vector('[0, 0, 0]'),'MANHATTAN'), limit input to 2 row(s) per chunk  (cost=X rows=X)
+    -> Sort: vector_distance(t1.v,to_vector('[0, 0, 0]'),'MANHATTAN'), limit input to 2 row(s) per chunk  (cost=X rows=X)
         -> Table scan on t1  (cost=X rows=X)
 
 SELECT JSON_PRETTY(JSON_EXTRACT(trace,
@@ -741,7 +741,7 @@ WHERE u >= 0
 ORDER BY DISTANCE(v, TO_VECTOR('[0, 0, 0]'), 'EUCLIDEAN') LIMIT 2;
 EXPLAIN
 -> Limit: 2 row(s)  (cost=X rows=X)
-    -> Sort: distance(t1.v,to_vector('[0, 0, 0]'),'EUCLIDEAN'), limit input to 2 row(s) per chunk  (cost=X rows=X)
+    -> Sort: vector_distance(t1.v,to_vector('[0, 0, 0]'),'EUCLIDEAN'), limit input to 2 row(s) per chunk  (cost=X rows=X)
         -> Filter: (t1.u >= 0)  (cost=X rows=X)
             -> Table scan on t1  (cost=X rows=X)
 
@@ -813,7 +813,7 @@ id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered
 2	DEPENDENT SUBQUERY	t2	NULL	index	NULL	PRIMARY	8	NULL	1	100.00	Using index; Using temporary; Using filesort
 Warnings:
 Note	1276	Field or reference 'test.t1.v' of SELECT #2 was resolved in SELECT #1
-Note	1003	/* select#1 */ select (/* select#2 */ select `test`.`t2`.`id` from `test`.`t2` order by distance(`test`.`t1`.`v`,to_vector('[1,2,3]'),'EUCLIDEAN') limit 1) AS `(
+Note	1003	/* select#1 */ select (/* select#2 */ select `test`.`t2`.`id` from `test`.`t2` order by vector_distance(`test`.`t1`.`v`,to_vector('[1,2,3]'),'EUCLIDEAN') limit 1) AS `(
 SELECT t2.id FROM t2 t2 ORDER BY distance ( t1.v, to_vector('[1,2,3]'), 'euclidean' ) LIMIT 1
 )` from `test`.`t1`
 SELECT (
@@ -832,7 +832,7 @@ id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered
 2	DEPENDENT SUBQUERY	t2	NULL	index	NULL	PRIMARY	8	NULL	1	100.00	Using index; Using temporary; Using filesort
 Warnings:
 Note	1276	Field or reference 'test.t1.v' of SELECT #2 was resolved in SELECT #1
-Note	1003	/* select#1 */ select 1 AS `1` from `test`.`t1` where (0 <> (/* select#2 */ select `test`.`t2`.`id` from `test`.`t2` order by distance(`test`.`t1`.`v`,to_vector('[1,2,3]'),'EUCLIDEAN') limit 1))
+Note	1003	/* select#1 */ select 1 AS `1` from `test`.`t1` where (0 <> (/* select#2 */ select `test`.`t2`.`id` from `test`.`t2` order by vector_distance(`test`.`t1`.`v`,to_vector('[1,2,3]'),'EUCLIDEAN') limit 1))
 SELECT 1 FROM t1 WHERE (
 SELECT t2.id FROM t2 t2 ORDER BY distance ( t1.v, to_vector('[1,2,3]'), 'euclidean' ) LIMIT 1
 );
@@ -848,7 +848,7 @@ id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered
 2	DEPENDENT DERIVED	t2	NULL	index	NULL	PRIMARY	8	NULL	1	100.00	Using index; Using temporary; Using filesort
 Warnings:
 Note	1276	Field or reference 'test.t1.v' of SELECT #2 was resolved in SELECT #1
-Note	1003	/* select#1 */ select `test`.`t1`.`id` AS `id`,`test`.`t1`.`v` AS `v`,`t2a`.`id` AS `id` from `test`.`t1` join lateral (/* select#2 */ select `test`.`t2`.`id` AS `id` from `test`.`t2` order by distance(`test`.`t1`.`v`,to_vector('[1,2,3]'),'EUCLIDEAN') limit 10) `t2a`
+Note	1003	/* select#1 */ select `test`.`t1`.`id` AS `id`,`test`.`t1`.`v` AS `v`,`t2a`.`id` AS `id` from `test`.`t1` join lateral (/* select#2 */ select `test`.`t2`.`id` AS `id` from `test`.`t2` order by vector_distance(`test`.`t1`.`v`,to_vector('[1,2,3]'),'EUCLIDEAN') limit 10) `t2a`
 SELECT * FROM t1, LATERAL (
 SELECT t2.id FROM t2 t2 ORDER BY distance ( v, to_vector('[1,2,3]'), 'euclidean' ) LIMIT 10
 ) t2a;

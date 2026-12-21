@@ -25,7 +25,6 @@ INSERT INTO t_metric_name VALUES (1, "EUCLIDEAN"), (99, NULL);
 SELECT DISTANCE();
 --error ER_WRONG_PARAMCOUNT_TO_NATIVE_FCT
 SELECT DISTANCE(TO_VECTOR("[1]"));
---error ER_WRONG_PARAMCOUNT_TO_NATIVE_FCT
 SELECT DISTANCE(TO_VECTOR("[1]"), TO_VECTOR("[2]"));
 eval SELECT DISTANCE(TO_VECTOR("[1]"), TO_VECTOR("[2]"), "$metric");
 --error ER_WRONG_PARAMCOUNT_TO_NATIVE_FCT
@@ -57,6 +56,7 @@ SELECT DISTANCE(TO_VECTOR("[1, 0]"), TO_VECTOR("[-1, 0]"), 1);
 SELECT DISTANCE(TO_VECTOR("[1, 1]"), TO_VECTOR("[1, 0]"), CONCAT("EUCLI","DEAN"));
 SELECT DISTANCE(TO_VECTOR("[1, 1]"), TO_VECTOR("[2, 0]"), "euclidean");
 SELECT DISTANCE(TO_VECTOR("[1, 1]"), TO_VECTOR("[3, 0]"), "EuClIdEaN");
+--error ER_WRONG_ARGUMENTS
 SELECT DISTANCE(TO_VECTOR("[1, 1]"), TO_VECTOR("[4, 0]"), X'4555434C494445414E');
 --echo # Metric strings with embedded NUL must be rejected regardless of prefix match.
 --error ER_WRONG_ARGUMENTS
@@ -90,18 +90,18 @@ DROP TABLE tt;
 --echo #
 --echo # 2) Test vector arguments length mismatch.
 --echo #
---error ER_WRONG_ARGUMENTS
+--error ER_DIMENSION_UNSUPPORTED
 eval SELECT DISTANCE(TO_VECTOR("[1]"), TO_VECTOR("[1, 0]"), "$metric");
---error ER_WRONG_ARGUMENTS
+--error ER_DIMENSION_UNSUPPORTED
 eval SELECT DISTANCE(v2, TO_VECTOR("[1]"), "$metric") FROM t1 WHERE id = 1;
---error ER_WRONG_ARGUMENTS
+--error ER_DIMENSION_UNSUPPORTED
 eval SELECT DISTANCE(v1, v2, "$metric") FROM t1 WHERE id = 1;
 --echo #
 --echo # Note that length check happens at runtime. This is well visible
 --echo # when we have value stored in a vector field which is shorter than
 --echo # maximum length specified at the field creation time.
 eval SELECT DISTANCE(v1, v2, "$metric") FROM t1 WHERE id = 98;
---error ER_WRONG_ARGUMENTS
+--error ER_DIMENSION_UNSUPPORTED
 eval SELECT DISTANCE(TO_VECTOR("[0, 0]"), v2, "$metric") FROM t1 WHERE id = 98;
 --echo # Binary-string BLOB arguments exceeding max_dimensions (16383) are rejected.
 --echo # A BLOB column is used so the argument passes the resolve-time binary-charset

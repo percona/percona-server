@@ -1880,14 +1880,14 @@ class Item_func_vector_dim : public Item_int_func {
 
 class Item_func_vector_distance final : public Item_real_func {
   using Metric = vector_constants::Metric;
-  Metric m_metric{Metric::kEuclidean};
 
  public:
   Item_func_vector_distance(const POS &pos, Item *a, Item *b, Metric metric)
       : Item_real_func(pos, a, b), m_metric(metric) {}
   bool do_itemize(Parse_context *pc, Item **res) override;
-  bool resolve_type(THD *thd) override;
-  const char *func_name() const override { return "distance"; }
+
+  double val_real() override;
+  const char *func_name() const override { return "vector_distance"; }
   enum Functype functype() const override { return VECTOR_DISTANCE_FUNC; }
   /// The metric is not an argument, so Item_func::eq() would not see a
   /// difference between e.g. COSINE and DOT.
@@ -1897,7 +1897,13 @@ class Item_func_vector_distance final : public Item_real_func {
   }
   void print(const THD *thd, String *str,
              enum_query_type query_type) const override;
-  double val_real() override;
+
+  bool resolve_type(THD *thd) override;
+
+  void cleanup() override {
+    for (auto &buffer : m_operand_buffers) buffer.mem_free();
+    Item_real_func::cleanup();
+  }
 
   /**
     Check if ORDER BY clause using this DISTANCE() call can be handled by
@@ -1922,6 +1928,14 @@ class Item_func_vector_distance final : public Item_real_func {
         return false;
     }
   }
+
+ private:
+  Metric m_metric{Metric::kEuclidean};
+
+  // Reuse argument storage while evaluating rows, not argument values. Some
+  // Items, including user variables, copy into the supplied buffer. Evaluate
+  // both operands on every call; cleanup releases storage between executions.
+  String m_operand_buffers[2];
 };
 
 class Item_func_bit_length final : public Item_func_length {

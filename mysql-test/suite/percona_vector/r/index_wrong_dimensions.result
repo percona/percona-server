@@ -205,9 +205,9 @@ INSERT INTO t1 (v) VALUES
 # In plain projection and table scan scenarios DISTANCE detected
 # mismatch and reported error even before the fix.
 SELECT id, DISTANCE(v, STRING_TO_VECTOR('[1,2,3]'), 'EUCLIDEAN') AS d FROM t1;
-ERROR HY000: Incorrect arguments to distance
+ERROR HY000: Unsupported number of coordinate dimensions in function vector_distance: Found 4, expected 3
 SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,2,3]'), 'EUCLIDEAN');
-ERROR HY000: Incorrect arguments to distance
+ERROR HY000: Unsupported number of coordinate dimensions in function vector_distance: Found 4, expected 3
 # For ORDER BY ... LIMIT n, which used vector-index path, mismatch
 # was not reported as error before the fix, empty result was returned
 # instead.
@@ -219,5 +219,5 @@ EXPLAIN SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,2,3]'), 'EUC
 id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
 1	SIMPLE	t1	NULL	vector_ann	vk	vk	0	const	X	100.00	NULL
 Warnings:
-Note	1003	/* select#1 */ select `test`.`t1`.`id` AS `id` from `test`.`t1` order by distance(`test`.`t1`.`v`,to_vector('[1,2,3]'),'EUCLIDEAN') limit 2
+Note	1003	/* select#1 */ select `test`.`t1`.`id` AS `id` from `test`.`t1` order by vector_distance(`test`.`t1`.`v`,to_vector('[1,2,3]'),'EUCLIDEAN') limit 2
 DROP TABLE t1;

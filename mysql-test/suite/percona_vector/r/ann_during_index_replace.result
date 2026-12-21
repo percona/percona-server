@@ -21,7 +21,7 @@ EXPLAIN SELECT id FROM t_replace ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1000,0,
 id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
 1	SIMPLE	t_replace	NULL	vector_ann	vk	vk	0	const	#	#	NULL
 Warnings:
-Note	1003	/* select#1 */ select `test`.`t_replace`.`id` AS `id` from `test`.`t_replace` order by distance(`test`.`t_replace`.`v`,to_vector('[1000,0,0,0]'),'EUCLIDEAN') limit 1
+Note	1003	/* select#1 */ select `test`.`t_replace`.`id` AS `id` from `test`.`t_replace` order by vector_distance(`test`.`t_replace`.`v`,to_vector('[1000,0,0,0]'),'EUCLIDEAN') limit 1
 SELECT id FROM t_replace ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1000,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
 id
 3
@@ -35,7 +35,7 @@ EXPLAIN SELECT id FROM t_replace ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1000,0,
 id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
 1	SIMPLE	t_replace	NULL	vector_ann	vk2	vk2	0	const	#	#	NULL
 Warnings:
-Note	1003	/* select#1 */ select `test`.`t_replace`.`id` AS `id` from `test`.`t_replace` order by distance(`test`.`t_replace`.`v`,to_vector('[1000,0,0,0]'),'EUCLIDEAN') limit 1
+Note	1003	/* select#1 */ select `test`.`t_replace`.`id` AS `id` from `test`.`t_replace` order by vector_distance(`test`.`t_replace`.`v`,to_vector('[1000,0,0,0]'),'EUCLIDEAN') limit 1
 SELECT id FROM t_replace ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1000,0,0,0]'), 'EUCLIDEAN') LIMIT 1;
 id
 3

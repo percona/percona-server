@@ -958,7 +958,7 @@ EXPLAIN SELECT DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), cosine) FROM t;
 id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
 1	SIMPLE	t	NULL	ALL	NULL	NULL	NULL	NULL	3	100.00	NULL
 Warnings:
-Note	1003	/* select#1 */ select distance(`test`.`t`.`v`,to_vector('[1,2,3,4]'),'COSINE') AS `DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), cosine)` from `test`.`t`
+Note	1003	/* select#1 */ select vector_distance(`test`.`t`.`v`,to_vector('[1,2,3,4]'),'COSINE') AS `DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), cosine)` from `test`.`t`
 SELECT DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), no_such_metric) FROM t;
 ERROR HY000: Incorrect arguments to vector_distance
 CREATE TABLE tc (cosine VARCHAR(20),
@@ -1062,7 +1062,7 @@ n
 CREATE VIEW vw AS SELECT id, DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), cosine) AS c FROM t;
 SHOW CREATE VIEW vw;
 View	Create View	character_set_client	collation_connection
-vw	CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER VIEW `vw` AS select `t`.`id` AS `id`,distance(`t`.`v`,to_vector('[1,2,3,4]'),'COSINE') AS `c` from `t`	utf8mb4	utf8mb4_0900_ai_ci
+vw	CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER VIEW `vw` AS select `t`.`id` AS `id`,vector_distance(`t`.`v`,to_vector('[1,2,3,4]'),'COSINE') AS `c` from `t`	utf8mb4	utf8mb4_0900_ai_ci
 FLUSH TABLES;
 SELECT id, ROUND(c, 4) AS c FROM vw ORDER BY id;
 id	c
@@ -1100,17 +1100,17 @@ EXPLAIN SELECT id FROM ti ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), co
 id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
 1	SIMPLE	ti	NULL	ALL	NULL	NULL	NULL	NULL	#	#	Using filesort
 Warnings:
-Note	1003	/* select#1 */ select `test`.`ti`.`id` AS `id` from `test`.`ti` order by distance(`test`.`ti`.`v`,to_vector('[1,2,3,4]'),'COSINE') limit 1
+Note	1003	/* select#1 */ select `test`.`ti`.`id` AS `id` from `test`.`ti` order by vector_distance(`test`.`ti`.`v`,to_vector('[1,2,3,4]'),'COSINE') limit 1
 EXPLAIN SELECT id FROM ti ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), euclidean) LIMIT 1;
 id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
 1	SIMPLE	ti	NULL	vector_ann	vk	vk	0	const	#	#	NULL
 Warnings:
-Note	1003	/* select#1 */ select `test`.`ti`.`id` AS `id` from `test`.`ti` order by distance(`test`.`ti`.`v`,to_vector('[1,2,3,4]'),'EUCLIDEAN') limit 1
+Note	1003	/* select#1 */ select `test`.`ti`.`id` AS `id` from `test`.`ti` order by vector_distance(`test`.`ti`.`v`,to_vector('[1,2,3,4]'),'EUCLIDEAN') limit 1
 EXPLAIN SELECT id FROM ti ORDER BY VECTOR_DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]')) LIMIT 1;
 id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
 1	SIMPLE	ti	NULL	vector_ann	vk	vk	0	const	#	#	NULL
 Warnings:
-Note	1003	/* select#1 */ select `test`.`ti`.`id` AS `id` from `test`.`ti` order by distance(`test`.`ti`.`v`,to_vector('[1,2,3,4]'),'EUCLIDEAN') limit 1
+Note	1003	/* select#1 */ select `test`.`ti`.`id` AS `id` from `test`.`ti` order by vector_distance(`test`.`ti`.`v`,to_vector('[1,2,3,4]'),'EUCLIDEAN') limit 1
 SELECT id FROM ti ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), euclidean) LIMIT 1;
 id
 2

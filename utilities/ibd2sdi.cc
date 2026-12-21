@@ -1901,11 +1901,31 @@ dberr_t ibd2sdi::parse_fields_in_rec(ib_tablespace *ts, byte *rec,
       is_rec_data_external = true;
       /* Rec is stored externally with 768 byte prefix
       inline */
-      rec_data_length =
+
+      /* TODO: This 768 check should be removed when this tool
+      supports only REC_FORMAT_DYNAMIC */
+      if (rec_data_in_page_len != 0 &&
+          rec_data_in_page_len != REC_ANTELOPE_MAX_INDEX_COL_LEN) {
+        ib::error() << "Invalid in-page SDI length " << rec_data_in_page_len;
+        return DB_CORRUPTION;
+      }
+
+      const uint64_t rec_data_external_length =
           mach_read_from_8(rec + REC_OFF_DATA_VARCHAR + rec_data_in_page_len +
                            lob::BTR_EXTERN_LEN);
 
-      rec_data_length += rec_data_in_page_len;
+      /* Check against the length of the compressed SDI before the sum is
+      computed, so that it cannot wrap around. */
+      if (rec_data_external_length > sdi_comp_len ||
+          rec_data_external_length + rec_data_in_page_len != sdi_comp_len) {
+        ib::error() << "Invalid external SDI length "
+                    << rec_data_external_length << ". In-page length is "
+                    << rec_data_in_page_len << ", compressed SDI length is "
+                    << sdi_comp_len;
+        return DB_CORRUPTION;
+      }
+
+      rec_data_length = rec_data_external_length + rec_data_in_page_len;
     } else {
       rec_data_length = *(rec - REC_MIN_HEADER_SIZE - 2);
       rec_data_length += rec_data_in_page_len;
@@ -1916,17 +1936,24 @@ dberr_t ibd2sdi::parse_fields_in_rec(ib_tablespace *ts, byte *rec,
     rec_data_length = rec_data_len_partial;
   }
 
+  if (rec_data_length != sdi_comp_len) {
+    /* Record Corruption */
+    ib::error() << "Record corruption";
+    return DB_CORRUPTION;
+  }
+
   byte *str = static_cast<byte *>(
       calloc(static_cast<size_t>(rec_data_length + 1), sizeof(char)));
+
+  if (str == nullptr) {
+    ib::error() << "Failed to allocate " << rec_data_length + 1
+                << " bytes for SDI record";
+    return DB_OUT_OF_MEMORY;
+  }
 
   byte *rec_data_origin = rec + REC_OFF_DATA_VARCHAR;
 
   if (is_rec_data_external) {
-    /* TODO: This 768 check should be removed when this tool
-    supports only REC_FORMAT_DYNAMIC */
-    ut_ad(rec_data_in_page_len == 0 ||
-          rec_data_in_page_len == REC_ANTELOPE_MAX_INDEX_COL_LEN);
-
     if (rec_data_in_page_len != 0) {
       memcpy(str, rec_data_origin, rec_data_in_page_len);
     }
@@ -1962,15 +1989,6 @@ dberr_t ibd2sdi::parse_fields_in_rec(ib_tablespace *ts, byte *rec,
     }
   } else {
     memcpy(str, rec_data_origin, static_cast<size_t>(rec_data_length));
-  }
-
-  ut_ad(rec_data_length == sdi_comp_len);
-
-  if (rec_data_length != sdi_comp_len) {
-    /* Record Corruption */
-    ib::error() << "Record corruption";
-    free(str);
-    return DB_CORRUPTION;
   }
 
   byte *uncompressed_sdi = static_cast<byte *>(calloc(sdi_uncomp_len + 1, 1));

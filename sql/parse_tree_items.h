@@ -24,6 +24,8 @@
 #ifndef PARSE_TREE_ITEMS_INCLUDED
 #define PARSE_TREE_ITEMS_INCLUDED
 
+#include <string_view>
+
 #include "field_types.h"  // enum_field_types
 #include "lex_string.h"
 #include "my_inttypes.h"  // TODO: replace with cstdint
@@ -123,6 +125,17 @@ class PTI_simple_ident_ident : public Parse_tree_item {
       : super(pos), ident(ident_arg), raw(pos.raw) {}
 
   bool do_itemize(Parse_context *pc, Item **res) override;
+
+  const LEX_CSTRING &name() const { return ident; }
+
+  /**
+    True if the identifier was written in quotes: `...`, or "..." under
+    ANSI_QUOTES. Without ANSI_QUOTES "..." is a string literal, so it never
+    ends up here.
+  */
+  bool is_quoted() const {
+    return !raw.is_empty() && (raw.start[0] == '`' || raw.start[0] == '"');
+  }
 };
 
 /**
@@ -209,6 +222,9 @@ class PTI_udf_expr : public Parse_tree_item {
         expr_loc(expr_loc_arg) {}
 
   bool do_itemize(Parse_context *pc, Item **res) override;
+
+  const Item *get_expr() const { return expr; }
+  bool has_alias() const { return select_alias.str != nullptr; }
 };
 
 class PTI_function_call_generic_ident_sys : public Parse_tree_item {
@@ -280,6 +296,8 @@ class PTI_text_literal_text_string : public PTI_text_literal {
   PTI_text_literal_text_string(const POS &pos, bool is_7bit_arg,
                                const LEX_STRING &literal_arg)
       : super(pos, is_7bit_arg, literal_arg) {}
+
+  const LEX_STRING &get_literal() const { return literal; }
 
   bool do_itemize(Parse_context *pc, Item **res) override;
 };
@@ -609,5 +627,62 @@ class PTI_qualify final : public PTI_context {
   PTI_qualify(const POS &pos, Item *expr_arg)
       : PTI_context(pos, expr_arg, CTX_QUALIFY) {}
 };
+
+/**
+  Checks whether a function argument was written as a single unqualified,
+  unquoted identifier without an alias, e.g. the COSINE in
+  VECTOR_DISTANCE(a, b, COSINE). Such an argument can be read as a keyword
+  without reserving it in the grammar.
+
+  Only valid on the arguments of a generic function call before they are
+  itemized, i.e. in a Create_func instantiator. After itemize the identifier
+  has already been turned into a column or SP variable reference.
+
+  @param      arg   The argument, as found in the PT_item_list.
+  @param[out] name  The identifier, if the function returns true.
+
+  @retval true   arg is a bare identifier.
+  @retval false  arg is anything else.
+*/
+bool get_bare_identifier(const Item *arg, LEX_CSTRING *name);
+
+/**
+  Checks whether a function argument was written as a plain string literal
+  without an alias, e.g. the 'cosine' in VECTOR_DISTANCE(a, b, 'cosine').
+  Literals with a character set introducer, N'...' and concatenated
+  literals do not count.
+
+  Only valid before itemize, see get_bare_identifier().
+
+  @param      arg   The argument, as found in the PT_item_list.
+  @param[out] text  The literal's text, if the function returns true.
+
+  @retval true   arg is a plain string literal.
+  @retval false  arg is anything else.
+*/
+bool get_string_literal(const Item *arg, LEX_CSTRING *text);
+
+/**
+  Reads a function argument as one of a fixed set of names, written either
+  as a bare identifier, COSINE, or as a string literal, 'cosine'.
+
+  @param      arg     The argument, see get_bare_identifier().
+  @param      lookup  Maps a name to its value, or nullptr if unknown.
+  @param[out] out     The value, if the function returns true.
+
+  @retval true   arg names a value that lookup recognizes.
+  @retval false  arg is something else.
+*/
+template <class Enum>
+bool enum_arg(const Item *arg, const Enum *(*lookup)(std::string_view),
+              Enum *out) {
+  LEX_CSTRING name;
+  if (!get_bare_identifier(arg, &name) && !get_string_literal(arg, &name))
+    return false;
+  const Enum *value = lookup(std::string_view(name.str, name.length));
+  if (value == nullptr) return false;
+  *out = *value;
+  return true;
+}
 
 #endif /* PARSE_TREE_ITEMS_INCLUDED */

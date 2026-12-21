@@ -1883,12 +1883,20 @@ class Item_func_vector_distance final : public Item_real_func {
   Metric m_metric{Metric::kEuclidean};
 
  public:
-  Item_func_vector_distance(const POS &pos, Item *a, Item *b, Item *c)
-      : Item_real_func(pos, a, b, c) {}
+  Item_func_vector_distance(const POS &pos, Item *a, Item *b, Metric metric)
+      : Item_real_func(pos, a, b), m_metric(metric) {}
   bool do_itemize(Parse_context *pc, Item **res) override;
   bool resolve_type(THD *thd) override;
   const char *func_name() const override { return "distance"; }
   enum Functype functype() const override { return VECTOR_DISTANCE_FUNC; }
+  /// The metric is not an argument, so Item_func::eq() would not see a
+  /// difference between e.g. COSINE and DOT.
+  bool eq_specific(const Item *item) const override {
+    return m_metric ==
+           down_cast<const Item_func_vector_distance *>(item)->m_metric;
+  }
+  void print(const THD *thd, String *str,
+             enum_query_type query_type) const override;
   double val_real() override;
 
   /**

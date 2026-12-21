@@ -4528,8 +4528,25 @@ bool Item_func_vector_distance::do_itemize(Parse_context *pc, Item **res) {
   return false;
 }
 
+void Item_func_vector_distance::print(const THD *thd, String *str,
+                                      enum_query_type query_type) const {
+  // Print the metric in upper case, as a string literal, so that views and
+  // SHOW CREATE output can be read by servers that do not accept the keyword.
+  str->append(func_name());
+  str->append('(');
+  print_args(thd, str, 0, query_type);
+  str->append(",'");
+  for (const char c : vector_constants::metric_name(m_metric))
+    str->append(my_toupper(&my_charset_latin1, c));
+  str->append("')");
+}
+
 bool Item_func_vector_distance::resolve_type(THD *thd) {
   if (param_type_is_default(thd, 0, 2, MYSQL_TYPE_VECTOR)) {
+    return true;
+  }
+  if (m_metric == vector_constants::Metric::kHamming) {
+    my_error(ER_NOT_SUPPORTED_YET, MYF(0), "the specified distance metric");
     return true;
   }
 
@@ -4541,29 +4558,6 @@ bool Item_func_vector_distance::resolve_type(THD *thd) {
       return true;
     }
   }
-
-  // Let us prohibit non-literal metric names right away, to make
-  // optimizer life easier. This is not something going to happen
-  // in practice anyway.
-  if (!args[2]->basic_const_item()) {
-    my_error(ER_WRONG_ARGUMENTS, MYF(0), func_name());
-    return true;
-  }
-
-  String tmp, *metric_n = args[2]->val_str_ascii(&tmp);
-
-  if (metric_n == nullptr) {
-    my_error(ER_WRONG_ARGUMENTS, MYF(0), func_name());
-    return true;
-  }
-
-  std::string_view name(metric_n->ptr(), metric_n->length());
-  const auto *m = vector_constants::metric_from_name(name);
-  if (m == nullptr) {
-    my_error(ER_WRONG_ARGUMENTS, MYF(0), func_name());
-    return true;
-  }
-  m_metric = *m;
 
   // Cosine can return NULL for zero-length vectors at runtime. Mark nullable
   // unconditionally so that derived columns and metadata (SHOW CREATE TABLE)

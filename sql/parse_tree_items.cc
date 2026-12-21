@@ -404,6 +404,32 @@ void PTI_expr_with_alias::add_json_info(Json_object *obj) {
                    create_dom_ptr<Json_string>(alias.str, alias.length));
 }
 
+bool get_bare_identifier(const Item *arg, LEX_CSTRING *name) {
+  // Arguments of a generic function call are always wrapped in PTI_udf_expr.
+  const auto *udf_expr = dynamic_cast<const PTI_udf_expr *>(arg);
+  if (udf_expr == nullptr || udf_expr->has_alias()) return false;
+
+  // Qualified names are PTI_simple_ident_q_2d/_3d and fail this cast.
+  const auto *ident =
+      dynamic_cast<const PTI_simple_ident_ident *>(udf_expr->get_expr());
+  if (ident == nullptr || ident->is_quoted()) return false;
+
+  *name = ident->name();
+  return true;
+}
+
+bool get_string_literal(const Item *arg, LEX_CSTRING *text) {
+  const auto *udf_expr = dynamic_cast<const PTI_udf_expr *>(arg);
+  if (udf_expr == nullptr || udf_expr->has_alias()) return false;
+
+  const auto *literal =
+      dynamic_cast<const PTI_text_literal_text_string *>(udf_expr->get_expr());
+  if (literal == nullptr) return false;
+
+  *text = to_lex_cstring(literal->get_literal());
+  return true;
+}
+
 bool PTI_simple_ident_ident::do_itemize(Parse_context *pc, Item **res) {
   if (super::do_itemize(pc, res)) return true;
 

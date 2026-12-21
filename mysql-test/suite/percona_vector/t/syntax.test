@@ -775,3 +775,177 @@ CREATE TABLE t (
   id BIGINT UNSIGNED PRIMARY KEY,
   VECTOR KEY ((to_vector('[1,2,3]'))) USING hnsw
 );
+
+--echo #
+--echo # SQL-2026 standard compliance
+--echo #
+
+--echo #
+--echo # PS-12421: The metric of DISTANCE() and VECTOR_DISTANCE() can be written
+--echo #           as a bare keyword, VECTOR_DISTANCE(a, b, COSINE). The keyword
+--echo #           is not reserved: an unqualified, unquoted identifier without
+--echo #           an alias that names a metric is read as the metric before it
+--echo #           can be resolved as a column. Anything else is a normal
+--echo #           expression.
+--echo #
+
+CREATE TABLE t (id INT PRIMARY KEY, v VECTOR(4) NOT NULL);
+INSERT INTO t VALUES (1, STRING_TO_VECTOR('[1,0,0,0]')),
+                     (2, STRING_TO_VECTOR('[0,1,0,0]')),
+                     (3, STRING_TO_VECTOR('[1,2,3,5]'));
+
+SELECT id,
+  VECTOR_DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), euclidean) = DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), 'euclidean') AS e,
+  VECTOR_DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), EUCLIDEAN_SQUARED) =
+    DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), 'euclidean_squared') AS e2,
+  VECTOR_DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), CoSiNe) = DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), 'cosine') AS c,
+  DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), DOT) = DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), 'dot') AS d,
+  DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), Manhattan) = DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), 'manhattan') AS m
+  FROM t ORDER BY id;
+
+SELECT id, ROUND(DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), manhattan), 4) AS m FROM t ORDER BY id;
+
+SELECT id, VECTOR_DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]')) =
+           VECTOR_DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), euclidean) AS e,
+           DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]')) =
+           DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), euclidean) AS d
+  FROM t ORDER BY id;
+--error ER_WRONG_PARAMCOUNT_TO_NATIVE_FCT
+SELECT VECTOR_DISTANCE(v) FROM t;
+--error ER_WRONG_PARAMCOUNT_TO_NATIVE_FCT
+SELECT VECTOR_DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), euclidean, euclidean) FROM t;
+
+--echo # The keyword is printed as a string literal.
+EXPLAIN SELECT DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), cosine) FROM t;
+
+--error ER_WRONG_ARGUMENTS
+SELECT DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), no_such_metric) FROM t;
+
+CREATE TABLE tc (cosine VARCHAR(20),
+                 dot VARCHAR(20),
+                 euclidean VARCHAR(20),
+                 euclidean_squared VARCHAR(20),
+                 hamming VARCHAR(20),
+                 manhattan VARCHAR(20),
+                 v VECTOR(4));
+INSERT INTO tc VALUES ('dot', 'dot', 'dot', 'dot', 'dot', 'dot', STRING_TO_VECTOR('[1,0,0,0]'));
+SELECT ROUND(DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), cosine), 4) AS cosine,
+       ROUND(DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), dot), 4) AS dot,
+       ROUND(DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), euclidean), 4) AS euclidean,
+       ROUND(DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), euclidean_squared), 4) AS euclidean_squared,
+       ROUND(DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), manhattan), 4) AS manhattan
+  FROM tc;
+--error ER_NOT_SUPPORTED_YET
+SELECT ROUND(DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), hamming), 4) AS hamming FROM tc;
+
+--error ER_WRONG_ARGUMENTS
+SELECT DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), `cosine`) FROM tc;
+--error ER_WRONG_ARGUMENTS
+SELECT DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), `dot`) FROM tc;
+--error ER_WRONG_ARGUMENTS
+SELECT DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), `euclidean`) FROM tc;
+--error ER_WRONG_ARGUMENTS
+SELECT DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), `euclidean_squared`) FROM tc;
+--error ER_WRONG_ARGUMENTS
+SELECT DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), `hamming`) FROM tc;
+--error ER_NOT_SUPPORTED_YET
+SELECT vector_distance(to_vector('[1, 2]'), to_vector('[3, 4]'), HAMMING);
+--error ER_WRONG_ARGUMENTS
+SELECT DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), `manhattan`) FROM tc;
+--error ER_WRONG_ARGUMENTS
+SELECT DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), tc.cosine) FROM tc;
+--error ER_WRONG_ARGUMENTS
+SELECT DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), tc.dot) FROM tc;
+--error ER_WRONG_ARGUMENTS
+SELECT DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), tc.euclidean) FROM tc;
+--error ER_WRONG_ARGUMENTS
+SELECT DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), tc.euclidean_squared) FROM tc;
+--error ER_WRONG_ARGUMENTS
+SELECT DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), tc.hamming) FROM tc;
+--error ER_WRONG_ARGUMENTS
+SELECT DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), tc.manhattan) FROM tc;
+
+SET @old_sql_mode = @@sql_mode;
+SET sql_mode = CONCAT(@@sql_mode, ',ANSI_QUOTES');
+--error ER_WRONG_ARGUMENTS
+SELECT DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), "cosine") FROM tc;
+--error ER_WRONG_ARGUMENTS
+SELECT DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), "dot") FROM tc;
+--error ER_WRONG_ARGUMENTS
+SELECT DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), "euclidean") FROM tc;
+--error ER_WRONG_ARGUMENTS
+SELECT DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), "euclidean_squared") FROM tc;
+--error ER_WRONG_ARGUMENTS
+SELECT DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), "hamming") FROM tc;
+--error ER_WRONG_ARGUMENTS
+SELECT DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), "manhattan") FROM tc;
+SET sql_mode = @old_sql_mode;
+
+--error ER_WRONG_ARGUMENTS
+SELECT DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), cosine AS x) FROM t;
+DROP TABLE tc;
+
+DELIMITER |;
+CREATE PROCEDURE p()
+BEGIN
+  DECLARE cosine VARCHAR(20) DEFAULT 'dot';
+  DECLARE dot VARCHAR(20) DEFAULT 'dot';
+  DECLARE euclidean VARCHAR(20) DEFAULT 'dot';
+  DECLARE euclidean_squared VARCHAR(20) DEFAULT 'dot';
+  DECLARE hamming VARCHAR(20) DEFAULT 'dot';
+  DECLARE manhattan VARCHAR(20) DEFAULT 'dot';
+  SELECT id,
+         ROUND(DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), cosine), 4) AS cosine,
+         ROUND(DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), dot), 4) AS dot,
+         ROUND(DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), euclidean), 4) AS euclidean,
+         ROUND(DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), euclidean_squared), 4) AS euclidean_squared,
+         ROUND(DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), manhattan), 4) AS manhattan
+    FROM t ORDER BY id;
+  SELECT ROUND(DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), hamming), 4) AS hamming FROM t;
+END|
+DELIMITER ;|
+--error ER_NOT_SUPPORTED_YET
+CALL p();
+DROP PROCEDURE p;
+
+SELECT id, ROUND(DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), cosine), 4) AS c FROM t
+  GROUP BY id, v HAVING DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), cosine) < 0.5 ORDER BY id;
+
+--echo # Calls that differ only in the metric are different expressions.
+--error ER_WRONG_FIELD_WITH_GROUP
+SELECT DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), cosine) FROM t GROUP BY DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), dot);
+SELECT COUNT(*) AS n FROM
+  (SELECT DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), cosine) AS c FROM t
+   GROUP BY DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), cosine)) AS dt;
+
+CREATE VIEW vw AS SELECT id, DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), cosine) AS c FROM t;
+SHOW CREATE VIEW vw;
+FLUSH TABLES;
+SELECT id, ROUND(c, 4) AS c FROM vw ORDER BY id;
+DROP VIEW vw;
+
+PREPARE s FROM "SELECT id, ROUND(DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), dot), 4) AS d
+                FROM t ORDER BY id";
+EXECUTE s;
+EXECUTE s;
+DEALLOCATE PREPARE s;
+
+--echo # The metric is part of the digest.
+SELECT STATEMENT_DIGEST_TEXT('SELECT DISTANCE(a, b, cosine) FROM t') AS d;
+SELECT STATEMENT_DIGEST('SELECT DISTANCE(a, b, cosine) FROM t') =
+       STATEMENT_DIGEST('SELECT DISTANCE(a, b, dot) FROM t') AS same;
+
+DROP TABLE t;
+
+CREATE TABLE ti (id BIGINT UNSIGNED PRIMARY KEY, v VECTOR(4) NOT NULL,
+                 VECTOR KEY vk (v) TYPE hnsw (M = 8));
+INSERT INTO ti VALUES (1, STRING_TO_VECTOR('[1,0,0,0]')),
+                      (2, STRING_TO_VECTOR('[0,1,0,0]'));
+--replace_column 10 # 11 #
+EXPLAIN SELECT id FROM ti ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), cosine) LIMIT 1;
+--replace_column 10 # 11 #
+EXPLAIN SELECT id FROM ti ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), euclidean) LIMIT 1;
+--replace_column 10 # 11 #
+EXPLAIN SELECT id FROM ti ORDER BY VECTOR_DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]')) LIMIT 1;
+SELECT id FROM ti ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), euclidean) LIMIT 1;
+DROP TABLE ti;

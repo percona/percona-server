@@ -74,6 +74,7 @@
 #include "sql/item_xmlfunc.h"      // Item_func_xml_extractvalue
 #include "sql/parse_location.h"
 #include "sql/parse_tree_helpers.h"  // PT_item_list
+#include "sql/parse_tree_items.h"    // keyword_arg
 #include "sql/parser_yystype.h"
 #include "sql/sql_class.h"  // THD
 #include "sql/sql_const.h"
@@ -84,7 +85,8 @@
 #include "sql/sql_udf.h"
 #include "sql/system_variables.h"
 #include "sql_string.h"
-#include "tztime.h"  // convert_time_zone_displacement
+#include "tztime.h"                          // convert_time_zone_displacement
+#include "vector-common/vector_constants.h"  // metric_from_name
 
 /**
   @addtogroup GROUP_PARSER
@@ -984,6 +986,24 @@ class Json_length_instantiator {
   }
 };
 
+class Vector_distance_instantiator {
+ public:
+  static constexpr int Min_argcount = 2;
+  static constexpr int Max_argcount = 3;
+  static constexpr auto default_metric = vector_constants::Metric::kEuclidean;
+
+  Item *instantiate(THD *thd, const POS &pos, PT_item_list *args) {
+    auto metric = default_metric;
+    if (args->elements() == Max_argcount &&
+        !enum_arg((*args)[2], &vector_constants::metric_from_name, &metric)) {
+      my_error(ER_WRONG_ARGUMENTS, MYF(0), "vector_distance");
+      return nullptr;
+    }
+    return new (thd->mem_root)
+        Item_func_vector_distance(pos, (*args)[0], (*args)[1], metric);
+  }
+};
+
 /// @} (end of group Instantiators)
 
 uint arglist_length(const PT_item_list *args) {
@@ -1400,7 +1420,7 @@ static const std::pair<const char *, Create_func *> func_array[] = {
     {"DAYOFWEEK", SQL_FACTORY(Dayofweek_instantiator)},
     {"DAYOFYEAR", SQL_FN(Item_func_dayofyear, 1)},
     {"DEGREES", SQL_FN(Item_func_degrees, 1)},
-    {"DISTANCE", SQL_FN(Item_func_vector_distance, 3)},
+    {"DISTANCE", SQL_FACTORY(Vector_distance_instantiator)},
     {"ELT", SQL_FN_V(Item_func_elt, 2, MAX_ARGLIST_SIZE)},
     {"ETAG", SQL_FN_V(Item_func_etag, 1, MAX_ARGLIST_SIZE)},
     {"EXP", SQL_FN(Item_func_exp, 1)},
@@ -1658,7 +1678,7 @@ static const std::pair<const char *, Create_func *> func_array[] = {
     {"FROM_VECTOR", SQL_FN(Item_func_from_vector, 1)},
     {"VECTOR_TO_STRING", SQL_FN(Item_func_from_vector, 1)},
     {"VECTOR_DIM", SQL_FN(Item_func_vector_dim, 1)},
-    {"VECTOR_DISTANCE", SQL_FN(Item_func_vector_distance, 3)},
+    {"VECTOR_DISTANCE", SQL_FACTORY(Vector_distance_instantiator)},
     {"UCASE", SQL_FN(Item_func_upper, 1)},
     {"UNCOMPRESS", SQL_FN(Item_func_uncompress, 1)},
     {"UNCOMPRESSED_LENGTH", SQL_FN(Item_func_uncompressed_length, 1)},

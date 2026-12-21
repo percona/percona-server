@@ -1,0 +1,17 @@
+#
+# SQL-2026 standard compliance
+#
+#
+# PS-12421: The metric of DISTANCE() and VECTOR_DISTANCE() can be written
+#           as a bare keyword, VECTOR_DISTANCE(a, b, COSINE).
+#
+CREATE TABLE t (id INT PRIMARY KEY, v VECTOR(4) NOT NULL);
+INSERT INTO t VALUES (1, STRING_TO_VECTOR('[1,0,0,0]')),
+(2, STRING_TO_VECTOR('[0,1,0,0]')),
+(3, STRING_TO_VECTOR('[1,2,3,5]'));
+SELECT id FROM t
+QUALIFY ROW_NUMBER() OVER
+(ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), cosine)) = 1;
+id
+3
+DROP TABLE t;

@@ -1354,7 +1354,8 @@ void trx_assign_rseg_temp(trx_t *trx) {
 }
 
 /** Some processors prefetch pairs of adjacent 64-byte cache lines.
-Give the pending head its own pair to isolate it from adjacent writes.
+Keep the two pending heads in separate 128-byte regions so fetching one
+cannot trigger a paired prefetch of the other.
 @tparam Apply  Operation performed under trx_sys->mutex */
 template <auto Apply>
 using Trx_list_combiner =
@@ -1362,15 +1363,17 @@ using Trx_list_combiner =
 
 /** Limit combining to foreground DML. Session ownership and the DDL check
 are scope restrictions. The list operations themselves need only trx_sys->mutex.
-@param[in] trx  Transaction being removed
+@param[in] trx  Transaction being registered or removed
 @return true if this session may submit the operation to another thread */
 static bool trx_can_delegate(const trx_t *trx) {
 #ifdef ENABLED_DEBUG_SYNC
-  /* A peer would execute after_trx_erase_lists on the wrong THD. */
+  /* A peer would execute after_trx_erase_lists or nested redo sync points
+  on the wrong THD. */
   if (debug_sync_C_callback_ptr != nullptr) return false;
 #endif
 #ifndef NDEBUG
-  /* A session with local DBUG settings must neither delegate nor act as a
+  /* ID allocation can reach DBUG_EXECUTE_IF in trx_sys_write_max_trx_id().
+  A session with local DBUG settings must neither delegate nor act as a
   combiner for a session using the global settings. */
   if (_db_is_pushed_() != 0) return false;
 #endif
@@ -1488,25 +1491,30 @@ static void trx_start_low(
       (trx->mysql_thd == nullptr || read_write || trx->ddl_operation)) {
     trx_assign_rseg_durable(trx);
 
-    /* Temporary rseg is assigned only if the transaction
-    updates a temporary table */
     DEBUG_SYNC_C("trx_sys_before_assign_id");
 
-    trx_sys_mutex_enter();
+    /* Read views must see ID allocation and insertion into the active
+    lists as one operation, even when a peer registers this writer. */
+    static constexpr auto publish = [](trx_t *writer) {
+      /* A snapshot clone can preallocate the ID. Read it under TRX_SYS. */
+      trx_assign_id_for_rw(writer);
+      ut_ad(writer->rsegs.m_redo.rseg != nullptr || srv_read_only_mode ||
+            srv_force_recovery >= SRV_FORCE_NO_TRX_UNDO);
+      trx_add_to_rw_trx_list(writer);
+      writer->state.store(TRX_STATE_ACTIVE, std::memory_order_relaxed);
+      ut_ad(trx_sys_validate_trx_list());
+    };
 
-    trx_assign_id_for_rw(trx);
+    if (trx_can_delegate(trx)) {
+      static Trx_list_combiner<publish> starts;
+      starts.run(trx_sys->mutex, trx, UT_LOCATION_HERE);
+    } else {
+      IB_mutex_guard guard(&trx_sys->mutex, UT_LOCATION_HERE);
+      publish(trx);
+    }
 
-    ut_ad(trx->rsegs.m_redo.rseg != nullptr || srv_read_only_mode ||
-          srv_force_recovery >= SRV_FORCE_NO_TRX_UNDO);
-
-    trx_add_to_rw_trx_list(trx);
-
-    trx->state.store(TRX_STATE_ACTIVE, std::memory_order_relaxed);
-
-    ut_ad(trx_sys_validate_trx_list());
-
-    trx_sys_mutex_exit();
-
+    /* The shard has its own latch. Publish there after the global mutex
+    has been released so the combiner never waits for a shard under it. */
     trx_sys_rw_trx_add(trx);
 
   } else {

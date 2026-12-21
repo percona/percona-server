@@ -392,6 +392,10 @@ bool thd_is_sql_fk_checks_enabled() {
   return (is_sql_fk_checks_enabled(current_thd));
 }
 
+void thd_set_consistent_snapshot_ignored(THD *thd) {
+  thd->consistent_snapshot_ignored = true;
+}
+
 /** Gets page fragmentation statistics. Assigns zeros to stats if thd is
 NULL.
 @param[in]  thd   the calling thread

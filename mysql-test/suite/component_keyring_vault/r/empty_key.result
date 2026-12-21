@@ -1,0 +1,52 @@
+# ----------------------------------------------------------------------
+# Setup
+# Creating local configuration file for keyring component: component_keyring_vault
+# Creating manifest file for current MySQL server instance
+# Re-starting mysql server with manifest file
+# ----------------------------------------------------------------------
+INSTALL PLUGIN keyring_udf SONAME 'keyring_udf.so';
+CREATE FUNCTION keyring_key_store RETURNS INTEGER SONAME 'keyring_udf.so';
+CREATE FUNCTION keyring_key_fetch RETURNS STRING SONAME 'keyring_udf.so';
+CREATE FUNCTION keyring_key_remove RETURNS INTEGER SONAME 'keyring_udf.so';
+CREATE TABLE t1 (a INT) ENCRYPTION = 'Y';
+INSERT INTO t1 VALUES (1);
+#
+# An empty key is loaded back as an empty key
+SELECT keyring_key_store('good_key', 'AES', '0123456789ABCDEF');
+keyring_key_store('good_key', 'AES', '0123456789ABCDEF')
+1
+ALTER INSTANCE RELOAD KEYRING;
+SELECT STATUS_VALUE FROM performance_schema.keyring_component_status
+WHERE STATUS_KEY = 'Component_status';
+STATUS_VALUE
+Active
+SELECT KEY_ID, KEY_OWNER FROM performance_schema.keyring_keys
+WHERE KEY_ID LIKE '%\\_key' ORDER BY KEY_ID;
+KEY_ID	KEY_OWNER
+empty_key	root@localhost
+good_key	root@localhost
+SELECT HEX(keyring_key_fetch('good_key')) AS good_key;
+good_key
+30313233343536373839414243444546
+SELECT * FROM t1;
+a
+1
+#
+# Cleanup
+SELECT keyring_key_remove('empty_key');
+keyring_key_remove('empty_key')
+1
+SELECT keyring_key_remove('good_key');
+keyring_key_remove('good_key')
+1
+DROP TABLE t1;
+DROP FUNCTION keyring_key_store;
+DROP FUNCTION keyring_key_fetch;
+DROP FUNCTION keyring_key_remove;
+UNINSTALL PLUGIN keyring_udf;
+# ----------------------------------------------------------------------
+# Teardown
+# Removing manifest file for current MySQL server instance
+# Removing local configuration file for keyring component: component_keyring_vault
+# Restarting server without the manifest file
+# ----------------------------------------------------------------------

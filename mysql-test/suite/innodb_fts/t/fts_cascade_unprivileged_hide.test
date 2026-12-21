@@ -1,0 +1,114 @@
+--source include/count_sessions.inc
+
+--echo #
+--echo # Follow-up to Bug#38547442: FTS operations of a foreign key cascade
+--echo # must not be lost when a later row of the same statement fails.
+--echo #
+--echo # A user who may only update the parent table changes a parent key
+--echo # back and forth. Every statement cascades into the child table, whose
+--echo # FULLTEXT index covers the foreign key column and a column the user
+--echo # cannot change, and then fails on a later row with an error that the
+--echo # statement handles (IGNORE, or the duplicate key of
+--echo # INSERT ... ON DUPLICATE KEY UPDATE). The child data ends up unchanged,
+--echo # but the child row must still be found through the FULLTEXT index.
+--echo #
+
+# The MTR test database grants privileges to every user, so use another one.
+CREATE DATABASE fts_priv;
+USE fts_priv;
+
+CREATE TABLE parent (
+  category VARCHAR(20) NOT NULL PRIMARY KEY
+) ENGINE=InnoDB;
+
+CREATE TABLE child (
+  id INT NOT NULL PRIMARY KEY,
+  category VARCHAR(20) NOT NULL,
+  body TEXT NOT NULL,
+  FULLTEXT KEY ft (category, body),
+  CONSTRAINT fk FOREIGN KEY (category) REFERENCES parent (category)
+    ON UPDATE CASCADE
+) ENGINE=InnoDB;
+
+INSERT INTO parent VALUES ('aaa'), ('ccc'), ('ddd'), ('zzz');
+INSERT INTO child VALUES
+  (1, 'aaa', 'confidential quarterly report'),
+  (2, 'ccc', 'public notice board'),
+  (3, 'ddd', 'secret merger plan');
+
+CREATE USER parent_upd@localhost;
+GRANT SELECT, UPDATE ON fts_priv.parent TO parent_upd@localhost;
+CREATE USER parent_ins@localhost;
+GRANT SELECT, INSERT, UPDATE ON fts_priv.parent TO parent_ins@localhost;
+
+--echo # Before: the child rows are found.
+SELECT id FROM child
+  WHERE MATCH(category, body) AGAINST('confidential' IN BOOLEAN MODE);
+SELECT id FROM child
+  WHERE MATCH(category, body) AGAINST('merger' IN BOOLEAN MODE);
+
+--echo #
+--echo # Case 1: UPDATE IGNORE. The row 'aaa' cascades into the child, the
+--echo # row 'zzz' then fails with a duplicate key that IGNORE skips.
+--echo #
+connect (con_upd, localhost, parent_upd,,fts_priv);
+--error ER_TABLEACCESS_DENIED_ERROR
+SELECT * FROM child;
+--error ER_TABLEACCESS_DENIED_ERROR
+UPDATE child SET body = 'x';
+UPDATE IGNORE parent SET category = 'bbb' WHERE category IN ('aaa', 'zzz');
+UPDATE IGNORE parent SET category = 'aaa' WHERE category IN ('bbb', 'zzz');
+SELECT * FROM parent ORDER BY category;
+disconnect con_upd;
+connection default;
+
+SELECT id, category, body FROM child ORDER BY id;
+--echo # The child row must still be found by every indexed word.
+SELECT id FROM child
+  WHERE MATCH(category, body) AGAINST('confidential' IN BOOLEAN MODE);
+SELECT id FROM child
+  WHERE MATCH(category, body) AGAINST('aaa' IN BOOLEAN MODE);
+SELECT id FROM child
+  WHERE MATCH(category, body) AGAINST('bbb' IN BOOLEAN MODE);
+
+SET @saved_optimize_fulltext_only = @@GLOBAL.innodb_optimize_fulltext_only;
+SET GLOBAL innodb_optimize_fulltext_only = ON;
+OPTIMIZE TABLE child;
+SET GLOBAL innodb_optimize_fulltext_only = @saved_optimize_fulltext_only;
+
+SELECT id FROM child
+  WHERE MATCH(category, body) AGAINST('confidential' IN BOOLEAN MODE);
+
+--echo #
+--echo # Case 2: INSERT ... ON DUPLICATE KEY UPDATE without IGNORE. The row
+--echo # 'ddd' is updated and cascades into the child, the duplicate key of
+--echo # the insert attempt of the row 'zzz' then rolls back to the row
+--echo # savepoint.
+--echo #
+connect (con_ins, localhost, parent_ins,,fts_priv);
+INSERT INTO parent VALUES ('ddd'), ('zzz')
+  ON DUPLICATE KEY UPDATE category = IF(category = 'ddd', 'eee', category);
+INSERT INTO parent VALUES ('eee'), ('zzz')
+  ON DUPLICATE KEY UPDATE category = IF(category = 'eee', 'ddd', category);
+SELECT * FROM parent ORDER BY category;
+disconnect con_ins;
+connection default;
+
+SELECT id, category, body FROM child ORDER BY id;
+SELECT id FROM child
+  WHERE MATCH(category, body) AGAINST('merger' IN BOOLEAN MODE);
+SELECT id FROM child
+  WHERE MATCH(category, body) AGAINST('ddd' IN BOOLEAN MODE);
+SELECT id FROM child
+  WHERE MATCH(category, body) AGAINST('eee' IN BOOLEAN MODE);
+
+--echo # The rows not touched by the cascades are not affected.
+SELECT id FROM child
+  WHERE MATCH(category, body) AGAINST('public' IN BOOLEAN MODE);
+
+DROP USER parent_upd@localhost;
+DROP USER parent_ins@localhost;
+DROP DATABASE fts_priv;
+USE test;
+
+--source include/wait_until_count_sessions.inc

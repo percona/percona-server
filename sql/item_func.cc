@@ -4548,6 +4548,12 @@ bool Item_func_vector_distance::resolve_type(THD *thd) {
     return true;
   }
 
+  // VECTOR_NORM isn't implemented yet:
+  if (arg_count == 1) {
+    my_error(ER_NOT_SUPPORTED_YET, MYF(0), "VECTOR_NORM");
+    return true;
+  }
+
   for (uint i = 0; i < 2; ++i) {
     if (!(args[i]->data_type() == MYSQL_TYPE_VECTOR ||
           args[i]->data_type() == MYSQL_TYPE_NULL ||

@@ -1004,6 +1004,24 @@ class Vector_distance_instantiator {
   }
 };
 
+class Vector_norm_instantiator {
+ public:
+  static constexpr int Min_argcount = 1;
+  static constexpr int Max_argcount = 2;
+  static constexpr auto default_metric = vector_constants::Metric::kEuclidean;
+
+  Item *instantiate(THD *thd, const POS &pos, PT_item_list *args) {
+    auto metric = default_metric;
+    if (args->elements() == Max_argcount &&
+        !enum_arg((*args)[1], &vector_constants::metric_from_name, &metric)) {
+      my_error(ER_WRONG_ARGUMENTS, MYF(0), "vector_norm");
+      return nullptr;
+    }
+    return new (thd->mem_root)
+        Item_func_vector_distance(pos, (*args)[0], metric);
+  }
+};
+
 /// @} (end of group Instantiators)
 
 uint arglist_length(const PT_item_list *args) {
@@ -1679,6 +1697,7 @@ static const std::pair<const char *, Create_func *> func_array[] = {
     {"VECTOR_TO_STRING", SQL_FN(Item_func_from_vector, 1)},
     {"VECTOR_DIM", SQL_FN(Item_func_vector_dim, 1)},
     {"VECTOR_DISTANCE", SQL_FACTORY(Vector_distance_instantiator)},
+    {"VECTOR_NORM", SQL_FACTORY(Vector_norm_instantiator)},
     {"UCASE", SQL_FN(Item_func_upper, 1)},
     {"UNCOMPRESS", SQL_FN(Item_func_uncompress, 1)},
     {"UNCOMPRESSED_LENGTH", SQL_FN(Item_func_uncompressed_length, 1)},

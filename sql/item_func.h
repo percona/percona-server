@@ -1884,10 +1884,16 @@ class Item_func_vector_distance final : public Item_real_func {
  public:
   Item_func_vector_distance(const POS &pos, Item *a, Item *b, Metric metric)
       : Item_real_func(pos, a, b), m_metric(metric) {}
+
+  Item_func_vector_distance(const POS &pos, Item *a, Metric metric)
+      : Item_real_func(pos, a), m_metric(metric) {}
+
   bool do_itemize(Parse_context *pc, Item **res) override;
 
   double val_real() override;
-  const char *func_name() const override { return "vector_distance"; }
+  const char *func_name() const override {
+    return arg_count > 1 ? "vector_distance" : "vector_norm";
+  }
   enum Functype functype() const override { return VECTOR_DISTANCE_FUNC; }
   /// The metric is not an argument, so Item_func::eq() would not see a
   /// difference between e.g. COSINE and DOT.

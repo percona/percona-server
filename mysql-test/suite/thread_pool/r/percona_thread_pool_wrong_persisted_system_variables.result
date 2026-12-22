@@ -1,0 +1,25 @@
+SET PERSIST_ONLY thread_pool_algorithm = 1234;
+Warnings:
+Warning	1292	Truncated incorrect thread_pool_algorithm value: '1234'
+SET PERSIST_ONLY thread_pool_dedicated_listeners = -1;
+ERROR 42000: Variable 'thread_pool_dedicated_listeners' can't be set to the value of '-1'
+SET PERSIST_ONLY thread_pool_max_transactions_limit = 1100000;
+Warnings:
+Warning	1292	Truncated incorrect thread_pool_max_transactions_limit value: '1100000'
+SET PERSIST_ONLY thread_pool_query_threads_per_group = 0;
+Warnings:
+Warning	1292	Truncated incorrect thread_pool_query_threads_per_group value: '0'
+SET PERSIST_ONLY thread_pool_size = 0;
+Warnings:
+Warning	1292	Truncated incorrect thread_pool_size value: '0'
+#
+# Restart mysqld server
+#
+# restart:ONLY_THREADPOOL_PLUGIN_LOAD --plugin_load=thread_pool=thread_pool.<extension>
+SELECT @@global.thread_pool_algorithm, @@global.thread_pool_dedicated_listeners,
+@@global.thread_pool_max_transactions_limit,
+@@global.thread_pool_query_threads_per_group, @@global.thread_pool_size;
+@@global.thread_pool_algorithm	@@global.thread_pool_dedicated_listeners	@@global.thread_pool_max_transactions_limit	@@global.thread_pool_query_threads_per_group	@@global.thread_pool_size
+1	0	1000000	1	1
+RESET PERSIST;
+CALL mtr.add_suppression("thread_pool_query_threads_per_group.1. is not recommended when used with HIGH_CONCURRENCY_ALGORITHM");

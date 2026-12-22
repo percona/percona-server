@@ -1,0 +1,53 @@
+CALL mtr.add_suppression("Ignoring option 'thread_pool_[a-z_]*': the built-in thread pool is not enabled");
+# Without the built-in thread pool the variables do not exist
+SELECT @@global.thread_pool_size;
+ERROR HY000: Unknown system variable 'thread_pool_size'
+SELECT COUNT(*) FROM performance_schema.global_variables
+WHERE VARIABLE_NAME LIKE 'thread\_pool\_%';
+COUNT(*)
+0
+# and their options are ignored with a warning
+# restart: --thread-pool-size=4 --loose-thread_pool_oversubscribe=5 --thread_pool_high_prio_mode=statements
+include/assert_grep.inc [Three thread pool options are ignored]
+SELECT @@global.thread_pool_oversubscribe;
+ERROR HY000: Unknown system variable 'thread_pool_oversubscribe'
+SELECT COUNT(*) FROM performance_schema.global_variables
+WHERE VARIABLE_NAME LIKE 'thread\_pool\_%';
+COUNT(*)
+0
+# With the built-in thread pool the variables exist and get the options
+# restart: --thread-handling=pool-of-threads --thread-pool-size=4 --loose-thread_pool_oversubscribe=5 --thread_pool_high_prio_mode=statements
+SELECT @@global.thread_handling, @@global.thread_pool_size,
+@@global.thread_pool_oversubscribe, @@global.thread_pool_high_prio_mode;
+@@global.thread_handling	@@global.thread_pool_size	@@global.thread_pool_oversubscribe	@@global.thread_pool_high_prio_mode
+pool-of-threads	4	5	statements
+SELECT VARIABLE_NAME, VARIABLE_SOURCE FROM performance_schema.variables_info
+WHERE VARIABLE_NAME LIKE 'thread\_pool\_%' ORDER BY VARIABLE_NAME;
+VARIABLE_NAME	VARIABLE_SOURCE
+thread_pool_high_prio_mode	COMMAND_LINE
+thread_pool_high_prio_tickets	COMPILED
+thread_pool_idle_timeout	COMPILED
+thread_pool_max_threads	COMPILED
+thread_pool_oversubscribe	COMMAND_LINE
+thread_pool_size	COMMAND_LINE
+thread_pool_stall_limit	COMPILED
+SET GLOBAL thread_pool_stall_limit = 100;
+SELECT @@global.thread_pool_stall_limit;
+@@global.thread_pool_stall_limit
+100
+SET GLOBAL thread_pool_stall_limit = DEFAULT;
+SELECT @@global.thread_pool_stall_limit;
+@@global.thread_pool_stall_limit
+500
+include/assert_grep.inc [No more thread pool options are ignored]
+# restart:
+# --help --verbose lists the options only with the built-in thread pool
+Pattern "--thread-pool-size" not found
+Pattern "--thread-pool-size" found
+Pattern "thread-pool-stall-limit +500" found
+# --validate-config ignores them with a warning, like a start does
+Pattern "Ignoring option 'thread_pool_size': the built-in thread pool is not enabled" found
+Pattern "Ignoring option" not found
+# loaded-dynamically is shown while a plugin handles the connections; it
+# cannot be set
+Pattern "thread_handling cannot be set to 'loaded-dynamically'" found

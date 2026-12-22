@@ -129,6 +129,14 @@ class Connection_handler_manager {
 
   // Functions for lock wait and post-kill notification events
   static THD_event_functions *event_functions;
+
+  /**
+    Percona Server: the callbacks for the events of a session. The built-in
+    thread pool sets THD::scheduler for its sessions; a thread pool plugin
+    registers event_functions with my_connection_handler_set(). Only one of
+    them can be in use.
+  */
+  static THD_event_functions *event_functions_for(const THD *thd);
   // Saved event functions
   static THD_event_functions *saved_event_functions;
 

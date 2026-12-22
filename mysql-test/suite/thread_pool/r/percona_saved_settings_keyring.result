@@ -1,0 +1,110 @@
+CALL mtr.add_suppression("Plugin 'thread_pool' cannot be used with the built-in thread pool");
+CALL mtr.add_suppression("Duplicate variable name 'thread_pool_");
+CALL mtr.add_suppression("Plugin 'thread_pool' has conflicting system variables");
+CALL mtr.add_suppression("Plugin 'thread_pool' registration as a DAEMON failed");
+CALL mtr.add_suppression("Persisting SENSITIVE variables in encrypted form requires keyring component loaded through manifest file");
+CALL mtr.add_suppression("Cannot interpret persisted SENSITIVE system variables");
+CALL mtr.add_suppression("Currently unknown variable 'test_component");
+# ----------------------------------------------------------------------
+# Setup
+# Creating local configuration file for keyring component: component_keyring_file
+# Creating manifest file for current MySQL server instance
+# Re-starting mysql server with manifest file
+# ----------------------------------------------------------------------
+# 1. Save SENSITIVE variables, encrypted with the keyring
+INSTALL COMPONENT "file://component_test_sensitive_system_variables";
+SET PERSIST test_component.sensitive_string_1 = 'haha';
+SET PERSIST_ONLY test_component.sensitive_ro_string_1 = 'haha';
+# 2. Start with the built-in thread pool, save a setting for it
+SET PERSIST thread_pool_stall_limit = 100;
+SELECT VARIABLE_NAME, VARIABLE_VALUE FROM performance_schema.global_variables
+WHERE VARIABLE_NAME LIKE 'test_component.sensitive%' ORDER BY VARIABLE_NAME;
+VARIABLE_NAME	VARIABLE_VALUE
+test_component.sensitive_ro_string_1	haha
+test_component.sensitive_ro_string_2	
+test_component.sensitive_ro_string_3	
+test_component.sensitive_string_1	haha
+test_component.sensitive_string_2	
+test_component.sensitive_string_3	
+# 3. Start with the plugin: the setting is moved, mysqld-auto.cnf is
+#    written with the SENSITIVE variables still encrypted
+include/assert_grep.inc [The setting of the built-in thread pool is moved]
+SELECT @@global.thread_pool_stall_limit;
+@@global.thread_pool_stall_limit
+6
+SELECT VARIABLE_NAME, VARIABLE_VALUE FROM performance_schema.global_variables
+WHERE VARIABLE_NAME LIKE 'test_component.sensitive%' ORDER BY VARIABLE_NAME;
+VARIABLE_NAME	VARIABLE_VALUE
+test_component.sensitive_ro_string_1	haha
+test_component.sensitive_ro_string_2	
+test_component.sensitive_ro_string_3	
+test_component.sensitive_string_1	haha
+test_component.sensitive_string_2	
+test_component.sensitive_string_3	
+include/assert_grep.inc [mysqld-auto.cnf has no plain text SENSITIVE value]
+include/assert_grep.inc [mysqld-auto.cnf has the encrypted SENSITIVE variables]
+include/assert_grep.inc [mysqld-auto.cnf has no thread pool setting]
+# 4. Without the keyring and with
+#    --persist-sensitive-variables-in-plaintext=OFF, the server does not
+#    start: nothing changes on disk
+# Removing manifest file for current MySQL server instance
+include/assert_grep.inc [Before: the built-in thread pool is not in use]
+# The server stopped because of the SENSITIVE variables
+Pattern "Cannot interpret persisted SENSITIVE system variables" found
+# The saved settings file still says the built-in pool is not in use
+Pattern "built-in thread pool = not in use" found
+# mysqld-auto.cnf still has no thread pool setting
+Pattern "thread_pool_" not found
+# 5. Without the keyring and with
+#    --persist-sensitive-variables-in-plaintext=ON (the default): the
+#    setting comes back, the encrypted SENSITIVE variables are kept as
+#    they are
+SELECT @@global.thread_pool_stall_limit;
+@@global.thread_pool_stall_limit
+100
+include/assert_grep.inc [mysqld-auto.cnf has the setting of the built-in thread pool]
+include/assert_grep.inc [mysqld-auto.cnf still has the encrypted SENSITIVE variables]
+include/assert_grep.inc [mysqld-auto.cnf has no plain text SENSITIVE value]
+# 6. With the keyring again: the SENSITIVE variables are still readable
+# Creating manifest file for current MySQL server instance
+SELECT @@global.thread_pool_stall_limit;
+@@global.thread_pool_stall_limit
+6
+SELECT VARIABLE_NAME, VARIABLE_VALUE FROM performance_schema.global_variables
+WHERE VARIABLE_NAME LIKE 'test_component.sensitive%' ORDER BY VARIABLE_NAME;
+VARIABLE_NAME	VARIABLE_VALUE
+test_component.sensitive_ro_string_1	haha
+test_component.sensitive_ro_string_2	
+test_component.sensitive_ro_string_3	
+test_component.sensitive_string_1	haha
+test_component.sensitive_string_2	
+test_component.sensitive_string_3	
+# Saved settings of the thread pool that is not in use.
+#
+# The built-in thread pool (--thread-handling=pool-of-threads) and the
+# thread_pool plugin have system variables with the same names and
+# different meanings. When the server starts with the built-in thread pool
+# after a start without it, or the other way round, it moves the
+# thread_pool_* settings saved with SET PERSIST or SET PERSIST_ONLY from
+# mysqld-auto.cnf to this file, and moves back the settings saved for the
+# thread pool that is now in use.
+#
+# RESET PERSIST without a name also removes the settings in this file.
+#
+# Written by the server. Do not edit it while the server runs.
+
+[in use]
+built-in thread pool = not in use
+
+[built-in: dynamic]
+thread_pool_stall_limit = 100    # saved <time> UTC by root@localhost
+# Clean up
+RESET PERSIST;
+UNINSTALL COMPONENT "file://component_test_sensitive_system_variables";
+# ----------------------------------------------------------------------
+# Teardown
+# Removing manifest file for current MySQL server instance
+# Removing local keyring file for keyring component: component_keyring_file
+# Removing local configuration file for keyring component: component_keyring_file
+# Restarting server without the manifest file
+# ----------------------------------------------------------------------

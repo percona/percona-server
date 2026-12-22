@@ -75,26 +75,40 @@ uint Connection_handler_manager::max_threads = 0;
   waiting for locks.
 */
 
+THD_event_functions *Connection_handler_manager::event_functions_for(
+    const THD *thd) {
+  return thd->scheduler != nullptr ? thd->scheduler : event_functions;
+}
+
 static void scheduler_wait_lock_begin() {
   THD *thd = current_thd;
-  MYSQL_CALLBACK(thd->scheduler, thd_wait_begin, (thd, THD_WAIT_TABLE_LOCK));
+  if (likely(thd))
+    MYSQL_CALLBACK(Connection_handler_manager::event_functions_for(thd),
+                   thd_wait_begin, (thd, THD_WAIT_TABLE_LOCK));
 }
 
 static void scheduler_wait_lock_end() {
   THD *thd = current_thd;
-  MYSQL_CALLBACK(thd->scheduler, thd_wait_end, (thd));
+  if (likely(thd))
+    MYSQL_CALLBACK(Connection_handler_manager::event_functions_for(thd),
+                   thd_wait_end, (thd));
 }
 
 static void scheduler_wait_sync_begin() {
   THD *thd = current_thd;
   if (likely(thd))
-    MYSQL_CALLBACK(thd->scheduler, thd_wait_begin, (thd, THD_WAIT_SYNC));
+    MYSQL_CALLBACK(Connection_handler_manager::event_functions_for(thd),
+                   thd_wait_begin, (thd, THD_WAIT_SYNC));
 }
 
 static void scheduler_wait_sync_end() {
   THD *thd = current_thd;
-  if (likely(thd)) MYSQL_CALLBACK(thd->scheduler, thd_wait_end, (thd));
+  if (likely(thd))
+    MYSQL_CALLBACK(Connection_handler_manager::event_functions_for(thd),
+                   thd_wait_end, (thd));
 }
+
+/* Network waits are reported to the built-in thread pool only. */
 
 static void scheduler_wait_net_begin() {
   THD *thd = current_thd;

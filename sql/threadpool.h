@@ -54,6 +54,53 @@ extern int threadpool_add_connection(THD *thd, bool &logged_in);
   threadpool_unix.cc or threadpool_win.cc
 */
 extern bool tp_init();
+
+/*
+  The system variables of the built-in thread pool exist only when it is
+  enabled (--thread-handling=pool-of-threads); see sys_vars.cc.
+*/
+class sys_var;
+/** Moves the thread pool variables out of the server's option list. */
+sys_var *threadpool_detach_sys_vars();
+/** The thread pool variables, or nullptr if they were not detached. */
+sys_var *threadpool_detached_sys_vars();
+/** True if --thread-handling=pool-of-threads. */
+bool threadpool_enabled();
+/** Removes the thread pool variables from the system variables. */
+void threadpool_unregister_sys_vars();
+/** Explains a plugin's variable name conflict with the thread pool. */
+void threadpool_report_conflicting_plugin(const char *plugin_name,
+                                          const sys_var *plugin_vars);
+
+/*
+  Settings saved with SET PERSIST for the thread pool that is not in use are
+  kept in mysqld-auto-thread-pool.cnf; see threadpool_saved_settings.cc.
+*/
+/**
+  Moves saved settings when the thread pool in use changed.
+  @return true if the server must not start
+*/
+bool threadpool_saved_settings_load(int argc, char **argv);
+/**
+  Writes the files changed by threadpool_saved_settings_load().
+  @return true if the server must not start
+*/
+bool threadpool_saved_settings_store();
+class THD;
+/**
+  RESET PERSIST without a name: forgets the settings saved for the thread pool
+  that is not in use. Called with the persisted variables locked, which keeps
+  two RESET PERSIST statements apart, and before mysqld-auto.cnf is cleared,
+  so that an error leaves both files as they were.
+  @return true on error, reported to the client
+*/
+bool threadpool_saved_settings_reset(THD *thd);
+
+struct TYPELIB;
+/** The values of --thread-handling, for reading it before the variables. */
+extern TYPELIB thread_handling_typelib;
+/** The default of --thread-handling. */
+extern const unsigned long thread_handling_default;
 extern void tp_wait_begin(THD *, int);
 extern void tp_wait_end(THD *);
 extern void tp_post_kill_notification(THD *thd) noexcept;

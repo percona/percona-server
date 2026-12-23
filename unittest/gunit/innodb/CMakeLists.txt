@@ -50,6 +50,7 @@ SET(TESTS
   sync0rw
   ut0bitset
   ut0crc32
+  ut0flat_combiner
   ut0lock_free_hash
   ut0math
   ut0mem

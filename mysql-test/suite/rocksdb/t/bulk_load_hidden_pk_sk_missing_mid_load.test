@@ -1,0 +1,66 @@
+--source include/have_rocksdb.inc
+#
+# PS-12363: while a bulk load with rocksdb_bulk_load_allow_sk=ON into a table
+# without a primary key is open in one session, other sessions see its
+# committed rows through the table but not through any secondary key.
+#
+# The hidden primary key of each loaded row is not bulk loaded: it goes
+# through the transaction, which each autocommit statement commits. The
+# secondary key entries go to the bulk load's SST files, which are ingested
+# only when the bulk load ends. A reader in between gets the rows from a
+# table scan and misses them in every secondary key lookup.
+#
+# Mirror of PS-12264 (allow_sk=OFF with an explicit primary key: secondary
+# key entries visible before the rows). A crash in the same window makes the
+# split permanent (PS-12218).
+#
+# Expected: while the load is open, every access path returns the same rows
+# (whether none or all of them is for the fix to decide); after the load,
+# every path returns all of them.
+#
+
+--source include/count_sessions.inc
+if (!$allow_sk)
+{
+  --let $allow_sk = ON
+}
+
+CREATE TABLE t1 (a INT, b VARCHAR(20), KEY kb (b), KEY ka (a)) ENGINE=ROCKSDB;
+
+--connect (loader,localhost,root,,test)
+--disable_query_log
+--eval SET SESSION rocksdb_bulk_load_allow_sk = $allow_sk
+--enable_query_log
+SET SESSION rocksdb_bulk_load = 1;
+INSERT INTO t1 VALUES (1, 'x'), (2, 'y');
+INSERT INTO t1 VALUES (3, 'x');
+SELECT @@session.rocksdb_bulk_load AS bulk_load_open;
+
+--connection default
+# One statement, so all paths read the same snapshot.
+--let $paths = SELECT (SELECT COUNT(*) FROM t1 USE INDEX ()) AS tbl_all, (SELECT COUNT(*) FROM t1 FORCE INDEX (kb)) AS kb_all, (SELECT COUNT(*) FROM t1 FORCE INDEX (ka)) AS ka_all, (SELECT COUNT(*) FROM t1 IGNORE INDEX (kb, ka) WHERE b = 'x') AS tbl_x, (SELECT COUNT(a) FROM t1 FORCE INDEX (kb) WHERE b = 'x') AS kb_x
+
+--echo # Bulk load open in the other session: all paths must agree.
+--let $same = `SELECT tbl_all = kb_all AND tbl_all = ka_all AND tbl_x = kb_x FROM ($paths) AS p`
+--echo all access paths agree: $same
+if (!$same)
+{
+  --eval $paths
+  --sorted_result
+  SELECT a FROM t1 WHERE b = 'x';
+  --sorted_result
+  SELECT a FROM t1 IGNORE INDEX (kb) WHERE b = 'x';
+}
+
+--connection loader
+SET SESSION rocksdb_bulk_load = 0;
+--disconnect loader
+
+--connection default
+--source include/wait_until_count_sessions.inc
+--echo # Bulk load finished: every path returns all rows.
+--eval $paths
+--sorted_result
+SELECT a FROM t1 WHERE b = 'x';
+
+DROP TABLE t1;

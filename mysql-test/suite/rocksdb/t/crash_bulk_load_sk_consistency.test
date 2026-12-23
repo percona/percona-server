@@ -1,0 +1,44 @@
+#
+# Crash in the middle of a bulk load on a table with a secondary index.
+#
+# The primary key rows used to go to the load and the secondary key entries,
+# with rocksdb_bulk_load_allow_sk = OFF (the default), to the write batch,
+# which is committed every rocksdb_bulk_load_size writes. A crash before the
+# load was ingested left 1000 secondary index entries, 0 primary key rows and
+# CHECK TABLE Corrupt (PS-11696). Now every key of the row goes to the load,
+# so a crash before the ingest loses the rows from all indexes alike.
+#
+# Expected: the secondary index agrees with the primary key after recovery
+# and CHECK TABLE is OK.
+#
+--source include/have_rocksdb.inc
+--source include/have_debug_sync.inc
+--source include/not_valgrind.inc
+
+--disable_query_log
+call mtr.add_suppression("CHECKTABLE t3");
+--enable_query_log
+
+CREATE TABLE t3 (id INT PRIMARY KEY, k INT, KEY k (k)) ENGINE=ROCKSDB;
+
+--connect (con_bulk, localhost, root,,)
+SET SESSION cte_max_recursion_depth = 100000;
+SET SESSION rocksdb_bulk_load = 1;
+SET SESSION rocksdb_bulk_load_size = 1000;
+INSERT INTO t3 WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 20000) SELECT n, n FROM seq;
+# Crash when the load is finished, right before its files are ingested.
+SET DEBUG_SYNC = 'rocksdb.bulk_load_before_ingest SIGNAL first_batch WAIT_FOR never_happens';
+--send SET SESSION rocksdb_bulk_load = 0
+--connection default
+SET DEBUG_SYNC = 'now WAIT_FOR first_batch';
+--source include/kill_and_restart_mysqld.inc
+--disconnect con_bulk
+--connection default
+
+SELECT (SELECT COUNT(*) FROM t3 FORCE INDEX (k)) =
+       (SELECT COUNT(*) FROM t3 FORCE INDEX (PRIMARY)) AS sk_matches_pk;
+SELECT COUNT(*) AS index_only_rows_without_pk FROM t3 FORCE INDEX (k)
+  WHERE id NOT IN (SELECT id FROM t3 IGNORE INDEX (k));
+CHECK TABLE t3;
+
+DROP TABLE t3;

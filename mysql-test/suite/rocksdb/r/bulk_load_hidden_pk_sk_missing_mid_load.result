@@ -1,0 +1,19 @@
+CREATE TABLE t1 (a INT, b VARCHAR(20), KEY kb (b), KEY ka (a)) ENGINE=ROCKSDB;
+SET SESSION rocksdb_bulk_load = 1;
+INSERT INTO t1 VALUES (1, 'x'), (2, 'y');
+INSERT INTO t1 VALUES (3, 'x');
+SELECT @@session.rocksdb_bulk_load AS bulk_load_open;
+bulk_load_open
+1
+# Bulk load open in the other session: all paths must agree.
+all access paths agree: 1
+SET SESSION rocksdb_bulk_load = 0;
+# Bulk load finished: every path returns all rows.
+SELECT (SELECT COUNT(*) FROM t1 USE INDEX ()) AS tbl_all, (SELECT COUNT(*) FROM t1 FORCE INDEX (kb)) AS kb_all, (SELECT COUNT(*) FROM t1 FORCE INDEX (ka)) AS ka_all, (SELECT COUNT(*) FROM t1 IGNORE INDEX (kb, ka) WHERE b = 'x') AS tbl_x, (SELECT COUNT(a) FROM t1 FORCE INDEX (kb) WHERE b = 'x') AS kb_x;
+tbl_all	kb_all	ka_all	tbl_x	kb_x
+3	3	3	2	2
+SELECT a FROM t1 WHERE b = 'x';
+a
+1
+3
+DROP TABLE t1;

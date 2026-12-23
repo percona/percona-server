@@ -1,0 +1,212 @@
+# Row-level TTL (expiry_col) and ALTER TABLE: every change to how the stored
+# expiry time is computed rebuilds the table.
+--source include/have_rocksdb.inc
+--source include/have_debug.inc
+
+SET @saved_comment_inplace = @@GLOBAL.rocksdb_alter_table_comment_inplace;
+SET @saved_comment_instant =
+  @@GLOBAL.rocksdb_enable_instant_ddl_for_table_comment_changes;
+SET @saved_default_inplace = @@GLOBAL.rocksdb_alter_column_default_inplace;
+SET @saved_instant = @@GLOBAL.rocksdb_enable_instant_ddl;
+SET @saved_default_instant =
+  @@GLOBAL.rocksdb_enable_instant_ddl_for_column_default_changes;
+SET @saved_append_instant =
+  @@GLOBAL.rocksdb_enable_instant_ddl_for_append_column;
+
+CREATE TABLE t1 (id INT PRIMARY KEY, ts BIGINT UNSIGNED NOT NULL,
+  e BIGINT UNSIGNED NULL, v INT, KEY kv (v)) ENGINE=ROCKSDB
+  COMMENT='ttl_duration=100;ttl_col=ts;';
+INSERT INTO t1 VALUES
+  (1, UNIX_TIMESTAMP() - 1000, UNIX_TIMESTAMP() + 10000, 1),
+  (2, UNIX_TIMESTAMP() + 5000, UNIX_TIMESTAMP() - 100, 2),
+  (3, UNIX_TIMESTAMP() + 5000, NULL, 3);
+
+let $ddl = SELECT INDEX_NAME, KV_FORMAT_VERSION, TTL_DURATION, INDEX_FLAGS
+  FROM INFORMATION_SCHEMA.ROCKSDB_DDL WHERE TABLE_NAME = 't1'
+  ORDER BY INDEX_NAME;
+let $purge = SET GLOBAL rocksdb_force_flush_memtable_now = 1;
+let $compact = SET GLOBAL rocksdb_compact_cf = 'default';
+
+SET GLOBAL rocksdb_alter_table_comment_inplace = ON;
+SET GLOBAL rocksdb_enable_instant_ddl_for_table_comment_changes = ON;
+
+--echo #
+--echo # Adding expiry_col needs a table copy, even with the comment sysvars on
+--echo #
+--error ER_ALTER_OPERATION_NOT_SUPPORTED
+ALTER TABLE t1 COMMENT='ttl_duration=100;ttl_col=ts;expiry_col=e;',
+  ALGORITHM=INPLACE;
+--error ER_ALTER_OPERATION_NOT_SUPPORTED
+ALTER TABLE t1 COMMENT='ttl_duration=100;ttl_col=ts;expiry_col=e;',
+  ALGORITHM=INSTANT;
+--error ER_RDB_EXPIRY_COL_FORMAT
+ALTER TABLE t1 COMMENT='ttl_duration=100;ttl_col=ts;expiry_col=x;';
+ALTER TABLE t1 COMMENT='ttl_duration=100;ttl_col=ts;expiry_col=e;';
+eval $ddl;
+eval $purge;
+eval $compact;
+SELECT id FROM t1 FORCE INDEX (PRIMARY) ORDER BY id;
+SELECT id FROM t1 FORCE INDEX (kv) ORDER BY id;
+
+--echo #
+--echo # Comment changes that keep the expiry computation can stay in place
+--echo #
+ALTER TABLE t1 COMMENT='ttl_duration=100;ttl_col=ts;expiry_col=e;foo=bar;',
+  ALGORITHM=INPLACE;
+eval $ddl;
+
+--echo #
+--echo # Changing ttl_duration or ttl_col rewrites the rows
+--echo #
+INSERT INTO t1 VALUES (4, UNIX_TIMESTAMP() - 50, NULL, 4);
+--error ER_ALTER_OPERATION_NOT_SUPPORTED
+ALTER TABLE t1 COMMENT='ttl_duration=10;ttl_col=ts;expiry_col=e;',
+  ALGORITHM=INPLACE;
+ALTER TABLE t1 COMMENT='ttl_duration=10;ttl_col=ts;expiry_col=e;';
+eval $ddl;
+eval $purge;
+eval $compact;
+SELECT id FROM t1 FORCE INDEX (PRIMARY) ORDER BY id;
+SELECT id FROM t1 FORCE INDEX (kv) ORDER BY id;
+ALTER TABLE t1 ADD COLUMN ts2 BIGINT UNSIGNED NOT NULL DEFAULT 0;
+--error ER_ALTER_OPERATION_NOT_SUPPORTED
+ALTER TABLE t1 COMMENT='ttl_duration=10;ttl_col=ts2;expiry_col=e;',
+  ALGORITHM=INPLACE;
+ALTER TABLE t1 DROP COLUMN ts2;
+
+--echo #
+--echo # ADD INDEX in place takes the TTL field from the primary key
+--echo #
+INSERT INTO t1 VALUES (5, UNIX_TIMESTAMP() + 5000, UNIX_TIMESTAMP() - 100, 5),
+  (6, UNIX_TIMESTAMP() + 5000, UNIX_TIMESTAMP() + 10000, 6);
+ALTER TABLE t1 ADD INDEX ke (e), ALGORITHM=INPLACE;
+eval $ddl;
+eval $purge;
+eval $compact;
+SELECT id FROM t1 FORCE INDEX (PRIMARY) ORDER BY id;
+SELECT id FROM t1 FORCE INDEX (ke) ORDER BY id;
+--echo # ADD INDEX together with a comment change copies the table
+--error ER_ALTER_OPERATION_NOT_SUPPORTED
+ALTER TABLE t1 ADD INDEX kts (ts),
+  COMMENT='ttl_duration=20;ttl_col=ts;expiry_col=e;', ALGORITHM=INPLACE;
+ALTER TABLE t1 ADD INDEX kts (ts),
+  COMMENT='ttl_duration=20;ttl_col=ts;expiry_col=e;';
+eval $ddl;
+
+--echo #
+--echo # The expiry column cannot be dropped, renamed or made invalid
+--echo #
+--error ER_RDB_EXPIRY_COL_FORMAT
+ALTER TABLE t1 DROP COLUMN e;
+--error ER_RDB_EXPIRY_COL_FORMAT
+ALTER TABLE t1 RENAME COLUMN e TO e2;
+--error ER_RDB_EXPIRY_COL_FORMAT
+ALTER TABLE t1 MODIFY e BIGINT NULL;
+--echo # Renaming the column and the comment together is fine
+ALTER TABLE t1 RENAME COLUMN e TO e2,
+  COMMENT='ttl_duration=20;ttl_col=ts;expiry_col=e2;';
+ALTER TABLE t1 RENAME COLUMN e2 TO e,
+  COMMENT='ttl_duration=20;ttl_col=ts;expiry_col=e;';
+
+--echo #
+--echo # INSTANT ADD COLUMN keeps the expiry times
+--echo #
+SET GLOBAL rocksdb_enable_instant_ddl = ON;
+SET GLOBAL rocksdb_enable_instant_ddl_for_append_column = ON;
+INSERT INTO t1 VALUES (7, UNIX_TIMESTAMP() + 5000, UNIX_TIMESTAMP() - 100, 7);
+ALTER TABLE t1 ADD COLUMN w INT, ALGORITHM=INSTANT;
+INSERT INTO t1 VALUES (8, UNIX_TIMESTAMP() + 5000, UNIX_TIMESTAMP() - 100, 8, 8),
+  (9, UNIX_TIMESTAMP() + 5000, UNIX_TIMESTAMP() + 10000, 9, 9);
+eval $purge;
+eval $compact;
+SELECT id FROM t1 FORCE INDEX (PRIMARY) ORDER BY id;
+SELECT id FROM t1 FORCE INDEX (ke) ORDER BY id;
+ALTER TABLE t1 DROP COLUMN w;
+
+--echo #
+--echo # Removing expiry_col copies the table
+--echo #
+INSERT INTO t1 VALUES (10, UNIX_TIMESTAMP() - 1000, UNIX_TIMESTAMP() + 10000, 10);
+--error ER_ALTER_OPERATION_NOT_SUPPORTED
+ALTER TABLE t1 COMMENT='ttl_duration=20;ttl_col=ts;', ALGORITHM=INPLACE;
+ALTER TABLE t1 COMMENT='ttl_duration=20;ttl_col=ts;';
+eval $ddl;
+eval $purge;
+eval $compact;
+SELECT id FROM t1 FORCE INDEX (PRIMARY) ORDER BY id;
+DROP TABLE t1;
+
+--echo #
+--echo # A CURRENT_TIMESTAMP default on the expiry column applies to new rows
+--echo #
+SET GLOBAL rocksdb_alter_column_default_inplace = ON;
+SET GLOBAL rocksdb_enable_instant_ddl_for_column_default_changes = ON;
+CREATE TABLE t1 (id INT PRIMARY KEY, e TIMESTAMP NULL) ENGINE=ROCKSDB
+  COMMENT='expiry_col=e;';
+INSERT INTO t1 (id) VALUES (1);
+ALTER TABLE t1 MODIFY e TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP,
+  ALGORITHM=INSTANT;
+INSERT INTO t1 (id) VALUES (2);
+ALTER TABLE t1 MODIFY e TIMESTAMP NULL ON UPDATE CURRENT_TIMESTAMP;
+INSERT INTO t1 VALUES (3, NULL), (4, NULL);
+UPDATE t1 SET id = 5 WHERE id = 4;
+SHOW CREATE TABLE t1;
+eval $purge;
+eval $compact;
+SELECT id FROM t1 ORDER BY id;
+DROP TABLE t1;
+
+--echo #
+--echo # A table whose indexes lack the row TTL flag that its comment asks for,
+--echo # as created by a binary without row TTL, is copied by any ALTER
+--echo #
+SET SESSION debug = '+d,myrocks_skip_expiry_ts_flag';
+CREATE TABLE t1 (id INT PRIMARY KEY, e BIGINT UNSIGNED, v INT, KEY kv (v))
+  ENGINE=ROCKSDB COMMENT='expiry_col=e;';
+SET SESSION debug = '-d,myrocks_skip_expiry_ts_flag';
+eval $ddl;
+INSERT INTO t1 VALUES (1, UNIX_TIMESTAMP() - 100, 1),
+  (2, UNIX_TIMESTAMP() + 10000, 2);
+eval $purge;
+eval $compact;
+SELECT id FROM t1 ORDER BY id;
+--error ER_ALTER_OPERATION_NOT_SUPPORTED
+ALTER TABLE t1 ADD INDEX ke (e), ALGORITHM=INPLACE;
+ALTER TABLE t1 ADD INDEX ke (e);
+eval $ddl;
+eval $purge;
+eval $compact;
+SELECT id FROM t1 FORCE INDEX (PRIMARY) ORDER BY id;
+SELECT id FROM t1 FORCE INDEX (kv) ORDER BY id;
+DROP TABLE t1;
+
+--echo #
+--echo # TRUNCATE, RENAME and CREATE TABLE ... LIKE keep the row TTL
+--echo #
+CREATE TABLE t1 (id INT PRIMARY KEY, e BIGINT UNSIGNED, v INT, KEY kv (v))
+  ENGINE=ROCKSDB COMMENT='expiry_col=e;';
+TRUNCATE TABLE t1;
+RENAME TABLE t1 TO t2;
+CREATE TABLE t1 LIKE t2;
+SELECT TABLE_NAME, INDEX_NAME, KV_FORMAT_VERSION, INDEX_FLAGS
+  FROM INFORMATION_SCHEMA.ROCKSDB_DDL WHERE TABLE_SCHEMA = 'test'
+  ORDER BY TABLE_NAME, INDEX_NAME;
+INSERT INTO t1 VALUES (1, UNIX_TIMESTAMP() - 100, 1),
+  (2, UNIX_TIMESTAMP() + 10000, 2);
+INSERT INTO t2 VALUES (1, UNIX_TIMESTAMP() - 100, 1),
+  (2, UNIX_TIMESTAMP() + 10000, 2);
+eval $purge;
+eval $compact;
+SELECT id FROM t1 FORCE INDEX (kv);
+SELECT id FROM t2 FORCE INDEX (kv);
+DROP TABLE t1, t2;
+
+SET GLOBAL rocksdb_alter_table_comment_inplace = @saved_comment_inplace;
+SET GLOBAL rocksdb_enable_instant_ddl_for_table_comment_changes =
+  @saved_comment_instant;
+SET GLOBAL rocksdb_alter_column_default_inplace = @saved_default_inplace;
+SET GLOBAL rocksdb_enable_instant_ddl = @saved_instant;
+SET GLOBAL rocksdb_enable_instant_ddl_for_column_default_changes =
+  @saved_default_instant;
+SET GLOBAL rocksdb_enable_instant_ddl_for_append_column =
+  @saved_append_instant;

@@ -22,6 +22,8 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstdint>
+#include <limits>
 #include <map>
 #include <string>
 #include <unordered_map>
@@ -414,6 +416,7 @@ class Rdb_key_def {
   uint get_key_parts() const { return m_key_parts; }
 
   uint get_ttl_field_index() const { return m_ttl_field_index; }
+  uint get_expiry_field_index() const { return m_expiry_field_index; }
 
   /*
     Get a field object for key part #part_no
@@ -462,11 +465,17 @@ class Rdb_key_def {
   // bit flags which denote myrocks specific fields stored in the record
   // currently only used for TTL.
   enum INDEX_FLAG {
+    // 8-byte TTL base timestamp; the record expires at timestamp +
+    // ttl_duration.
     TTL_FLAG = 1 << 0,
+
+    // 8-byte absolute expiry timestamp (row TTL). UINT64_MAX means the record
+    // never expires. Mutually exclusive with TTL_FLAG.
+    EXPIRY_TS_FLAG = 1 << 1,
 
     // MAX_FLAG marks where the actual record starts
     // This flag always needs to be set to the last index flag enum.
-    MAX_FLAG = TTL_FLAG << 1,
+    MAX_FLAG = EXPIRY_TS_FLAG << 1,
   };
 
   // Set of flags to ignore when comparing two CF-s and determining if
@@ -564,6 +573,12 @@ class Rdb_key_def {
     //  - NO_PAD collations should not use the space padded encoding
     PRIMARY_FORMAT_VERSION_COLL = 15,
     PRIMARY_FORMAT_VERSION_LATEST = PRIMARY_FORMAT_VERSION_COLL,
+    // This change includes:
+    //  - The 8-byte TTL field holds the absolute expiry time of the row
+    //    (EXPIRY_TS_FLAG). Only used by indexes of tables with expiry_col, so
+    //    that older binaries refuse to open them.
+    PRIMARY_FORMAT_VERSION_EXPIRY_TS = 16,
+    PRIMARY_FORMAT_VERSION_MAX = PRIMARY_FORMAT_VERSION_EXPIRY_TS,
 
     SECONDARY_FORMAT_VERSION_INITIAL = 10,
     // This change the SK format to include unpack_info.
@@ -590,6 +605,11 @@ class Rdb_key_def {
     // field in "unpack_info".
     SECONDARY_FORMAT_VERSION_COLL = 16,
     SECONDARY_FORMAT_VERSION_LATEST = SECONDARY_FORMAT_VERSION_COLL,
+    // This change includes:
+    //  - The 8-byte TTL field holds the absolute expiry time of the row
+    //    (EXPIRY_TS_FLAG). Only used by indexes of tables with expiry_col.
+    SECONDARY_FORMAT_VERSION_EXPIRY_TS = 17,
+    SECONDARY_FORMAT_VERSION_MAX = SECONDARY_FORMAT_VERSION_EXPIRY_TS,
   };
 
   // Stores if the secondary index keys are covered for index scans or not.
@@ -609,7 +629,32 @@ class Rdb_key_def {
                                             std::string &ttl_column,
                                             uint &ttl_field_index,
                                             bool skip_checks = false);
-  inline bool has_ttl() const { return m_ttl_duration > 0; }
+  [[nodiscard]] static uint extract_expiry_col(const TABLE &table_arg,
+                                               const Rdb_tbl_def &tbl_def_arg,
+                                               std::string &expiry_column,
+                                               uint &expiry_field_index,
+                                               bool skip_checks = false);
+  inline bool has_ttl() const {
+    return m_ttl_duration > 0 || uses_absolute_expiry();
+  }
+  inline bool uses_absolute_expiry() const {
+    return has_index_flag(m_index_flags_bitmap, EXPIRY_TS_FLAG);
+  }
+  inline enum INDEX_FLAG ttl_flag() const {
+    return uses_absolute_expiry() ? EXPIRY_TS_FLAG : TTL_FLAG;
+  }
+  /*
+    Whether a record whose TTL field holds ttl_ts has expired at cutoff_ts.
+    UINT64_MAX never expires. For EXPIRY_TS_FLAG indexes ttl_ts is the final
+    expiry time, so the TTL duration (already folded in at write time) must
+    not be added again.
+  */
+  static bool is_ttl_expired(uint64 ttl_ts, bool absolute_expiry,
+                             uint64 ttl_duration, uint64 cutoff_ts) {
+    if (ttl_ts == std::numeric_limits<uint64_t>::max()) return false;
+    if (absolute_expiry) return ttl_ts <= cutoff_ts;
+    return ttl_ts + ttl_duration <= cutoff_ts;
+  }
 
   [[nodiscard]] uint extract_partial_index_info(const TABLE &table_arg,
                                                 const Rdb_tbl_def &tbl_def_arg);
@@ -622,6 +667,7 @@ class Rdb_key_def {
   }
 
   static bool has_index_flag(uint32 index_flags, enum INDEX_FLAG flag);
+  static uint32 calculate_ttl_rec_offset(uint32 index_flags);
   static uint32 calculate_index_flag_offset(uint32 index_flags,
                                             enum INDEX_FLAG flag,
                                             uint *const field_length = nullptr);
@@ -976,6 +1022,9 @@ class Rdb_key_def {
   /* TTL column (if defined by user, otherwise implicit TTL is used) */
   std::string m_ttl_column;
 
+  /* Row expiry column (expiry_col), empty if the table has no row TTL */
+  std::string m_expiry_column;
+
   /* Maximum total length of mem-comparable blob keys */
   uint m_max_blob_length;
 
@@ -1017,6 +1066,12 @@ class Rdb_key_def {
     Default is UINT_MAX to denote that it does not exist.
   */
   uint m_ttl_field_index;
+
+  /*
+    Index of the expiry column in table->s->fields, if it exists.
+    Default is UINT_MAX to denote that it does not exist.
+  */
+  uint m_expiry_field_index;
 
   uint m_partial_index_keyparts;
 

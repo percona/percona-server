@@ -1,0 +1,49 @@
+--source include/have_rocksdb.inc
+--source include/have_debug.inc
+
+--echo #
+--echo # PS-11694: ANALYZE TABLE takes the number of rows in the memtable from
+--echo # an estimate that can be 0 while its scan finds keys there. The index
+--echo # then had distinct keys but no rows, and nothing could be scaled down
+--echo # to its number of rows. An index has at least the rows that the scan
+--echo # read, so that is its number of rows then.
+--echo # Expected: ANALYZE TABLE succeeds and reports the rows and the distinct
+--echo # keys that it read: all 5, or the 2 of the row cap.
+--echo #
+
+SET SESSION information_schema_stats_expiry = 0;
+SET @save_use_scan = @@global.rocksdb_table_stats_use_table_scan;
+SET @save_max_rows = @@global.rocksdb_table_stats_max_num_rows_scanned;
+SET @save_sampling_pct = @@global.rocksdb_table_stats_sampling_pct;
+SET @save_memtable_stats = @@global.rocksdb_force_compute_memtable_stats;
+# Count every key that is scanned, so that the scan finds distinct keys.
+SET GLOBAL rocksdb_table_stats_sampling_pct = 100;
+# Report the number of rows in the index statistics, without the estimate
+# for the memtable.
+SET GLOBAL rocksdb_force_compute_memtable_stats = OFF;
+
+CREATE TABLE t1 (pk INT PRIMARY KEY, a INT, KEY ka (a)) ENGINE=ROCKSDB;
+INSERT INTO t1 VALUES (1, 1), (2, 2), (3, 3), (4, 4), (5, 5);
+
+--let $show_stats = SELECT t.TABLE_ROWS, s.INDEX_NAME, s.CARDINALITY FROM INFORMATION_SCHEMA.TABLES t JOIN INFORMATION_SCHEMA.STATISTICS s USING (TABLE_SCHEMA, TABLE_NAME) WHERE t.TABLE_SCHEMA = 'test' AND t.TABLE_NAME = 't1' ORDER BY s.INDEX_NAME
+
+SET SESSION debug = "+d,myrocks_simulate_zero_memtable_count";
+--echo # The default: a scan of the memtable only.
+ANALYZE TABLE t1;
+--eval $show_stats
+--echo # A scan of the table.
+SET GLOBAL rocksdb_table_stats_use_table_scan = ON;
+ANALYZE TABLE t1;
+--eval $show_stats
+--echo # A scan of the table with a row cap.
+SET GLOBAL rocksdb_table_stats_max_num_rows_scanned = 2;
+ANALYZE TABLE t1;
+--eval $show_stats
+SET SESSION debug = "-d,myrocks_simulate_zero_memtable_count";
+SELECT COUNT(*) FROM t1;
+
+SET GLOBAL rocksdb_table_stats_use_table_scan = @save_use_scan;
+SET GLOBAL rocksdb_table_stats_max_num_rows_scanned = @save_max_rows;
+SET GLOBAL rocksdb_table_stats_sampling_pct = @save_sampling_pct;
+SET GLOBAL rocksdb_force_compute_memtable_stats = @save_memtable_stats;
+DROP TABLE t1;

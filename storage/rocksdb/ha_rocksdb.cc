@@ -570,6 +570,40 @@ static bool rocksdb_pause_background_work = false;
 static Rds_mysql_mutex rdb_block_cache_resize_mutex;
 static Rds_mysql_mutex rdb_bottom_pri_background_compactions_resize_mutex;
 
+/*
+  Serialises the IngestExternalFiles() calls of bulk loads (PS-10353).
+
+  RocksDB registers every ingestion job as one pseudo-compaction per output
+  level that spans the whole key range of all the files of the job
+  (ExternalSstFileIngestionJob::RegisterRange() in
+  rocksdb/db/external_sst_file_ingestion_job.cc:542, called from
+  DBImpl::IngestExternalFiles() in rocksdb/db/db_impl/db_impl.cc:6047, at
+  RocksDB commit bbf8e6f42). The index ids of a table are not contiguous (ADD
+  INDEX, partitions), so the files of two concurrent bulk loads can interleave
+  without overlapping, and each job then sees the range of the other as a
+  running compaction. It cannot place its files at Lmax and is refused with
+  "Global seqno is required, but disabled"
+  (external_sst_file_ingestion_job.cc:1146), because MyRocks ingests with
+  allow_global_seqno=false. Running one ingest at a time removes this.
+
+  The mutex is held only around the IngestExternalFiles() calls, never across
+  the compactions, memtable flushes and backoff sleeps of the ingest retry
+  (ingest_bulk_load_files()), so each wait is short: the sessions ahead hold it
+  for one IngestExternalFiles() call each (which itself may wait for a write
+  stall inside RocksDB). The wait is not killable.
+
+  Lock order: the caller may hold MDL and no MyRocks mutex
+  (Rdb_bulk_load_manager::m_mutex, the transaction list, dictionary and
+  drop-index mutexes are all released before commit_bulk_load() ingests).
+  Inside the mutex RocksDB takes its DB mutex and may call
+  Rdb_event_listener::OnExternalFileIngested() and
+  Rdb_sst_partitioner_factory::CreatePartitioner(), which take the
+  Rdb_ddl_manager rwlock or the partitioner index-id mutex, never this mutex;
+  no holder of those locks waits for this mutex. Nothing inside the ingest waits
+  for MDL.
+*/
+static Rds_mysql_mutex rdb_bulk_load_ingest_mutex;
+
 static void rocksdb_set_pause_background_work(
     my_core::THD *const thd MY_ATTRIBUTE((__unused__)),
     struct SYS_VAR *const var MY_ATTRIBUTE((__unused__)),
@@ -4038,6 +4072,25 @@ class Rdb_transaction {
   };
 
   /*
+    Calls IngestExternalFiles() under rdb_bulk_load_ingest_mutex, see the
+    comment there for why ingests must not run concurrently.
+  */
+  rocksdb::Status ingest_external_files_serialised(
+      const std::vector<rocksdb::IngestExternalFileArg> &args) {
+    if (mysql_mutex_trylock(&rdb_bulk_load_ingest_mutex) != 0) {
+      PSI_stage_info old_stage;
+      m_thd->enter_stage(&stage_waiting_for_bulk_load_ingest, &old_stage,
+                         __func__, __FILE__, __LINE__);
+      RDB_MUTEX_LOCK_CHECK(rdb_bulk_load_ingest_mutex);
+      m_thd->enter_stage(&old_stage, nullptr, __func__, __FILE__, __LINE__);
+    }
+    DEBUG_SYNC(m_thd, "rocksdb.bulk_load_ingest_locked");
+    const rocksdb::Status s = rdb->IngestExternalFiles(args);
+    RDB_MUTEX_UNLOCK_CHECK(rdb_bulk_load_ingest_mutex);
+    return s;
+  }
+
+  /*
     Ingest one set of bulk-load files. Debug builds can make the ingest refuse
     the files without calling RocksDB, so that the files are not moved.
   */
@@ -4058,7 +4111,7 @@ class Rdb_transaction {
           Rdb_sst_info::k_ingest_requires_flush);
     }
 #endif
-    return rdb->IngestExternalFiles(args);
+    return ingest_external_files_serialised(args);
   }
 
   /* Key range of a file to ingest, see bulk_load_files_overlap_rows(). */
@@ -8719,6 +8772,8 @@ static int rocksdb_init_internal(void *const p) {
   rdb_bottom_pri_background_compactions_resize_mutex.init(
       rdb_bottom_pri_background_compactions_resize_mutex_key,
       MY_MUTEX_INIT_FAST);
+  rdb_bulk_load_ingest_mutex.init(rdb_bulk_load_ingest_mutex_key,
+                                  MY_MUTEX_INIT_FAST);
   Rdb_transaction_list::init();
 
   DBUG_EXECUTE_IF("rocksdb_init_failure_mutexes_initialized",
@@ -9443,6 +9498,7 @@ static int rocksdb_shutdown(bool minimalShutdown) {
 
   rdb_block_cache_resize_mutex.destroy();
   rdb_bottom_pri_background_compactions_resize_mutex.destroy();
+  rdb_bulk_load_ingest_mutex.destroy();
   rdb_collation_data_mutex.destroy();
   rdb_mem_cmp_space_mutex.destroy();
 

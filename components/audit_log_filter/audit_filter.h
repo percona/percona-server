@@ -41,13 +41,18 @@ class AuditEventFilter {
    *
    * @param rule Filtering rule
    * @param audit_record Audit record
+   * @param replacement_rule Replacement rule of the session the event belongs
+   *                         to, nullptr when the session uses the rule.
+   *                         Updated when the event activates a replacement
+   *                         rule or switches back to the rule.
    * @param is_aborted Tells whether the event is aborted when it satisfies
    *                   the 'abort' condition. Called for such an event only.
    * @return Action which should be applied to a record by audit filter,
    *         one of actions defined by @ref AuditAction
    */
   [[nodiscard]] static AuditAction apply(
-      AuditRule *rule, AuditRecordVariant &audit_record,
+      const AuditRule *rule, AuditRecordVariant &audit_record,
+      const AuditRule *&replacement_rule,
       const std::function<bool()> &is_aborted) noexcept;
 };
 

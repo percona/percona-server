@@ -57,6 +57,14 @@ enum class AuditLogEncryptionType {
   TypesCount  // This item must be last in the list
 };
 
+struct CurrentLog {
+  std::string name;
+  bool empty{false};
+  // A closed log next to the open one, which a rotation could not rename
+  // yet. Its records precede those of the open log.
+  std::string not_rotated{};
+};
+
 class LogWriterBase {
  public:
   explicit LogWriterBase(
@@ -90,11 +98,14 @@ class LogWriterBase {
    *
    * @param record Audit record represented as an instance of
    *               @ref AuditRecordVariant
+   * @return false if the log is not open, for example after a failed reopen
+   *         on rotation, and cannot be opened now. Nothing is written in that
+   *         case, and the caller counts the event as lost.
    * @throw std::exception if the record cannot be formatted, for example
    *        when memory cannot be allocated. Nothing is written in that case,
    *        and the caller counts the event as lost.
    */
-  void write(const AuditRecordVariant &record);
+  bool write(const AuditRecordVariant &record);
 
   /**
    * @brief Write audit record to log.
@@ -126,6 +137,16 @@ class LogWriterBase {
    */
   [[nodiscard]] virtual uint64_t get_log_size() const noexcept = 0;
 
+  // Hold this lock while capturing directory names and opening the current
+  // file. Archive parsing and decryption happen after the lock is released.
+  [[nodiscard]] std::unique_lock<std::mutex> lock_file_snapshot() const {
+    return std::unique_lock(m_write_mutex);
+  }
+  [[nodiscard]] virtual CurrentLog get_current_log(
+      const std::unique_lock<std::mutex> &) const {
+    return {};
+  }
+
   /**
    * @brief Get log formatter associated with the log writer.
    *
@@ -141,6 +162,22 @@ class LogWriterBase {
    * @brief Init log formatter.
    */
   void init_formatter() noexcept;
+
+  /**
+   * @brief Check if the log is open for writing, called with m_write_mutex
+   *        held.
+   *
+   * @return true in case records can be written, false otherwise
+   */
+  [[nodiscard]] virtual bool is_opened() const noexcept { return true; }
+
+  /**
+   * @brief Try to open a log that is not open, called with m_write_mutex
+   *        held before a record is written.
+   *
+   * @return true in case the log is open now, false otherwise
+   */
+  [[nodiscard]] virtual bool try_reopen() noexcept { return false; }
 
   /**
    * @brief Mutex serializing record formatting with writer state changes.

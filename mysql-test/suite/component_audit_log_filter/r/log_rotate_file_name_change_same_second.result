@@ -1,0 +1,58 @@
+#
+# PS-11934: logs rotated in the same second before and after a change of
+# audit_log_filter.file get different sequence numbers, and
+# audit_log_read() returns their records in the order they were written
+#
+CREATE TABLE t1 (c1 INT);
+SELECT audit_log_filter_set_filter('log_inserts', '{"filter": {"class": {"name": "table_access", "event": {"name": "insert", "log": true}}}}');
+audit_log_filter_set_filter('log_inserts', '{"filter": {"class": {"name": "table_access", "event": {"name": "insert", "log": true}}}}')
+OK
+SELECT audit_log_filter_set_user('%', 'log_inserts');
+audit_log_filter_set_user('%', 'log_inserts')
+OK
+SELECT @@global.audit_log_filter.file;
+@@global.audit_log_filter.file
+audit_filter.zzz
+# A directory with the name of a rotated log does not take part in the
+# numbering
+INSERT INTO t1 VALUES (1);
+SET SESSION DEBUG = '+d,audit_log_filter_debug_timestamp';
+SELECT audit_log_rotate();
+audit_log_rotate()
+audit_filter.20220809T100100.zzz
+SET SESSION DEBUG = '-d,audit_log_filter_debug_timestamp';
+#
+# The debug rotation time is the same after a restart
+# restart: --loose-audit_log_filter.file=audit_filter.log
+SELECT @@global.audit_log_filter.file;
+@@global.audit_log_filter.file
+audit_filter.log
+INSERT INTO t1 VALUES (2);
+SET SESSION DEBUG = '+d,audit_log_filter_debug_timestamp';
+SELECT audit_log_rotate();
+audit_log_rotate()
+audit_filter.20220809T100100-1.log
+SET SESSION DEBUG = '-d,audit_log_filter_debug_timestamp';
+INSERT INTO t1 VALUES (3);
+SELECT JSON_EXTRACT(audit_log_read('{"start": {"timestamp": "2000-01-01 00:00:00"}}'), '$[*].table_access_data.query') AS queries;
+queries
+["INSERT INTO t1 VALUES (1)", "INSERT INTO t1 VALUES (2)", "INSERT INTO t1 VALUES (3)"]
+SELECT audit_log_read('null');
+audit_log_read('null')
+OK
+#
+# Two logs which have the rotation time and the sequence number in
+# common are read in the order of their first records
+SELECT audit_log_rotate() IS NOT NULL AS rotated;
+rotated
+1
+SELECT JSON_EXTRACT(audit_log_read('{"start": {"timestamp": "2000-01-01 00:00:00"}}'), '$[*].marker') AS markers;
+markers
+["first", "second"]
+SELECT audit_log_read('null');
+audit_log_read('null')
+OK
+#
+# Cleanup
+DROP TABLE t1;
+# restart:

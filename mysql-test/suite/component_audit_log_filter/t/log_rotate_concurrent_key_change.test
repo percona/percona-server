@@ -1,0 +1,61 @@
+--source include/have_component_audit_log.inc
+--source include/have_component_keyring_file.inc
+--source suite/component_keyring_file/inc/setup_component.inc
+--source ../inc/audit_tables_init.inc
+--source ../inc/audit_comp_install.inc
+--disable_query_log
+--disable_result_log
+CREATE TABLE key_rotation_events (n INT);
+SELECT audit_log_filter_set_filter('inserts','{"filter":{"class":{"name":"table_access","event":{"name":"insert","log":true}}}}');
+SELECT audit_log_filter_set_user('%','inserts');
+--source clean_all_audit_logs.inc
+--disable_query_log
+--disable_result_log
+# The file name and cipher must use the same snapshot on every open.
+if (`SELECT COUNT(*) FROM performance_schema.global_variables WHERE VARIABLE_NAME='debug'`) {
+  SET SESSION DEBUG='+d,audit_log_filter_trace_active_key_read';
+  --let $archive = `SELECT audit_log_rotate()`
+  SET SESSION DEBUG='-d,audit_log_filter_trace_active_key_read';
+  --let $assert_file = $MYSQLTEST_VARDIR/log/mysqld.1.err
+  --let $assert_select = Audit active encryption key read
+  --let $assert_text = One key lookup per encrypted rotation
+  --let $assert_count = 1
+  --let $include_silent = 1
+  --source include/assert_grep.inc
+  --let $include_silent = 0
+}
+delimiter |;
+CREATE PROCEDURE rotate_batch()
+BEGIN
+  DECLARE n INT DEFAULT 0;
+  WHILE n < 32 DO
+    INSERT INTO key_rotation_events VALUES (n);
+    IF audit_log_rotate() NOT REGEXP '[0-9]{8}T[0-9]{6}' THEN
+      SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Invalid archive name';
+    END IF;
+    SET n = n + 1;
+  END WHILE;
+END|
+delimiter ;|
+connect (rotator,localhost,root,,);
+send CALL rotate_batch();
+connection default;
+SELECT audit_log_encryption_password_set('rotate_key_one');
+SELECT audit_log_encryption_password_set('rotate_key_two');
+connection rotator;
+reap;
+disconnect rotator;
+connection default;
+SET @events = audit_log_read('{"start":{"timestamp":"2000-01-01 00:00:00"}}');
+if (`SELECT NOT (JSON_LENGTH(JSON_EXTRACT(@events,'$[*].table_access_data.query')) <=> 32)`) {
+  --die Failed to read all records across the key changes
+}
+SELECT audit_log_read('null');
+DROP TABLE key_rotation_events;
+DROP PROCEDURE rotate_batch;
+--enable_result_log
+--enable_query_log
+--echo Concurrent rotations and key changes completed
+--source ../inc/audit_comp_uninstall.inc
+--source ../inc/audit_tables_cleanup.inc
+--source suite/component_keyring_file/inc/teardown_component.inc

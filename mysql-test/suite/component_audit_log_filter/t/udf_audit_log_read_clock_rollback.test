@@ -1,0 +1,42 @@
+--echo #
+--echo # PS-11934: exact bookmarks after a backward step of the clock. The
+--echo # archive has a record after the first one of the next log, which is
+--echo # still open: its array of records is not closed.
+--echo #
+--source include/have_component_audit_log.inc
+--source include/have_debug.inc
+--source ../inc/audit_tables_init.inc
+--let $dir = `SELECT @@datadir`
+--remove_files_wildcard $dir audit_filter*
+--write_file $dir/audit_filter.20201025T025959.log
+[{"timestamp":"2020-10-25 02:01:00","id":1,"marker":"first"},{"timestamp":"2020-10-25 02:58:00","id":2,"marker":"wanted"}]
+EOF
+--write_file $dir/audit_filter.log
+[{"timestamp":"2020-10-25 02:05:00","id":3,"marker":"later"},{"timestamp":"2020-10-25 03:00:00","id":4,"marker":"end"}
+EOF
+--source ../inc/audit_comp_install.inc
+
+--echo # The bookmark is after the start of both logs, and the archive is not
+--echo # read yet. The later log is searched first, then the archive, where
+--echo # the record is not the first one.
+SELECT JSON_EXTRACT(audit_log_read('{"timestamp":"2020-10-25 02:58:00","id":2}'),'$[*].marker') AS in_archive;
+SELECT audit_log_read('null');
+
+--echo # The archive was read to its end, so its last timestamp is known. A
+--echo # bookmark after it is not searched in the archive, which cannot be
+--echo # opened now.
+SET SESSION DEBUG='+d,audit_log_filter_fail_archive_payload_open';
+SELECT JSON_EXTRACT(audit_log_read('{"timestamp":"2020-10-25 03:00:00","id":4}'),'$[*].marker') AS after_archive;
+SELECT audit_log_read('null');
+SELECT audit_log_read('{"timestamp":"2020-10-25 03:00:00","id":5}') AS no_such_record;
+SELECT audit_log_read('null');
+--echo # A bookmark which can be in the archive is
+--error ER_UDF_ERROR
+SELECT audit_log_read('{"timestamp":"2020-10-25 02:58:00","id":5}');
+SET SESSION DEBUG='-d,audit_log_filter_fail_archive_payload_open';
+
+--echo #
+--echo # Cleanup
+--source ../inc/audit_comp_uninstall.inc
+--remove_files_wildcard $dir audit_filter*
+--source ../inc/audit_tables_cleanup.inc

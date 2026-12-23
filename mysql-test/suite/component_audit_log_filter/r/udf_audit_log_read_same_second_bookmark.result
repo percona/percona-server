@@ -1,0 +1,22 @@
+CREATE TABLE t1 (i INT);
+SELECT audit_log_filter_set_filter('ins','{"filter":{"class":{"name":"table_access","event":{"name":"insert","log":true}}}}');
+audit_log_filter_set_filter('ins','{"filter":{"class":{"name":"table_access","event":{"name":"insert","log":true}}}}')
+OK
+SELECT audit_log_filter_set_user('%','ins');
+audit_log_filter_set_user('%','ins')
+OK
+SET SESSION DEBUG='+d,audit_log_filter_bookmark_fixed_second';
+INSERT INTO t1 VALUES (1);
+SET @first=audit_log_read_bookmark();
+INSERT INTO t1 VALUES (2);
+SET @second=audit_log_read_bookmark();
+SELECT @first=@second AS equal_bookmarks;
+equal_bookmarks
+0
+SELECT JSON_EXTRACT(audit_log_read(@second),'$[*].table_access_data.query') AS from_second;
+from_second
+["INSERT INTO t1 VALUES (2)"]
+SELECT audit_log_read('null');
+audit_log_read('null')
+OK
+DROP TABLE t1;

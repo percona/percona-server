@@ -1,0 +1,3 @@
+--loose-audit_log_filter.format=JSON
+--loose-audit_log_filter.strategy=SYNCHRONOUS
+--loose-audit_log_filter.max_size=4096

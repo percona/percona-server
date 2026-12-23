@@ -26,6 +26,8 @@
 #include "components/audit_log_filter/audit_record.h"
 
 #include <atomic>
+#include <cstdint>
+#include <limits>
 #include <memory>
 
 extern SERVICE_TYPE(log_builtins) * log_bi;
@@ -123,15 +125,43 @@ class AuditLogFilter {
   void on_audit_log_rotate_requested(
       log_writer::FileRotationResult *result = nullptr) noexcept;
 
+  bool set_encryption_password(const std::string &password);
+
   /**
    * @brief Handle encryption password pruning request.
    */
   void on_encryption_password_prune_requested() noexcept;
 
   /**
+   * @brief Do the pruning that the system variables update callbacks asked
+   *        for before there was an instance, once the INSTALL COMPONENT
+   *        statement the current session executes has succeeded.
+   *
+   * The callbacks ask for it when the server applies a persisted value, as
+   * they do on server start, or when another session sets a variable
+   * meanwhile. The server may still reject the statement after it has
+   * initialized the component, and unloads the component then: a SET list is
+   * checked only after the components are loaded, and a component loaded
+   * later by the same statement may fail. Does nothing when the component is
+   * not being installed by a statement, as on server start.
+   */
+  void prune_after_install() noexcept;
+
+  /**
+   * @brief Handle the start of a log rotation, before the current log is
+   *        renamed.
+   */
+  void on_audit_log_rotation_started() noexcept;
+
+  /**
    * @brief Handle successful log rotation event.
    */
   void on_audit_log_rotated() noexcept;
+
+  /**
+   * @brief Handle removal of rotated log files by pruning.
+   */
+  void on_audit_log_pruned() noexcept;
 
  private:
   void get_connection_attrs(MYSQL_THD thd, AuditRecordVariant &audit_record);
@@ -220,15 +250,35 @@ class AuditLogFilter {
                             Security_context_handle *ctx) noexcept;
 
  private:
+  /**
+   * @brief Prune as prune_after_install() asked, if the event is the
+   *        successful end of that INSTALL COMPONENT statement.
+   *
+   * @param event Query event info
+   */
+  void handle_install_end(
+      const mysql_event_tracking_query_data *event) noexcept;
+
+  /**
+   * @brief Release the services acquired by init().
+   */
+  void release_services() noexcept;
+
   std::unique_ptr<AuditRuleRegistry> m_audit_rules_registry;
   std::unique_ptr<AuditUdf> m_audit_udf;
   std::unique_ptr<log_writer::LogWriterBase> m_log_writer;
   std::unique_ptr<AuditLogReader> m_log_reader;
   std::atomic_bool m_is_active;
 
-  SERVICE_TYPE(mysql_thd_security_context) * m_security_context_srv;
-  SERVICE_TYPE(mysql_security_context_options) * m_security_context_opts_srv;
-  SERVICE_TYPE(global_grants_check) * m_grants_check_srv;
+  static constexpr uint64_t kNoInstallConnection =
+      std::numeric_limits<uint64_t>::max();
+  // The session installing the component, until its statement ends
+  std::atomic<uint64_t> m_install_connection_id{kNoInstallConnection};
+
+  SERVICE_TYPE(mysql_thd_security_context) * m_security_context_srv{nullptr};
+  SERVICE_TYPE(mysql_security_context_options) * m_security_context_opts_srv{
+                                                     nullptr};
+  SERVICE_TYPE(global_grants_check) * m_grants_check_srv{nullptr};
 };
 
 /**

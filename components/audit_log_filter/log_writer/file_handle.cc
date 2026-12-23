@@ -33,16 +33,45 @@
 #include <cstring>
 #include <ctime>
 #include <iomanip>
+#include <limits>
 #include <regex>
 #include <sstream>
 #include <string>
+#include "my_systime.h"
 
 namespace {
 const std::string kRotationTimeFormat{"%Y%m%dT%H%M%S"};
 
-bool is_regular_file(const std::filesystem::directory_entry &entry) noexcept {
-  std::error_code ec;
-  return entry.is_regular_file(ec) && !ec;
+/**
+ * @brief Check if a file is named as the not rotated log file.
+ *
+ * The log file is named as audit_log_filter.file, followed by .gz when it is
+ * compressed and by .<key id>.enc when it is encrypted. The key ID is the
+ * timestamp and the sequence number of the encryption options. The log
+ * settings may have changed since the file was written, so the name is taken
+ * with any of these suffixes. Every other file that only starts with the same
+ * name is not the log file, such as a copy with one more extension.
+ *
+ * @param file_name Name of the file
+ * @param log_file_name Value of audit_log_filter.file
+ * @param[out] has_key_id true in case the name has a key ID, the file has to
+ *                        be an encrypted one then
+ * @return true in case the file is named as the not rotated log file
+ */
+bool is_not_rotated_log_file_name(const std::string &file_name,
+                                  const std::string &log_file_name,
+                                  bool &has_key_id) noexcept {
+  static const std::regex suffixes_regex{R"((\.gz)?(\.\d{8}T\d{6}-\d+\.enc)?)"};
+  std::smatch suffixes;
+
+  if (file_name.compare(0, log_file_name.length(), log_file_name) != 0 ||
+      !std::regex_match(file_name.cbegin() + log_file_name.length(),
+                        file_name.cend(), suffixes, suffixes_regex)) {
+    return false;
+  }
+
+  has_key_id = suffixes[2].matched;
+  return true;
 }
 
 bool get_entry_file_size(const std::filesystem::directory_entry &entry,
@@ -58,7 +87,7 @@ bool get_entry_file_size(const std::filesystem::directory_entry &entry,
 
 template <typename Callback>
 bool for_each_directory_entry(const std::string &working_dir_name,
-                              const Callback &callback) noexcept {
+                              const Callback &callback) noexcept try {
   std::error_code ec;
   auto it = std::filesystem::directory_iterator(working_dir_name, ec);
   const auto end = std::filesystem::directory_iterator{};
@@ -83,6 +112,8 @@ bool for_each_directory_entry(const std::string &working_dir_name,
   }
 
   return true;
+} catch (...) {
+  return false;
 }
 
 class FileHandleLockGuard {
@@ -113,6 +144,12 @@ static PSI_mutex_info mutex_list[] = {
 
 namespace audit_log_filter::log_writer {
 
+const char *FileRotationResult::reason(char *buffer,
+                                       size_t size) const noexcept {
+  return status_string.empty() ? my_strerror(buffer, size, error_code)
+                               : status_string.c_str();
+}
+
 FileHandle::~FileHandle() noexcept {
   if (m_lock_initialized) {
     mysql_mutex_destroy(&m_lock);
@@ -122,9 +159,19 @@ FileHandle::~FileHandle() noexcept {
 bool FileHandle::open_file(const std::filesystem::path &file_path,
                            bool direct_io, bool flush_on_write) noexcept {
   assert(m_file < 0 && m_path.empty());
-  m_path = std::move(file_path);
+
+  DBUG_EXECUTE_IF("audit_log_filter_file_open_failure", { return false; });
+
+  std::string path_str;
+  try {
+    path_str = file_path.string();
+    m_path = file_path;
+  } catch (const std::bad_alloc &) {
+    m_path.clear();
+    errno = ENOMEM;
+    return false;
+  }
   m_flush_on_write = false;
-  const auto path_str = m_path.string();
 
 #ifdef O_DIRECT
   if (direct_io) {
@@ -285,7 +332,7 @@ uint64_t FileHandle::get_file_size() const noexcept {
   return size == MY_FILEPOS_ERROR ? 0 : static_cast<uint64_t>(size);
 }
 
-std::filesystem::path FileHandle::get_file_path() const noexcept {
+std::filesystem::path FileHandle::get_file_path() const {
   FileHandleLockGuard lock_guard{&m_lock};
   if (m_file < 0) {
     return {};
@@ -495,42 +542,66 @@ bool FileHandle::fallback_to_buffered_io(uint64_t offset,
 
 bool FileHandle::get_not_rotated_file_path(
     const std::string &working_dir_name, const std::string &file_name,
-    std::filesystem::path &file_path) noexcept {
+    const std::string &current_file_name,
+    std::filesystem::path &file_path) noexcept try {
   file_path.clear();
-  const auto base_file_name = FileName::from_path(file_name).get_base_name();
+  const auto log_file_name =
+      std::filesystem::path{file_name}.filename().string();
 
-  if (base_file_name.empty()) {
+  if (log_file_name.empty()) {
     return true;
   }
 
   if (!for_each_directory_entry(working_dir_name, [&](const auto &entry) {
-        if (!is_regular_file(entry)) {
+        if (!FileName::is_regular_file(entry)) {
           return true;
         }
 
-        if (entry.path().filename().string().find(base_file_name) ==
-            std::string::npos) {
-          return true;
-        }
+        const auto entry_file_name = entry.path().filename().string();
 
-        const auto parsed_file_name =
-            FileName::from_path(entry.path().filename());
-        if (parsed_file_name.get_base_name() == base_file_name &&
-            !parsed_file_name.is_rotated()) {
+        // The file that the log is written to is the one to rotate, whatever
+        // is in it: the log cannot be opened while a compressed or encrypted
+        // file has this name. It may have no header of an encrypted log when
+        // the server was stopped right after the file was created.
+        if (entry_file_name == current_file_name) {
           file_path = entry.path();
           return false;
         }
+
+        bool has_key_id = false;
+
+        if (!file_path.empty() ||
+            !is_not_rotated_log_file_name(entry_file_name, log_file_name,
+                                          has_key_id)) {
+          return true;
+        }
+
+        // A log rotated in the same second as another one has a sequence
+        // number after the rotation time. Before .enc of an earlier
+        // audit_log_filter.file that looks like a key ID, so the file also
+        // has to begin with the header of an encrypted log. A file that
+        // cannot be read is taken for one.
+        if (has_key_id &&
+            !FileName::has_encryption_header(entry.path()).value_or(true)) {
+          return true;
+        }
+
+        // Left under other compression or encryption settings. It is
+        // rotated unless the file that the log is written to exists too.
+        file_path = entry.path();
         return true;
       })) {
     return false;
   }
 
   return true;
+} catch (...) {
+  return false;
 }
 
 bool FileHandle::get_total_log_size(const std::string &working_dir_name,
                                     const std::string &file_name,
-                                    uint64_t &total_size) noexcept {
+                                    uint64_t &total_size) noexcept try {
   total_size = 0;
   auto base_name = std::filesystem::path{file_name}.filename();
   while (base_name.has_extension()) {
@@ -549,7 +620,7 @@ bool FileHandle::get_total_log_size(const std::string &working_dir_name,
           entry_file_name.replace_extension();
         }
 
-        if (is_regular_file(entry) && entry_file_name == base_name) {
+        if (FileName::is_regular_file(entry) && entry_file_name == base_name) {
           uintmax_t fsize = 0;
           if (get_entry_file_size(entry, fsize)) {
             size += fsize;
@@ -562,6 +633,8 @@ bool FileHandle::get_total_log_size(const std::string &working_dir_name,
 
   total_size = size;
   return true;
+} catch (...) {
+  return false;
 }
 
 bool FileHandle::remove_file(const std::filesystem::path &path) noexcept {
@@ -569,10 +642,39 @@ bool FileHandle::remove_file(const std::filesystem::path &path) noexcept {
   return std::filesystem::remove(path, ec);
 }
 
-bool FileHandle::remove_file_footer(
-    const std::filesystem::path &file_path,
-    const std::string &expected_footer) noexcept {
+bool FileHandle::remove_file(const PruneFileInfo &entry) noexcept try {
+  auto [it, inserted] = m_pruned_sequences.try_emplace(entry.rotation.label, 0);
+  std::error_code ec;
+  if (DBUG_EVALUATE_IF("audit_log_filter_prune_remove_failure", true, false) ||
+      !std::filesystem::remove(entry.path, ec)) {
+    if (inserted) m_pruned_sequences.erase(it);
+    return false;
+  }
+  it->second = std::max(it->second, entry.rotation.seq);
+  compact_pruned_sequences();
+  return true;
+} catch (...) {
+  return false;
+}
+
+void FileHandle::compact_pruned_sequences() noexcept {
+  // At most two days of distinct rotation seconds at full rotation rate.
+  constexpr size_t max_labels = 2 * 24 * 60 * 60;
+  const size_t limit = DBUG_EVALUATE_IF(
+      "audit_log_filter_small_reservation_cache", 2, max_labels);
+  while (m_pruned_sequences.size() > limit) {
+    auto oldest = m_pruned_sequences.extract(m_pruned_sequences.begin());
+    if (oldest.key() > m_compacted_through)
+      m_compacted_through = std::move(oldest.key());
+    m_compacted_sequence = std::max(m_compacted_sequence, oldest.mapped());
+  }
+}
+
+bool FileHandle::remove_file_footer(const std::filesystem::path &file_path,
+                                    const std::string &expected_footer,
+                                    bool &is_removed) noexcept {
   assert(expected_footer.length() > 0);
+  is_removed = false;
   const auto path_str = file_path.string();
   const auto file = my_open(path_str.c_str(), O_RDWR, MYF(0));
   if (file < 0) {
@@ -620,12 +722,30 @@ bool FileHandle::remove_file_footer(
   }
 
   my_close(file, MYF(0));
+  is_removed = true;
 
   return true;
 }
 
+bool FileHandle::append_file_footer(const std::filesystem::path &file_path,
+                                    const std::string &footer) noexcept {
+  const auto path_str = file_path.string();
+  const auto file = my_open(path_str.c_str(), O_WRONLY | O_APPEND, MYF(0));
+  if (file < 0) {
+    return false;
+  }
+
+  const bool is_written =
+      my_write(file, reinterpret_cast<const uchar *>(footer.data()),
+               footer.length(), MYF(MY_NABP)) == 0;
+
+  return my_close(file, MYF(0)) == 0 && is_written;
+}
+
 void FileHandle::rotate(const std::filesystem::path &current_file_path,
-                        FileRotationResult *result) noexcept {
+                        FileRotationResult *result) noexcept try {
+  DBUG_EXECUTE_IF("audit_log_filter_rotate_alloc_failure",
+                  { throw std::bad_alloc(); });
   std::error_code ec;
   if (!std::filesystem::exists(current_file_path, ec)) {
     result->error_code = ec.value();
@@ -643,6 +763,8 @@ void FileHandle::rotate(const std::filesystem::path &current_file_path,
         SysVars::get_debug_time_point_for_rotation());
   });
 
+  DBUG_EXECUTE_IF("audit_log_filter_first_dst_hour", { t = 1351383300; });
+  DBUG_EXECUTE_IF("audit_log_filter_second_dst_hour", { t = 1351386900; });
   const auto filename_str = current_file_path.filename().string();
   auto first_ext_pos = filename_str.find_first_of('.');
 
@@ -656,26 +778,65 @@ void FileHandle::rotate(const std::filesystem::path &current_file_path,
     extensions_str = filename_str.substr(first_ext_pos);
   }
 
-  std::filesystem::path new_file_path;
-  std::string new_file_name_str;
-  std::size_t seq = 0;
-
-  do {
-    std::string seq_str;
-    if (seq != 0) {
-      seq_str = "-" + std::to_string(seq);
+  std::tm local_time{};
+  if (!localtime_r(&t, &local_time)) {
+    result->error_code = EOVERFLOW;
+    result->status_string.clear();
+    return;
+  }
+  std::ostringstream time_field;
+  time_field << std::put_time(&local_time, kRotationTimeFormat.c_str());
+  const auto label = time_field.str();
+  const auto rotation_prefix = base_file_name_str + "." + label;
+  const auto reserved = m_pruned_sequences.find(label);
+  bool advance_sequence = reserved != m_pruned_sequences.end();
+  std::size_t seq = advance_sequence ? reserved->second : 0;
+  if (label <= m_compacted_through) {
+    advance_sequence = true;
+    seq = std::max(seq, m_compacted_sequence);
+  }
+  // A change of compression, of the encryption key or of the extensions of
+  // audit_log_filter.file changes the pathname but belongs to the same
+  // sequence of rotations: audit_log_read() reads all these logs in the
+  // order of their rotation times and sequence numbers.
+  const auto &configured = SysVars::get_file_name();
+  std::filesystem::directory_iterator it(current_file_path.parent_path(), ec);
+  for (; !ec && it != std::filesystem::directory_iterator{}; it.increment(ec)) {
+    const auto name = it->path().filename().string();
+    if (!name.starts_with(rotation_prefix)) continue;
+    // Only a regular file is a log, and only one is opened below
+    std::error_code type_ec;
+    if (!it->is_regular_file(type_ec) || type_ec) continue;
+    // A rotation time with a sequence number before .enc looks like a key
+    // ID, the data tells if the file is encrypted
+    const LogFileTimestamp rotation{
+        name, configured,
+        FileName::has_encryption_header(it->path()).value_or(true)};
+    if (rotation.timestamp && rotation.is_log_file) {
+      seq = std::max(seq, rotation.seq);
+      advance_sequence = true;
     }
-    seq++;
-
-    std::stringstream new_file_name;
-    new_file_name << base_file_name_str << "."
-                  << std::put_time(std::localtime(&t),
-                                   kRotationTimeFormat.c_str())
-                  << seq_str << extensions_str;
-    new_file_name_str = new_file_name.str();
-
-    new_file_path = current_file_path;
+  }
+  if (ec) {
+    result->error_code = ec.value();
+    result->status_string = ec.message();
+    return;
+  }
+  auto new_file_path = current_file_path;
+  std::string new_file_name_str;
+  do {
+    if (advance_sequence) {
+      if (seq == std::numeric_limits<std::size_t>::max()) {
+        ec = std::make_error_code(std::errc::value_too_large);
+        break;
+      }
+      ++seq;
+    }
+    new_file_name_str = rotation_prefix;
+    if (seq != 0) new_file_name_str += "-" + std::to_string(seq);
+    new_file_name_str += extensions_str;
     new_file_path.replace_filename(new_file_name_str);
+    advance_sequence = true;
   } while (std::filesystem::exists(new_file_path, ec));
 
   if (ec) {
@@ -684,20 +845,31 @@ void FileHandle::rotate(const std::filesystem::path &current_file_path,
     return;
   }
 
-  std::filesystem::rename(current_file_path, new_file_path, ec);
+  DBUG_EXECUTE_IF("audit_log_filter_rotate_rename_failure",
+                  { ec = std::make_error_code(std::errc::permission_denied); });
+
+  if (!ec) {
+    std::filesystem::rename(current_file_path, new_file_path, ec);
+  }
 
   result->error_code = ec.value();
 
   if (result->error_code == 0) {
-    result->status_string = new_file_name_str;
+    result->status_string = std::move(new_file_name_str);
   } else {
     result->status_string = ec.message();
   }
+} catch (const std::bad_alloc &) {
+  result->error_code = ENOMEM;
+  result->status_string.clear();
+} catch (...) {
+  result->error_code = EIO;
+  result->status_string.clear();
 }
 
 bool FileHandle::get_prune_files(const std::string &working_dir_name,
                                  const std::string &file_name,
-                                 PruneFilesList &prune_files) noexcept {
+                                 PruneFilesList &prune_files) noexcept try {
   prune_files.clear();
 
   const auto base_file_name = FileName::from_path(file_name).get_base_name();
@@ -716,19 +888,43 @@ bool FileHandle::get_prune_files(const std::string &working_dir_name,
   });
 
   if (!for_each_directory_entry(working_dir_name, [&](const auto &entry) {
-        if (is_regular_file(entry) &&
+        DBUG_EXECUTE_IF("audit_log_filter_prune_list_alloc_failure",
+                        { throw std::bad_alloc(); });
+        if (FileName::is_regular_file(entry) &&
             entry.path().filename().string().find(base_file_name) !=
                 std::string::npos) {
-          auto parsed_file_name = FileName::from_path(entry.path().filename());
+          // A rotation time with a sequence number before .enc looks like
+          // a key ID, the data tells if the file is encrypted. A file that
+          // cannot be read may be encrypted, it is not removed for a name
+          // that may be a key ID.
+          auto parsed_file_name = FileName::from_path(
+              entry.path().filename(), file_name,
+              FileName::has_encryption_header(entry.path()).value_or(true));
 
-          if (parsed_file_name.is_rotated()) {
-            auto timestamp =
-                parsed_file_name.get_rotation_time().timestamp.value();
-            uintmax_t fsize = 0;
-            if (get_entry_file_size(entry, fsize)) {
-              prune_files.push_back(
-                  {entry.path(), fsize, time_now - timestamp});
-            }
+          // Only a log named after file_name is certainly written by the
+          // component. A rotated log with other extensions may be one
+          // written under another audit_log_filter.file or a copy of a
+          // log, the name does not tell. Such a file is not removed.
+          const auto is_rotated_log = [&parsed_file_name] {
+            return parsed_file_name.is_rotated() &&
+                   parsed_file_name.is_named_after_log_file();
+          };
+          uintmax_t fsize = 0;
+          const bool has_size = get_entry_file_size(entry, fsize);
+
+          // An empty file has no header, also when it is an encrypted log
+          // which was rotated before anything was written to it. It is a
+          // rotated log when its name is one of an encrypted log as well.
+          if (!is_rotated_log() && has_size && fsize == 0) {
+            parsed_file_name =
+                FileName::from_path(entry.path().filename(), file_name, true);
+          }
+
+          if (is_rotated_log() && has_size) {
+            const auto &rotation = parsed_file_name.get_rotation_time();
+            prune_files.push_back({entry.path(), fsize,
+                                   time_now - rotation.timestamp.value(),
+                                   rotation});
           }
         }
         return true;
@@ -737,25 +933,20 @@ bool FileHandle::get_prune_files(const std::string &working_dir_name,
   }
 
   return true;
+} catch (...) {
+  return false;
 }
 
-bool FileHandle::get_log_names_list(
-    const std::string &working_dir_name, const std::string &file_name,
+bool FileHandle::get_encrypted_log_names(
+    const std::string &working_dir_name,
     std::vector<std::string> &log_names) noexcept {
   log_names.clear();
-
-  auto base_file_name =
-      std::filesystem::path{file_name}.replace_extension().string();
-
-  if (base_file_name.empty()) {
-    return true;
-  }
 
   if (!for_each_directory_entry(working_dir_name, [&](const auto &entry) {
         const auto name = entry.path().filename().string();
 
-        if (is_regular_file(entry) &&
-            name.find(base_file_name) != std::string::npos) {
+        if (name.ends_with(".enc") && FileName::is_regular_file(entry) &&
+            FileName::has_encryption_header(entry.path()).value_or(true)) {
           log_names.push_back(name);
         }
         return true;

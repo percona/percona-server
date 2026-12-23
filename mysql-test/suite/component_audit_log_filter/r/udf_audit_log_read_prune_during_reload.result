@@ -1,0 +1,14 @@
+SET SESSION DEBUG='+d,audit_log_filter_reset_during_reader_init';
+SELECT JSON_LENGTH(audit_log_read('{"start":{"timestamp":"2000-01-01 00:00:00"}}'))>0 AS initial_read;
+initial_read
+1
+SELECT audit_log_read('null');
+audit_log_read('null')
+OK
+SET SESSION DEBUG='-d,audit_log_filter_reset_during_reader_init';
+SELECT JSON_EXTRACT(audit_log_read('{"start":{"timestamp":"2000-01-01 00:00:00"}}'),'$[*].marker') AS next_read;
+next_read
+["newfile"]
+SELECT audit_log_read('null');
+audit_log_read('null')
+OK

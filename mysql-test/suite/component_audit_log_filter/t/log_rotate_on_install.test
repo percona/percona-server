@@ -1,0 +1,23 @@
+--source include/have_component_audit_log.inc
+--source include/have_debug.inc
+--source ../inc/audit_tables_init.inc
+--let AUDIT_DIR = `SELECT @@datadir`
+--remove_files_wildcard $AUDIT_DIR audit_filter*
+--perl
+open(my $f, '>', "$ENV{AUDIT_DIR}/audit_filter.20000101T010000.log") or die $!;
+print {$f} '[]', ' ' x 8192;
+close($f) or die $!;
+EOF
+--disable_query_log
+SET SESSION DEBUG='+d,audit_log_filter_rotate_startup_record';
+--source ../inc/audit_comp_install.inc
+--disable_query_log
+SET SESSION DEBUG='-d,audit_log_filter_rotate_startup_record';
+--perl
+my @archives = glob("$ENV{AUDIT_DIR}/audit_filter.*T*.log");
+die "Startup event was not rotated" unless @archives == 1;
+EOF
+SELECT JSON_EXTRACT(audit_log_read('{"start":{"timestamp":"2000-01-01 00:00:00"}}'),'$[*].event') AS startup_events;
+--let $closed = `SELECT audit_log_read('null')`
+--source ../inc/audit_comp_uninstall.inc
+--source ../inc/audit_tables_cleanup.inc

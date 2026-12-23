@@ -34,6 +34,9 @@ struct SessionFilterRuleCache {
   uint64_t detach_generation;
   uint64_t removed_filter_generation;
   std::shared_ptr<AuditRule> rule;
+  // Replacement rule activated by an event of the session, owned by rule,
+  // nullptr when the session uses rule
+  const AuditRule *replacement_rule;
 };
 
 struct AuditLogReaderContext;
@@ -76,6 +79,22 @@ class SysVars {
    * @return true in case of success, false otherwise
    */
   [[nodiscard]] static bool validate() noexcept;
+
+  /**
+   * @brief The pruning that the system variables update callbacks could not
+   *        do because there was no component instance yet.
+   */
+  struct PendingPrune {
+    bool logs{false};
+    bool passwords{false};
+  };
+
+  /**
+   * @brief Get the pending pruning and clear it.
+   *
+   * @return What is to be pruned
+   */
+  [[nodiscard]] static PendingPrune take_pending_prune() noexcept;
 
   /**
    * @brief Get log file directory name.
@@ -402,11 +421,13 @@ class SysVars {
    * @param removed_filter_generation Current removed-filter generation at time
    *                                  of resolution
    * @param rule The resolved filter rule (nullptr if no rule applies)
+   * @return The session's cache entry, nullptr when it cannot be allocated
+   *         or stored
    */
-  static void set_session_filter_rule(MYSQL_THD thd, uint64_t generation,
-                                      uint64_t detach_generation,
-                                      uint64_t removed_filter_generation,
-                                      std::shared_ptr<AuditRule> rule) noexcept;
+  static SessionFilterRuleCache *set_session_filter_rule(
+      MYSQL_THD thd, uint64_t generation, uint64_t detach_generation,
+      uint64_t removed_filter_generation,
+      std::shared_ptr<AuditRule> rule) noexcept;
 
   /**
    * @brief Get the current global filter rule generation counter.
@@ -505,14 +526,14 @@ class SysVars {
    *
    * @param options_id Encryption options ID
    */
-  static void set_encryption_options_id(const std::string &options_id) noexcept;
+  static void set_encryption_options_id(std::string options_id) noexcept;
 
   /**
    * @brief Get ID of currently active encryption options
    *
    * @return Encryption options ID
    */
-  static std::string get_encryption_options_id() noexcept;
+  static std::string get_encryption_options_id();
 
   /**
    * @brief Acquire component registry service.

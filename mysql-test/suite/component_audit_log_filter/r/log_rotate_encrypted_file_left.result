@@ -1,0 +1,44 @@
+#
+# PS-11934: on component install and uninstall the file that the log is
+# written to is rotated, also when it is an encrypted log without the
+# header of one and when another log file is left
+#
+# ----------------------------------------------------------------------
+# Setup
+# Creating local configuration file for keyring component: component_keyring_file
+# Creating manifest file for current MySQL server instance
+# Re-starting mysql server with manifest file
+# ----------------------------------------------------------------------
+# The name of the rotated log has the key ID that the log is written with
+SELECT @@global.audit_log_filter.encryption;
+@@global.audit_log_filter.encryption
+AES
+# An empty file with that key ID, as left by a server stopped right after
+# it created the log, and a log left with an earlier key ID
+#
+# Install rotates the file that the log is written to. One file is rotated,
+# so the other log stays.
+SELECT COUNT(*) AS installed FROM mysql.component WHERE component_urn = 'file://component_audit_log_filter';
+installed
+1
+audit_filter.<timestamp>.log.<key_id>.enc
+audit_filter.log.<earlier_key_id>.enc
+audit_filter.log.<key_id>.enc
+#
+# Uninstall rotates the log that was written to
+audit_filter.<timestamp>.log.<key_id>.enc
+audit_filter.log.<earlier_key_id>.enc
+#
+# With no file under the name that the log is written to, install rotates
+# the log left with the earlier key ID
+audit_filter.<timestamp>.log.<earlier_key_id>.enc
+audit_filter.log.<key_id>.enc
+#
+# Cleanup
+# ----------------------------------------------------------------------
+# Teardown
+# Removing manifest file for current MySQL server instance
+# Removing local keyring file for keyring component: component_keyring_file
+# Removing local configuration file for keyring component: component_keyring_file
+# Restarting server without the manifest file
+# ----------------------------------------------------------------------

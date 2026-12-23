@@ -25,23 +25,32 @@
 namespace audit_log_filter::audit_table {
 
 inline constexpr const size_t kAuditFieldLengthUsername = 32;
+inline constexpr size_t kAuditFieldUsernameBytes =
+    4 * kAuditFieldLengthUsername;
 inline constexpr const size_t kAuditFieldLengthUserhost = 255;
 inline constexpr const size_t kAuditFieldLengthFiltername = 255;
 inline constexpr const size_t kAuditFieldLengthFilter = 16 * 1024;
 
 enum class TableResult { Ok, Fail, Found, NotFound };
 
-/**
- * @brief Wrapper class holding table access session details.
+/** Borrowed table handle, valid for the lifetime of its table-access session.
  */
-struct TableAccessContext {
-  MYSQL_THD thd = nullptr;
+struct OpenAuditTable {
   Table_access ta_session = nullptr;
-  size_t table_ticket = 0;
   TA_table ta_table = nullptr;
+};
+
+/** Owns the table-access session. A registry read opens both tables in it. */
+struct TableAccessContext : OpenAuditTable {
+  OpenAuditTable related;
 
   TableAccessContext() = default;
+  TableAccessContext(const TableAccessContext &) = delete;
+  TableAccessContext &operator=(const TableAccessContext &) = delete;
   ~TableAccessContext();
+
+  // Return true only if the entire value was stored in the field.
+  [[nodiscard]] bool set_string(size_t field, const std::string &value) const;
 };
 
 /**
@@ -76,15 +85,49 @@ class AuditTableBase {
   explicit AuditTableBase(std::string db_name);
   virtual ~AuditTableBase() = default;
 
+  /** Open this table and its related table in a single repeatable read. */
+  std::unique_ptr<TableAccessContext> open_for_read(
+      AuditTableBase &related) noexcept {
+    return open_table(TA_READ, &related);
+  }
+
+  /**
+   * @brief Check whether the calling session holds any metadata lock on this
+   *        table.
+   *
+   * The table is accessed by a child session on the thread of the caller,
+   * which waits for the child. A lock of the caller can keep the child from
+   * opening the table even if it is compatible with the access: a request of
+   * another session which waits for that lock is served before the child,
+   * and a table which is being flushed is not opened while the caller has
+   * it open. The deadlock detection does not see the caller in such a wait,
+   * and neither a lock wait timeout nor KILL of the caller interrupts it.
+   *
+   * @return true if the caller holds a lock on the table, false otherwise
+   */
+  [[nodiscard]] bool is_used_by_caller() noexcept;
+
  protected:
   /**
    * @brief Open table.
    *
    * @return @ref TableAccessContext instance for an opened table.
    */
-  std::unique_ptr<TableAccessContext> open_table() noexcept;
+  std::unique_ptr<TableAccessContext> open_table(
+      TA_lock_type access = TA_WRITE,
+      AuditTableBase *related = nullptr) noexcept;
+
+  bool finish_scan(SERVICE_TYPE(table_access_scan_v1) * scan,
+                   const OpenAuditTable &context, int scan_status,
+                   std::string &error_message) noexcept;
 
  private:
+  /**
+   * @brief Check whether the session holds a metadata lock on this table
+   *        which the given access of a child session would wait for.
+   */
+  [[nodiscard]] bool is_locked_by(MYSQL_THD thd, TA_lock_type access) noexcept;
+
   /**
    * @brief Get table name.
    *

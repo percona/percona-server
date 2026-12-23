@@ -18,6 +18,7 @@
 #include "components/audit_log_filter/audit_rule_parser.h"
 #include "components/audit_log_filter/sys_vars.h"
 
+#include "my_base.h"
 #include "my_dbug.h"
 
 namespace audit_log_filter::audit_table {
@@ -76,14 +77,6 @@ TableResult AuditLogFilter::index_scan_locate_record_by_rule_name(
     const std::string &rule_name) noexcept {
   my_service<SERVICE_TYPE(table_access_index_v1)> index_srv(
       "table_access_index_v1", SysVars::get_comp_registry_srv());
-  my_service<SERVICE_TYPE(mysql_charset)> charset_srv(
-      "mysql_charset", SysVars::get_comp_registry_srv());
-  my_service<SERVICE_TYPE(mysql_string_factory)> string_srv(
-      "mysql_string_factory", SysVars::get_comp_registry_srv());
-  my_service<SERVICE_TYPE(mysql_string_charset_converter)> string_convert_srv(
-      "mysql_string_charset_converter", SysVars::get_comp_registry_srv());
-  my_service<SERVICE_TYPE(field_varchar_access_v1)> varchar_srv(
-      "field_varchar_access_v1", SysVars::get_comp_registry_srv());
 
   if (index_srv->init(ta_context->ta_session, ta_context->ta_table,
                       kKeyFilterNameName, kKeyFilterNameNameLength,
@@ -93,13 +86,10 @@ TableResult AuditLogFilter::index_scan_locate_record_by_rule_name(
     return TableResult::Fail;
   }
 
-  CHARSET_INFO_h utf8 = charset_srv->get_utf8mb4();
-  HStringContainer filter_name_value{string_srv};
-  string_convert_srv->convert_from_buffer(
-      filter_name_value.get(), rule_name.c_str(), rule_name.length(), utf8);
-
-  varchar_srv->set(ta_context->ta_session, ta_context->ta_table,
-                   kAuditLogFilterName, filter_name_value.get());
+  if (!ta_context->set_string(kAuditLogFilterName, rule_name)) {
+    index_scan_end(ta_context, *key);
+    return TableResult::Fail;
+  }
 
   int rc = index_srv->read_map(ta_context->ta_session, ta_context->ta_table,
                                kKeyFilterNameNumcol, *key);
@@ -161,18 +151,10 @@ TableResult AuditLogFilter::get_next_pk_value(TableAccessContext *ta_context,
   return TableResult::Ok;
 }
 
-TableResult AuditLogFilter::load_filters(AuditRulesContainer &container,
+TableResult AuditLogFilter::load_filters(const OpenAuditTable &table,
+                                         AuditRulesContainer &container,
                                          std::string &error_message) noexcept {
   container.clear();
-
-  DBUG_EXECUTE_IF("audit_log_filter_fail_filters_flush",
-                  { return TableResult::Fail; });
-
-  auto ta_context = open_table();
-
-  if (ta_context == nullptr) {
-    return TableResult::Fail;
-  }
 
   my_service<SERVICE_TYPE(mysql_charset)> charset_srv(
       "mysql_charset", SysVars::get_comp_registry_srv());
@@ -189,7 +171,7 @@ TableResult AuditLogFilter::load_filters(AuditRulesContainer &container,
   my_service<SERVICE_TYPE(field_any_access_v1)> any_srv(
       "field_any_access_v1", SysVars::get_comp_registry_srv());
 
-  if (scan_srv->init(ta_context->ta_session, ta_context->ta_table)) {
+  if (scan_srv->init(table.ta_session, table.ta_table)) {
     LogComponentErr(ERROR_LEVEL, ER_AUDIT_TABLE_FULL_SCAN_INIT_FAILURE,
                     get_table_name());
     return TableResult::Fail;
@@ -205,25 +187,29 @@ TableResult AuditLogFilter::load_filters(AuditRulesContainer &container,
 
   bool has_parse_error = false;
 
+  int scan_status;
   while (true) {
-    if (scan_srv->next(ta_context->ta_session, ta_context->ta_table)) {
-      break;
-    }
+    scan_status = scan_srv->next(table.ta_session, table.ta_table);
+    DBUG_EXECUTE_IF("audit_log_filter_fail_filter_scan", {
+      if (!container.empty()) scan_status = HA_ERR_GENERIC;
+    });
+    if (scan_status == HA_ERR_RECORD_DELETED) continue;
+    if (scan_status != 0) break;
 
-    if (integer_srv->get(ta_context->ta_session, ta_context->ta_table,
+    if (integer_srv->get(table.ta_session, table.ta_table,
                          kAuditLogFilterFilterId, &filter_id)) {
       LogComponentErr(ERROR_LEVEL, ER_AUDIT_TABLE_READ_FIELD_FAILURE,
                       get_table_name(), "filter_id");
       return TableResult::Fail;
     }
-    if (varchar_srv->get(ta_context->ta_session, ta_context->ta_table,
-                         kAuditLogFilterName, filter_name_value.get())) {
+    if (varchar_srv->get(table.ta_session, table.ta_table, kAuditLogFilterName,
+                         filter_name_value.get())) {
       LogComponentErr(ERROR_LEVEL, ER_AUDIT_TABLE_READ_FIELD_FAILURE,
                       get_table_name(), "filter");
       return TableResult::Fail;
     }
-    if (any_srv->get(ta_context->ta_session, ta_context->ta_table,
-                     kAuditLogFilterFilter, filter_filter_value.get())) {
+    if (any_srv->get(table.ta_session, table.ta_table, kAuditLogFilterFilter,
+                     filter_filter_value.get())) {
       LogComponentErr(ERROR_LEVEL, ER_AUDIT_TABLE_READ_FIELD_FAILURE,
                       get_table_name(), "filter");
       return TableResult::Fail;
@@ -241,6 +227,7 @@ TableResult AuditLogFilter::load_filters(AuditRulesContainer &container,
 
     if (AuditRuleParser::parse(buff_filter_filter_value, rule.get(),
                                /*skip_disabled_events=*/true)) {
+      rule->set_definition(buff_filter_filter_value);
       container.insert({buff_filter_name_value, std::move(rule)});
     } else {
       /*
@@ -264,9 +251,7 @@ TableResult AuditLogFilter::load_filters(AuditRulesContainer &container,
     }
   }
 
-  if (scan_srv->end(ta_context->ta_session, ta_context->ta_table)) {
-    LogComponentErr(ERROR_LEVEL, ER_AUDIT_TABLE_FULL_SCAN_END_FAILURE,
-                    get_table_name());
+  if (!finish_scan(scan_srv, table, scan_status, error_message)) {
     return TableResult::Fail;
   }
 
@@ -354,14 +339,6 @@ TableResult AuditLogFilter::insert_filter(
     return TableResult::Fail;
   }
 
-  my_service<SERVICE_TYPE(mysql_charset)> charset_srv(
-      "mysql_charset", SysVars::get_comp_registry_srv());
-  my_service<SERVICE_TYPE(mysql_string_factory)> string_srv(
-      "mysql_string_factory", SysVars::get_comp_registry_srv());
-  my_service<SERVICE_TYPE(mysql_string_charset_converter)> string_convert_srv(
-      "mysql_string_charset_converter", SysVars::get_comp_registry_srv());
-  my_service<SERVICE_TYPE(field_varchar_access_v1)> varchar_srv(
-      "field_varchar_access_v1", SysVars::get_comp_registry_srv());
   my_service<SERVICE_TYPE(field_integer_access_v1)> integer_srv(
       "field_integer_access_v1", SysVars::get_comp_registry_srv());
   my_service<SERVICE_TYPE(table_access_update_v1)> table_update_srv(
@@ -369,21 +346,12 @@ TableResult AuditLogFilter::insert_filter(
   my_service<SERVICE_TYPE(table_access_v1)> table_access_srv(
       "table_access_v1", SysVars::get_comp_registry_srv());
 
-  CHARSET_INFO_h utf8 = charset_srv->get_utf8mb4();
-  HStringContainer filter_name_value{string_srv};
-  HStringContainer filter_definition_value{string_srv};
-  string_convert_srv->convert_from_buffer(
-      filter_name_value.get(), rule_name.c_str(), rule_name.length(), utf8);
-  string_convert_srv->convert_from_buffer(filter_definition_value.get(),
-                                          rule_definition.c_str(),
-                                          rule_definition.length(), utf8);
-
-  integer_srv->set(ta_context->ta_session, ta_context->ta_table,
-                   kAuditLogFilterFilterId, next_id_value);
-  varchar_srv->set(ta_context->ta_session, ta_context->ta_table,
-                   kAuditLogFilterName, filter_name_value.get());
-  varchar_srv->set(ta_context->ta_session, ta_context->ta_table,
-                   kAuditLogFilterFilter, filter_definition_value.get());
+  if (integer_srv->set(ta_context->ta_session, ta_context->ta_table,
+                       kAuditLogFilterFilterId, next_id_value) ||
+      !ta_context->set_string(kAuditLogFilterName, rule_name) ||
+      !ta_context->set_string(kAuditLogFilterFilter, rule_definition)) {
+    return TableResult::Fail;
+  }
 
   int rc =
       table_update_srv->insert(ta_context->ta_session, ta_context->ta_table);

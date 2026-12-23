@@ -226,6 +226,8 @@ class LogRecordFormatterBase {
    * failures do not advance audit_log_read_bookmark().
    */
   void publish_pending_bookmark();
+  void begin_log_file() noexcept;
+  void resume_record_ids(std::string timestamp, uint64_t last_id);
 
  protected:
   /**
@@ -263,7 +265,7 @@ class LogRecordFormatterBase {
    *
    * @return Record ID
    */
-  [[nodiscard]] uint64_t make_record_id() const noexcept;
+  [[nodiscard]] uint64_t make_record_id(const std::string &timestamp) const;
 
   /**
    * @brief Apply escaping rules to provided string.
@@ -429,6 +431,11 @@ class LogRecordFormatterBase {
     Formatting and writing are serialized by LogWriterBase::m_write_mutex,
     which is what makes updating this from the const apply() methods safe.
   */
+  mutable bool m_new_file{true};
+#ifndef NDEBUG
+  mutable bool m_debug_clock{false};
+#endif
+  mutable std::string m_latest_timestamp;
   mutable std::optional<std::pair<uint64_t, std::string>> m_pending_bookmark;
 };
 

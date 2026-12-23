@@ -1,0 +1,16 @@
+#
+# PS-11934: the footer written when the log is closed does not start a
+# rotation by size
+#
+# No filter is assigned, so the only event is the one written when the
+# component is uninstalled
+#
+# Every write finds the log larger than audit_log_filter.rotate_on_size:
+# the last event rotates the log, the footer written on close does not
+SET GLOBAL DEBUG = '+d,audit_log_filter_size_limit_exceeded';
+SET GLOBAL DEBUG = '-d,audit_log_filter_size_limit_exceeded';
+#
+# Both logs are rotated and are complete JSON documents
+rotated logs: 2, current log: 1
+#
+# Cleanup

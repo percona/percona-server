@@ -1,0 +1,61 @@
+CALL mtr.add_suppression("Failed to load filtering rules");
+CALL mtr.add_suppression("retry_bad_rule");
+CREATE USER retry_reader@localhost;
+INSERT INTO mysql.audit_log_filter (name, filter) VALUES ('retry_rule', '{"filter":{"class":{"name":"connection","event":{"name":"connect"}}}}');
+INSERT INTO mysql.audit_log_user VALUES ('retry_reader','localhost','retry_rule');
+# Recover from a transient failure on the first lazy read
+SET GLOBAL debug = '+d,audit_log_filter_fail_filters_flush';
+SELECT audit_log_session_filter_id() AS filter_id_while_loads_fail;
+filter_id_while_loads_fail
+0
+SET GLOBAL debug = '-d,audit_log_filter_fail_filters_flush';
+# An event retries the load once the retry delay has passed
+SELECT audit_log_session_filter_id() > 0 AS recovered_without_flush;
+recovered_without_flush
+1
+include/assert.inc [the recovered rule logged the connect event]
+# Recover after invalidation with a prior published configuration
+CREATE USER retry_second@localhost;
+SET SESSION debug = '+d,audit_log_filter_fail_filters_flush';
+SELECT audit_log_filter_set_user('retry_second@localhost', 'retry_rule');
+audit_log_filter_set_user('retry_second@localhost', 'retry_rule')
+ERROR: Could not reinitialize audit log filters
+SET SESSION debug = '-d,audit_log_filter_fail_filters_flush';
+SELECT audit_log_session_filter_id() > 0 AS recovered_assignment;
+recovered_assignment
+1
+# After the first failed load of a generation a new connection retries
+# at once, an attached session after the delay
+CREATE USER retry_third@localhost;
+SET GLOBAL debug = '+d,audit_log_filter_load_retry_delay_not_passed';
+SET GLOBAL debug = '+d,audit_log_filter_fail_filters_flush';
+SELECT audit_log_filter_set_user('retry_third@localhost', 'retry_rule');
+audit_log_filter_set_user('retry_third@localhost', 'retry_rule')
+ERROR: Could not reinitialize audit log filters
+# A changed event mode makes the attached sessions look up their rules.
+# The lazy load which the first of them starts fails.
+SET GLOBAL audit_log_filter.event_mode = FULL;
+SET GLOBAL debug = '-d,audit_log_filter_fail_filters_flush';
+SELECT audit_log_session_filter_id() AS filter_id_before_delay;
+filter_id_before_delay
+0
+include/assert.inc [one lazy load failed, and no attached session has retried it]
+SELECT audit_log_session_filter_id() > 0 AS new_connection_retried_at_once;
+new_connection_retried_at_once
+1
+SELECT audit_log_session_filter_id() > 0 AS attached_session_uses_loaded_rules;
+attached_session_uses_loaded_rules
+1
+SET GLOBAL debug = '-d,audit_log_filter_load_retry_delay_not_passed';
+SET GLOBAL audit_log_filter.event_mode = DEFAULT;
+# While loads keep failing, new connections do not read the tables again
+INSERT INTO mysql.audit_log_filter (name, filter) VALUES ('retry_bad_rule', '{"filter":{"class":{"name":"no_such_class"}}}');
+SELECT audit_log_filter_remove_user('retry_second@localhost');
+audit_log_filter_remove_user('retry_second@localhost')
+ERROR: Filter 'retry_bad_rule' has wrong format: unknown event class name 'no_such_class'
+include/assert.inc [20 connections started fewer than 10 loads]
+DELETE FROM mysql.audit_log_filter WHERE name = 'retry_bad_rule';
+SELECT audit_log_filter_flush();
+audit_log_filter_flush()
+OK
+DROP USER retry_reader@localhost, retry_second@localhost, retry_third@localhost;

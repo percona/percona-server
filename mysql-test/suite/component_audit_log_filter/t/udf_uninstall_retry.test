@@ -1,0 +1,77 @@
+--echo #
+--echo # UNINSTALL COMPONENT fails while an audit UDF is in use, and can be
+--echo # repeated once it is not
+--echo #
+# A session which runs a UDF also holds references to the event tracking
+# services of the component, so UNINSTALL COMPONENT fails before it calls the
+# deinit function of the component. Debug points stand in for that session.
+
+--source include/have_component_audit_log.inc
+--source include/have_debug.inc
+
+if (!$UDF_REG_3_FUNC) {
+  --skip Test requires the component_udf_reg_3_func test component
+}
+
+--source ../inc/audit_tables_init.inc
+--source ../inc/audit_comp_install.inc
+
+--let $count_udfs = SELECT COUNT(*) AS audit_udfs FROM performance_schema.user_defined_functions WHERE UDF_NAME LIKE 'audit_log%'
+
+--echo #
+--echo # While another session is connected, UNINSTALL COMPONENT fails before
+--echo # it calls the deinit function of any component: nothing is unregistered,
+--echo # also of a component which the same statement uninstalls
+--source include/count_sessions.inc
+INSTALL COMPONENT 'file://component_udf_reg_3_func';
+--connect (con1, localhost, root,,)
+SELECT audit_log_filter_flush() AS status;
+--connection default
+--replace_regex /implementation '[^']*'/implementation '#'/
+--error ER_COMPONENTS_UNLOAD_CANT_UNREGISTER_SERVICE
+UNINSTALL COMPONENT 'file://component_udf_reg_3_func', 'file://component_audit_log_filter';
+--eval $count_udfs
+SELECT audit_log_filter_flush() AS status;
+SELECT myfunc_int(5) AS other_component;
+--disconnect con1
+--source include/wait_until_count_sessions.inc
+UNINSTALL COMPONENT 'file://component_udf_reg_3_func';
+
+--echo #
+--echo # A UDF call in progress: nothing is unregistered
+SET SESSION debug = '+d,audit_log_filter_busy_udf';
+--error ER_COMPONENTS_UNLOAD_CANT_DEINITIALIZE
+UNINSTALL COMPONENT 'file://component_audit_log_filter';
+SET SESSION debug = '-d,audit_log_filter_busy_udf';
+--eval $count_udfs
+SELECT audit_log_filter_flush() AS status;
+
+--echo #
+--echo # A UDF which the server does not unregister, as a statement still uses
+--echo # it outside of a call: the other UDFs are registered again
+SET SESSION debug = '+d,audit_log_filter_unregister_busy_udf';
+--error ER_COMPONENTS_UNLOAD_CANT_DEINITIALIZE
+UNINSTALL COMPONENT 'file://component_audit_log_filter';
+--eval $count_udfs
+SELECT audit_log_filter_flush() AS status;
+SELECT audit_log_filter_remove_filter('no_such_filter') AS status;
+
+--echo #
+--echo # A UDF which cannot be registered again is the only one missing
+SET SESSION debug = '+d,audit_log_filter_register_udf_failure';
+--error ER_COMPONENTS_UNLOAD_CANT_DEINITIALIZE
+UNINSTALL COMPONENT 'file://component_audit_log_filter';
+SET SESSION debug = '-d,audit_log_filter_unregister_busy_udf,audit_log_filter_register_udf_failure';
+--eval $count_udfs
+--error ER_SP_DOES_NOT_EXIST
+SELECT audit_log_rotate();
+SELECT audit_log_filter_flush() AS status;
+
+--echo # The statement can be repeated, and the component installed again
+UNINSTALL COMPONENT 'file://component_audit_log_filter';
+--eval $count_udfs
+--source ../inc/audit_comp_install.inc
+--eval $count_udfs
+--source ../inc/audit_comp_uninstall.inc
+
+--source ../inc/audit_tables_cleanup.inc

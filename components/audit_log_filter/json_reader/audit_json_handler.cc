@@ -279,6 +279,14 @@ void AuditJsonHandler::before_value() {
   }
 }
 
+void AuditJsonHandler::restart_file() {
+  // A file can end inside its top-level array or a partial event.
+  m_arr_level = 0;
+  m_obj_level = 0;
+  m_context_stack.clear();
+  clear_current_event();
+}
+
 void AuditJsonHandler::clear_current_event() {
   m_event_str.str(std::string());
   m_event_str.clear();
@@ -307,13 +315,16 @@ bool AuditJsonHandler::check_reading_start_reached() {
 }
 
 void AuditJsonHandler::update_bookmark(uint64_t id) {
-  if (!m_current_key_name.empty() && m_current_key_name == "id") {
+  if (m_obj_level == 1 && m_arr_level == 1 && m_current_key_name == "id") {
     m_current_event_bookmark.id = id;
   }
 }
 
 void AuditJsonHandler::update_bookmark(const std::string &timestamp) {
-  if (!m_current_key_name.empty() && m_current_key_name == "timestamp") {
+  if (m_obj_level == 1 && m_arr_level == 1 &&
+      m_current_key_name == "timestamp") {
+    if (timestamp > m_reader_context->current_file_max_timestamp)
+      m_reader_context->current_file_max_timestamp = timestamp;
     m_current_event_bookmark.timestamp = timestamp;
   }
 }

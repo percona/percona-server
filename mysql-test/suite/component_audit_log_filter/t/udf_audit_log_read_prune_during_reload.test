@@ -1,0 +1,18 @@
+--source include/have_component_audit_log.inc
+--source include/have_debug.inc
+--source ../inc/audit_tables_init.inc
+--source ../inc/audit_comp_install.inc
+--let $audit_dir = `SELECT @@global.datadir`
+SET SESSION DEBUG='+d,audit_log_filter_reset_during_reader_init';
+SELECT JSON_LENGTH(audit_log_read('{"start":{"timestamp":"2000-01-01 00:00:00"}}'))>0 AS initial_read;
+SELECT audit_log_read('null');
+SET SESSION DEBUG='-d,audit_log_filter_reset_during_reader_init';
+--write_file $audit_dir/audit_filter.20200101T000000.log
+[{"timestamp":"2020-01-01 00:00:00","id":0,"marker":"newfile"}]
+EOF
+SELECT JSON_EXTRACT(audit_log_read('{"start":{"timestamp":"2000-01-01 00:00:00"}}'),'$[*].marker') AS next_read;
+SELECT audit_log_read('null');
+--source ../inc/audit_comp_uninstall.inc
+--let $cleanup_dir = `SELECT @@datadir`
+--remove_files_wildcard $cleanup_dir audit_filter*
+--source ../inc/audit_tables_cleanup.inc

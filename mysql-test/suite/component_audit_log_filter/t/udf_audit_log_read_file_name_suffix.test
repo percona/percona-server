@@ -1,0 +1,73 @@
+--echo #
+--echo # PS-11934: audit_log_read() reads the logs when the name set with
+--echo # audit_log_filter.file has .gz, .enc or a timestamp in it
+--echo #
+
+--source include/have_component_audit_log.inc
+--source ../inc/audit_tables_init.inc
+--source ../inc/audit_comp_install.inc
+
+# The file name and the compression are set by the combinations
+SELECT audit_log_filter_set_filter('log_all', '{"filter": {"log": true}}');
+SELECT audit_log_filter_set_user('%', 'log_all');
+--source clean_all_audit_logs.inc
+
+SELECT 1 AS written_step;
+--disable_result_log
+SELECT audit_log_rotate();
+--enable_result_log
+
+--echo # A log rotated in the same second as another one gets a sequence number
+--echo # after the rotation time. Before .enc that looks like a key ID.
+--disable_query_log
+--disable_result_log
+--let $rotations_left = 100
+--let $has_sequence_number = 0
+while (!$has_sequence_number) {
+  SELECT 2 AS written_step;
+  --let $rotated_log = `SELECT audit_log_rotate()`
+  --let $has_sequence_number = `SELECT '$rotated_log' REGEXP '[.][0-9]{8}T[0-9]{6}-[0-9]+'`
+  --dec $rotations_left
+  if (!$rotations_left) {
+    --die No two logs were rotated in the same second
+  }
+}
+--enable_result_log
+--enable_query_log
+SELECT 3 AS written_step;
+
+--echo #
+--echo # The events are read from the rotated and from the current log
+--let $reopen_failure_steps = 3
+--let $reopen_failure_read_current = 1
+--source log_rotate_reopen_failure_read.inc
+
+--echo #
+--echo # The events are read from these logs after audit_log_filter.file is changed
+# Some of the earlier names are this name with more after it
+--let $restart_parameters = restart: --loose-audit_log_filter.file=audit_filter.log
+--source include/restart_mysqld.inc
+SELECT @@global.audit_log_filter.file;
+SELECT 4 AS written_step;
+--let $reopen_failure_steps = 4
+--let $reopen_failure_read_current = 1
+--source log_rotate_reopen_failure_read.inc
+
+--echo #
+--echo # And after it is changed to a name without an extension
+--let $restart_parameters = restart: --loose-audit_log_filter.file=audit_filter
+--source include/restart_mysqld.inc
+SELECT @@global.audit_log_filter.file;
+SELECT 5 AS written_step;
+--let $reopen_failure_steps = 5
+--let $reopen_failure_read_current = 1
+--source log_rotate_reopen_failure_read.inc
+
+--echo #
+--echo # Cleanup
+--source ../inc/audit_comp_uninstall.inc
+--let $datadir = `SELECT @@global.datadir`
+--remove_files_wildcard $datadir audit_filter.*
+--source ../inc/audit_tables_cleanup.inc
+--let $restart_parameters = restart:
+--source include/restart_mysqld.inc

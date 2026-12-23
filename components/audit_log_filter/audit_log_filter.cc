@@ -31,7 +31,11 @@
 #include <mysql/components/service_implementation.h>
 
 #include <mysql/components/services/bits/mysql_thd_attributes_bits.h>
+#include <mysql/components/services/defs/event_tracking_query_defs.h>
 #include <mysql/components/services/mysql_connection_attributes_iterator.h>
+#ifndef NDEBUG
+#include <mysql/components/services/mysql_debug_sync_service.h>
+#endif
 #include <mysql/components/services/mysql_thd_attributes.h>
 
 #include <mysql/components/services/event_tracking_authentication_service.h>
@@ -46,8 +50,7 @@
 #include <mysql/components/services/event_tracking_stored_program_service.h>
 #include <mysql/components/services/event_tracking_table_access_service.h>
 
-#include <mysql/psi/mysql_memory.h>
-
+#include "my_sqlcommand.h"
 #include "sql/mysqld.h"
 #include "sql/sql_class.h"
 
@@ -55,6 +58,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <functional>
 #include <memory>
@@ -77,6 +81,9 @@ REQUIRES_SERVICE_PLACEHOLDER(mysql_thd_attributes);
 REQUIRES_SERVICE_PLACEHOLDER(mysql_string_get_data_in_charset);
 REQUIRES_SERVICE_PLACEHOLDER(mysql_string_factory);
 REQUIRES_PSI_MEMORY_SERVICE_PLACEHOLDER;
+#ifndef NDEBUG
+REQUIRES_SERVICE_PLACEHOLDER(mysql_debug_sync_service);
+#endif
 
 SERVICE_TYPE(log_builtins) *log_bi = nullptr;
 SERVICE_TYPE(log_builtins_string) *log_bs = nullptr;
@@ -201,6 +208,22 @@ void deinit_abort_exempt_privilege() {
   }
 }
 
+// The session which executes the statement with this SQL command, if the
+// calling thread is one
+MYSQL_THD get_thd_executing(enum_sql_command sql_command) noexcept {
+  MYSQL_THD thd = nullptr;
+  uint32_t sql_command_id = 0;
+
+  if (mysql_service_mysql_current_thread_reader->get(&thd) == 0 &&
+      thd != nullptr &&
+      !mysql_service_mysql_thd_attributes->get(thd, "sql_command_id",
+                                               &sql_command_id) &&
+      sql_command_id == static_cast<uint32_t>(sql_command)) {
+    return thd;
+  }
+  return nullptr;
+}
+
 mysql_service_status_t get_sql_command(MYSQL_THD thd,
                                        mysql_cstring_with_length &sql_command) {
   return !mysql_service_mysql_thd_attributes->get(
@@ -302,8 +325,17 @@ AuditLogFilter *get_audit_log_filter_instance() noexcept {
 #define DECLARE_AUDIT_UDF_INIT(NAME)                                      \
   PLUGIN_EXPORT                                                           \
   bool NAME##_udf_init(UDF_INIT *initid, UDF_ARGS *args, char *message) { \
-    return audit_log_filter::AuditUdf::NAME##_udf_init(                   \
-        audit_log_filter->get_udf(), initid, args, message);              \
+    if (audit_log_filter == nullptr) {                                    \
+      std::strcpy(message, "Audit log filter is unavailable");            \
+      return true;                                                        \
+    }                                                                     \
+    audit_log_filter::AuditUdf::udf_call_started();                       \
+    if (audit_log_filter::AuditUdf::NAME##_udf_init(                      \
+            audit_log_filter->get_udf(), initid, args, message)) {        \
+      audit_log_filter::AuditUdf::udf_call_ended();                       \
+      return true;                                                        \
+    }                                                                     \
+    return false;                                                         \
   }
 
 #define DECLARE_AUDIT_UDF_STR_FUNC(NAME)                                       \
@@ -311,6 +343,10 @@ AuditLogFilter *get_audit_log_filter_instance() noexcept {
   char *NAME##_udf(UDF_INIT *initid, UDF_ARGS *args, char *result,             \
                    unsigned long *length, unsigned char *is_null,              \
                    unsigned char *error) {                                     \
+    if (audit_log_filter == nullptr) {                                         \
+      *error = 1;                                                              \
+      return nullptr;                                                          \
+    }                                                                          \
     return audit_log_filter::AuditUdf::NAME##_udf(audit_log_filter->get_udf(), \
                                                   initid, args, result,        \
                                                   length, is_null, error);     \
@@ -320,6 +356,10 @@ AuditLogFilter *get_audit_log_filter_instance() noexcept {
   PLUGIN_EXPORT                                                        \
   long long NAME##_udf(UDF_INIT *initid, UDF_ARGS *args,               \
                        unsigned char *is_null, unsigned char *error) { \
+    if (audit_log_filter == nullptr) {                                 \
+      *error = 1;                                                      \
+      return 0;                                                        \
+    }                                                                  \
     return audit_log_filter::AuditUdf::NAME##_udf(                     \
         audit_log_filter->get_udf(), initid, args, is_null, error);    \
   }
@@ -328,6 +368,7 @@ AuditLogFilter *get_audit_log_filter_instance() noexcept {
   PLUGIN_EXPORT                                            \
   void NAME##_udf_deinit(UDF_INIT *initid) {               \
     audit_log_filter::AuditUdf::NAME##_udf_deinit(initid); \
+    audit_log_filter::AuditUdf::udf_call_ended();          \
   }
 
 #define DECLARE_AUDIT_STR_UDF(NAME) \
@@ -383,9 +424,9 @@ static std::array udfs_list{
  *         code otherwise
  */
 mysql_service_status_t audit_log_filter_init() try {
-  auto *all_mem_info = get_all_memory_info();
-  mysql_memory_register(AUDIT_LOG_FILTER_PSI_CATEGORY, all_mem_info,
-                        sizeof(*all_mem_info) / sizeof(PSI_memory_info));
+  const auto [instruments, count] = get_memory_instruments();
+  mysql_service_psi_memory_v2->register_memory(AUDIT_LOG_FILTER_PSI_CATEGORY,
+                                               instruments, count);
 
   log_bi = mysql_service_log_builtins;
   log_bs = mysql_service_log_builtins_string;
@@ -416,11 +457,6 @@ mysql_service_status_t audit_log_filter_init() try {
   SysVars::set_log_encryption_enabled(is_keyring_initialized &&
                                       SysVars::get_encryption_type() !=
                                           AuditLogEncryptionType::None);
-
-  if (!init_abort_exempt_privilege()) {
-    LogComponentErr(ERROR_LEVEL, ER_AUDIT_INIT_PRIV_FAILURE);
-    return 1;
-  }
 
   auto audit_udf = std::make_unique<AuditUdf>();
 
@@ -462,7 +498,7 @@ mysql_service_status_t audit_log_filter_init() try {
     return 1;
   }
 
-  auto log_reader = std::make_unique<AuditLogReader>();
+  auto log_reader = std::make_unique<AuditLogReader>(*log_writer);
 
   if (log_reader == nullptr) {
     LogComponentErr(ERROR_LEVEL, ER_AUDIT_INIT_READER_INIT_FAILURE);
@@ -480,6 +516,16 @@ mysql_service_status_t audit_log_filter_init() try {
     return 1;
   }
 
+  // The server may know the privilege already, from the grants it has read
+  // at startup, and registering it again does not tell, so a failed
+  // initialization could not put it back as it was. Register it when
+  // nothing else can fail.
+  if (!init_abort_exempt_privilege()) {
+    LogComponentErr(ERROR_LEVEL, ER_AUDIT_INIT_PRIV_FAILURE);
+    local_audit_log_filter->deinit();
+    return 1;
+  }
+
   if (SysVars::get_log_disabled()) {
     LogComponentErr(WARNING_LEVEL, ER_AUDIT_INIT_DISABLED_WARN);
   } else {
@@ -493,6 +539,13 @@ mysql_service_status_t audit_log_filter_init() try {
   // rather than overwrite, so that initializing twice cannot leak.
   delete audit_log_filter;
   audit_log_filter = local_audit_log_filter.release();
+
+  // On INSTALL COMPONENT the persisted values are applied before there is an
+  // instance, so the sys var update callbacks could not prune. Do what they
+  // asked for with the values in effect, but only once the statement has
+  // succeeded. On server start the persisted values are applied only later,
+  // and the update callbacks prune then.
+  audit_log_filter->prune_after_install();
   return 0;
 } catch (const std::exception &e) {
   LogComponentErr(ERROR_LEVEL, ER_AUDIT_INIT_EXCEPTION, e.what());
@@ -513,6 +566,19 @@ mysql_service_status_t audit_log_filter_init() try {
 mysql_service_status_t audit_log_filter_deinit() try {
   if (audit_log_filter == nullptr) {
     return 0;
+  }
+
+  // UNINSTALL COMPONENT keeps a component whose deinit fails, so the UDFs
+  // stay while a statement uses one, and the statement can be repeated. When
+  // INSTALL COMPONENT is rolled back or the server shuts down, the component
+  // is unloaded anyway, so unregister what can be and tear down the rest.
+  const bool is_uninstall =
+      get_thd_executing(SQLCOM_UNINSTALL_COMPONENT) != nullptr;
+
+  if (!audit_log_filter->get_udf()->deinit(is_uninstall)) {
+    if (is_uninstall) return 1;
+    LogComponentErr(ERROR_LEVEL, ER_LOG_PRINTF_MSG,
+                    "Audit log filter UDFs which are in use stay registered");
   }
 
   audit_log_filter->send_audit_stop_event();
@@ -566,34 +632,95 @@ bool AuditLogFilter::init() noexcept {
           "global_grants_check",
           reinterpret_cast<my_h_service *>(
               const_cast<SERVICE_TYPE_NO_CONST(global_grants_check) **>(
-                  &m_grants_check_srv))) == 1) {
+                  &m_grants_check_srv))) == 1 ||
+      m_security_context_srv == nullptr ||
+      m_security_context_opts_srv == nullptr || m_grants_check_srv == nullptr) {
+    // deinit() is not called for an object which is not initialized
+    release_services();
     return false;
   }
 
-  return m_security_context_srv != nullptr &&
-         m_security_context_opts_srv != nullptr &&
-         m_grants_check_srv != nullptr;
+  return true;
+}
+
+void AuditLogFilter::release_services() noexcept {
+  const auto *reg_srv = SysVars::get_comp_registry_srv();
+
+  if (m_security_context_srv != nullptr) {
+    reg_srv->release(reinterpret_cast<my_h_service>(
+        const_cast<SERVICE_TYPE_NO_CONST(mysql_thd_security_context) *>(
+            m_security_context_srv)));
+    m_security_context_srv = nullptr;
+  }
+  if (m_security_context_opts_srv != nullptr) {
+    reg_srv->release(reinterpret_cast<my_h_service>(
+        const_cast<SERVICE_TYPE_NO_CONST(mysql_security_context_options) *>(
+            m_security_context_opts_srv)));
+    m_security_context_opts_srv = nullptr;
+  }
+  if (m_grants_check_srv != nullptr) {
+    reg_srv->release(reinterpret_cast<my_h_service>(
+        const_cast<SERVICE_TYPE_NO_CONST(global_grants_check) *>(
+            m_grants_check_srv)));
+    m_grants_check_srv = nullptr;
+  }
 }
 
 void AuditLogFilter::deinit() noexcept {
   m_is_active = false;
-  m_audit_udf->deinit();
   m_log_writer->close();
+  release_services();
+}
 
-  const auto *reg_srv = SysVars::get_comp_registry_srv();
-  reg_srv->release(reinterpret_cast<my_h_service>(
-      const_cast<SERVICE_TYPE_NO_CONST(mysql_thd_security_context) *>(
-          m_security_context_srv)));
-  reg_srv->release(reinterpret_cast<my_h_service>(
-      const_cast<SERVICE_TYPE_NO_CONST(mysql_security_context_options) *>(
-          m_security_context_opts_srv)));
-  reg_srv->release(reinterpret_cast<my_h_service>(
-      const_cast<SERVICE_TYPE_NO_CONST(global_grants_check) *>(
-          m_grants_check_srv)));
+void AuditLogFilter::prune_after_install() noexcept {
+  if (MYSQL_THD thd = get_thd_executing(SQLCOM_INSTALL_COMPONENT);
+      thd != nullptr) {
+    m_install_connection_id = thd->thread_id();
+  }
+}
+
+void AuditLogFilter::handle_install_end(
+    const mysql_event_tracking_query_data *event) noexcept {
+  const auto install_connection_id = m_install_connection_id.load();
+
+  // The statement is nested when a stored program executes it
+  if (install_connection_id == kNoInstallConnection ||
+      event->connection_id != install_connection_id ||
+      (event->event_subclass != EVENT_TRACKING_QUERY_STATUS_END &&
+       event->event_subclass != EVENT_TRACKING_QUERY_NESTED_STATUS_END)) {
+    return;
+  }
+
+  static constexpr std::string_view install_command{"install_component"};
+
+  if (event->sql_command != nullptr &&
+      std::string_view{event->sql_command} == install_command) {
+    m_install_connection_id = kNoInstallConnection;
+
+    if (event->status == 0) {
+      const auto pending = SysVars::take_pending_prune();
+
+      if (pending.logs) {
+        on_audit_log_prune_requested();
+      }
+      if (pending.passwords) {
+        on_encryption_password_prune_requested();
+      }
+    }
+  } else if (event->event_subclass == EVENT_TRACKING_QUERY_STATUS_END) {
+    // Another top level statement: the end of the install was not seen
+    m_install_connection_id = kNoInstallConnection;
+  }
 }
 
 int AuditLogFilter::notify_event(audit_event_class_t event_class,
                                  const void *event_data) try {
+  // Before any filtering: it does not depend on what is logged
+  if (event_class == audit_event_class_t::AUDIT_QUERY_CLASS) {
+    handle_install_end(
+        static_cast<const mysql_event_tracking_query_data *>(event_data));
+  }
+
   if (SysVars::get_log_disabled() || !m_is_active) {
     return 0;
   }
@@ -637,6 +764,15 @@ int AuditLogFilter::notify_event(audit_event_class_t event_class,
   auto *rule_cache = SysVars::get_session_filter_rule(thd);
   const bool can_cache_miss = must_resolve_rule || rule_cache != nullptr;
 
+  // A connect or change user event attaches the session to an account. A
+  // change of the user keeps the THD and its rule cache, and the new account
+  // may use the same filter. Drop the replacement rule activated for the
+  // previous account before the event is processed, the event itself may
+  // activate the replacement rule for the new account.
+  if (must_resolve_rule && rule_cache != nullptr) {
+    rule_cache->replacement_rule = nullptr;
+  }
+
   std::shared_ptr<AuditRule> filter_rule;
   bool detach_session = rule_cache != nullptr &&
                         rule_cache->detach_generation != current_detach_gen;
@@ -668,10 +804,12 @@ int AuditLogFilter::notify_event(audit_event_class_t event_class,
       return 0;
     }
   } else {
+    const bool first_lookup = must_resolve_rule || rule_cache == nullptr;
+    bool snapshot_current;
     auto resolve = [&]() -> bool {
       std::string rule_name;
       filter_rule = m_audit_rules_registry->resolve_rule_for_user(
-          user_name, user_host, &rule_name);
+          user_name, user_host, &rule_name, &snapshot_current, first_lookup);
 
       if (filter_rule == nullptr) {
         if (rule_name.empty()) {
@@ -710,6 +848,9 @@ int AuditLogFilter::notify_event(audit_event_class_t event_class,
       if (reload_pending) may_cache = false;
     }
 
+    // A transient failure can leave a prior snapshot usable until the retry.
+    may_cache = may_cache && snapshot_current;
+
     if (!resolved) {
       SysVars::set_session_filter_id(thd, 0);
       if (!may_cache) {
@@ -729,13 +870,31 @@ int AuditLogFilter::notify_event(audit_event_class_t event_class,
       return 0;
     }
 
-    if (may_cache) {
-      SysVars::set_session_filter_rule(thd, current_gen, current_detach_gen,
-                                       current_removed_gen, filter_rule);
-    } else {
-      SysVars::set_session_filter_rule(thd, ~current_gen, current_detach_gen,
-                                       current_removed_gen, nullptr);
+    // A rule cached with ~current_gen was resolved while a reload was in
+    // progress, the user is resolved again only to pick up a changed
+    // mapping. Keep the cached rule, and the replacement rule an event
+    // activated in it, when the user still maps to the same filter: a
+    // reload only creates new rule objects for it. The rule parsing depends
+    // on the event mode, and the rule may have been cached while the load
+    // for a changed mode was deferred or failed. A rule parsed for another
+    // mode is not the same filter.
+    // The same filter id does not mean the same filter. A new filter gets
+    // the highest id in use plus one, so the id of a removed filter can be
+    // given to another filter, and the cached rule may be the removed one,
+    // cached while audit_log_filter_remove_filter() reloaded the rules. The
+    // name, the definition and the event mode are compared too.
+    if (!detach_session && rule_cache != nullptr &&
+        rule_cache->rule != nullptr && rule_cache->generation == ~current_gen &&
+        rule_cache->rule->is_same_filter(*filter_rule)) {
+      filter_rule = rule_cache->rule;
     }
+
+    // While a reload is in progress, cache the rule with ~current_gen so
+    // that the next event resolves the user again. The cached rule keeps
+    // the replacement rule an event activates in it.
+    rule_cache = SysVars::set_session_filter_rule(
+        thd, may_cache ? current_gen : ~current_gen, current_detach_gen,
+        current_removed_gen, filter_rule);
   }
 
   SysVars::set_session_filter_id(thd, filter_rule->get_filter_id());
@@ -825,9 +984,17 @@ int AuditLogFilter::notify_event(audit_event_class_t event_class,
              !is_statement_failed(thd) && !check_abort_exempt_privilege(sctx);
     };
 
-    // Apply filtering rule
+    // Apply filtering rule. The replacement rule an event activates is kept
+    // in the session's rule cache, the rule itself is shared by all sessions
+    // using the filter. Without a cache entry for the rule, e.g. when the
+    // cache entry cannot be allocated, the replacement does not persist.
+    const AuditRule *uncached_replacement_rule = nullptr;
+    const AuditRule *&replacement_rule =
+        rule_cache != nullptr && rule_cache->rule == filter_rule
+            ? rule_cache->replacement_rule
+            : uncached_replacement_rule;
     AuditAction filter_result = AuditEventFilter::apply(
-        filter_rule.get(), record, std::cref(is_aborted));
+        filter_rule.get(), record, replacement_rule, std::cref(is_aborted));
 
     if (filter_result == AuditAction::Skip) {
       SysVars::inc_events_filtered();
@@ -868,7 +1035,10 @@ int AuditLogFilter::notify_event(audit_event_class_t event_class,
     if (!query_output_is_ready(record)) {
       throw std::runtime_error("Audit query output was not prepared");
     }
-    m_log_writer->write(record);
+    if (!m_log_writer->write(record)) {
+      SysVars::inc_events_lost();
+      return 0;
+    }
   } catch (...) {
     SysVars::inc_events_lost();
     throw;
@@ -927,7 +1097,7 @@ void AuditLogFilter::send_audit_start_event() noexcept try {
     }
   }
 
-  m_log_writer->write(*audit_record);
+  (void)m_log_writer->write(*audit_record);
 } catch (...) {
   LogComponentErr(ERROR_LEVEL, ER_LOG_PRINTF_MSG,
                   "Caught exception in send_audit_start_event");
@@ -950,7 +1120,7 @@ void AuditLogFilter::send_audit_stop_event() noexcept try {
     return;
   }
 
-  m_log_writer->write(*audit_record);
+  (void)m_log_writer->write(*audit_record);
 } catch (...) {
   LogComponentErr(ERROR_LEVEL, ER_LOG_PRINTF_MSG,
                   "Caught exception in send_audit_stop_event");
@@ -994,12 +1164,20 @@ void AuditLogFilter::on_audit_log_rotate_requested(
   }
 }
 
+bool AuditLogFilter::set_encryption_password(const std::string &password) {
+  // A file open uses the active ID for both the pathname and the cipher.
+  // Keep the key stable from the start of the open until its header is written.
+  auto lock = m_log_writer->lock_file_snapshot();
+  return audit_keyring::set_encryption_options(password);
+}
+
 void AuditLogFilter::on_encryption_password_prune_requested() noexcept try {
   if (m_is_active && SysVars::get_password_history_keep_days() > 0 &&
       audit_keyring::check_keyring_initialized()) {
+    auto lock = m_log_writer->lock_file_snapshot();
     std::vector<std::string> log_names;
-    if (log_writer::FileHandle::get_log_names_list(
-            SysVars::get_file_dir(), SysVars::get_file_name(), log_names)) {
+    if (log_writer::FileHandle::get_encrypted_log_names(SysVars::get_file_dir(),
+                                                        log_names)) {
       audit_keyring::prune_encryption_options(
           SysVars::get_password_history_keep_days(), log_names);
     }
@@ -1009,7 +1187,19 @@ void AuditLogFilter::on_encryption_password_prune_requested() noexcept try {
                   "Caught exception in on_encryption_password_prune_requested");
 }
 
+void AuditLogFilter::on_audit_log_rotation_started() noexcept {
+  if (m_is_active) {
+    m_log_reader->reset_before_rotation();
+  }
+}
+
 void AuditLogFilter::on_audit_log_rotated() noexcept {
+  if (m_is_active) {
+    m_log_reader->reset_after_rotation();
+  }
+}
+
+void AuditLogFilter::on_audit_log_pruned() noexcept {
   if (m_is_active) {
     m_log_reader->reset();
   }
@@ -1344,7 +1534,11 @@ REQUIRES_SERVICE(registry), REQUIRES_SERVICE(log_builtins),
     REQUIRES_SERVICE(mysql_thd_attributes),
     REQUIRES_SERVICE(mysql_current_thread_reader),
     REQUIRES_SERVICE(mysql_string_get_data_in_charset),
-    REQUIRES_SERVICE(mysql_string_factory), REQUIRES_PSI_MEMORY_SERVICE,
+    REQUIRES_SERVICE(mysql_string_factory),
+    REQUIRES_SERVICE_IMPLEMENTATION(psi_memory_v2, performance_schema),
+#ifndef NDEBUG
+    REQUIRES_SERVICE(mysql_debug_sync_service),
+#endif
     END_COMPONENT_REQUIRES();
 
 BEGIN_COMPONENT_METADATA(component_audit_log_filter)

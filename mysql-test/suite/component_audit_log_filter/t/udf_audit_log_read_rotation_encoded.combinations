@@ -1,0 +1,7 @@
+[gzip]
+loose-audit_log_filter.format=JSON
+loose-audit_log_filter.compression=GZIP
+
+[aes]
+loose-audit_log_filter.format=JSON
+loose-audit_log_filter.encryption=AES

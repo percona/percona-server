@@ -27,13 +27,19 @@
 #include "components/audit_log_filter/log_record_formatter/base.h"
 #include "components/audit_log_filter/log_writer/file_handle.h"
 #include "components/audit_log_filter/sys_vars.h"
+#include "mysql/components/services/log_builtins.h"
+#include "mysql/my_loglevel.h"
 
+#include "my_dbug.h"
 #include "mysql/service_mysql_alloc.h"
+#include "mysql/strings/m_ctype.h"
 #include "mysql_com.h"
 #include "rapidjson/document.h"
+#include "sql/malloc_allocator.h"
 
 #include <mysql/components/services/dynamic_privilege.h>
 #include <mysql/components/services/mysql_current_thread_reader.h>
+#include <mysql/components/services/mysql_string.h>
 #include <mysql/components/services/security_context.h>
 #include <mysql/components/services/udf_metadata.h>
 #include <mysql/components/services/udf_registration.h>
@@ -42,11 +48,18 @@
 
 #include <boost/algorithm/string/trim.hpp>
 
+#include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cstring>
+#include <iterator>
 #include <limits>
+#include <new>
 #include <regex>
+#include <string>
+#include <tuple>
 #include <unordered_set>
+#include <vector>
 
 namespace audit_log_filter {
 namespace {
@@ -79,28 +92,58 @@ inline constexpr const size_t kEncryptionOptionsResultLength =
 const std::unordered_set<std::string> log_read_udf_allowed_args{
     "start", "timestamp", "id", "max_array_length"};
 
+bool is_well_formed_utf8mb4(const char *data, size_t length) {
+  if (length == 0) return true;
+  int error;
+  my_charset_utf8mb4_bin.cset->well_formed_len(&my_charset_utf8mb4_bin, data,
+                                               data + length, length, &error);
+  return error == 0;
+}
+
+bool is_valid_utf8_arg(const UDF_ARGS *args, unsigned int index) {
+  return args->args[index] == nullptr ||
+         is_well_formed_utf8mb4(args->args[index], args->lengths[index]);
+}
+
 struct UserNameInfo {
-  char username[audit_table::kAuditFieldLengthUsername + 1];
+  char username[audit_table::kAuditFieldUsernameBytes + 1];
   char userhost[audit_table::kAuditFieldLengthUserhost + 1];
 };
 
 std::unique_ptr<UserNameInfo> check_parse_user_name_host(
     const std::string &user_name_host, char *message) {
   // user_name format is "user_name@host_name" or "%"
+  if (user_name_host.find('\0') != std::string::npos) {
+    std::snprintf(message, MYSQL_ERRMSG_SIZE,
+                  "Wrong argument: user_name contains a NUL byte");
+    return nullptr;
+  }
+
+  if (!is_well_formed_utf8mb4(user_name_host.data(), user_name_host.size())) {
+    std::snprintf(message, MYSQL_ERRMSG_SIZE,
+                  "Wrong argument: user_name is not valid utf8mb4");
+    return nullptr;
+  }
+
   auto max_username_len = audit_table::kAuditFieldLengthUsername +
                           audit_table::kAuditFieldLengthUserhost + 1;
 
-  if (user_name_host.length() > max_username_len) {
+  auto char_length = [](const std::string &text) {
+    return my_charset_utf8mb4_bin.cset->numchars(
+        &my_charset_utf8mb4_bin, text.data(), text.data() + text.size());
+  };
+  if (char_length(user_name_host) > max_username_len) {
     std::snprintf(message, MYSQL_ERRMSG_SIZE,
                   "Wrong argument: user_name is too long, max length is %ld",
                   max_username_len);
     return nullptr;
   }
 
-  const std::regex user_name_all_regex("^%$");
-  const std::regex user_name_regex("(.*)@(.*)");
-  const std::regex deprecated_account_name_characters_regex("[*|%]");
-  const std::regex deprecated_host_name_characters_regex("[*|]");
+  // Built once, a user name which is not a constant is parsed for each row
+  static const std::regex user_name_all_regex("^%$");
+  static const std::regex user_name_regex("(.*)@(.*)");
+  static const std::regex deprecated_account_name_characters_regex("[*|%]");
+  static const std::regex deprecated_host_name_characters_regex("[*|]");
 
   auto user_info_data = std::make_unique<UserNameInfo>();
 
@@ -113,11 +156,10 @@ std::unique_ptr<UserNameInfo> check_parse_user_name_host(
     std::smatch pieces_match;
 
     if (std::regex_match(user_name_host, pieces_match, user_name_regex)) {
-      std::ssub_match user_name_match = pieces_match[1];
+      const std::string user_name = pieces_match[1].str();
       std::ssub_match user_host_match = pieces_match[2];
 
-      if (user_name_match.str().length() >
-          audit_table::kAuditFieldLengthUsername) {
+      if (char_length(user_name) > audit_table::kAuditFieldLengthUsername) {
         std::snprintf(message, MYSQL_ERRMSG_SIZE,
                       "Wrong argument: user name part of user_name "
                       "is too long, max length is %ld",
@@ -134,7 +176,7 @@ std::unique_ptr<UserNameInfo> check_parse_user_name_host(
         return nullptr;
       }
 
-      if (std::regex_search(user_name_match.str(),
+      if (std::regex_search(user_name,
                             deprecated_account_name_characters_regex)) {
         std::snprintf(message, MYSQL_ERRMSG_SIZE,
                       "Wrong argument: bad user name format");
@@ -148,8 +190,8 @@ std::unique_ptr<UserNameInfo> check_parse_user_name_host(
         return nullptr;
       }
 
-      strncpy(user_info_data->username, user_name_match.str().c_str(),
-              user_name_match.str().length() + 1);
+      strncpy(user_info_data->username, user_name.c_str(),
+              user_name.length() + 1);
       strncpy(user_info_data->userhost, user_host_match.str().c_str(),
               user_host_match.str().length() + 1);
     } else {
@@ -215,6 +257,197 @@ bool check_timestamp_valid(std::string &timestamp_str) {
   return false;
 }
 
+/*
+  An argument which is not a constant is NULL in the _init function and is
+  checked by the UDF function. There a NULL value is reported as empty, the
+  same as an empty constant is reported by the _init function.
+*/
+bool is_empty_arg(const UDF_ARGS *udf_args, unsigned int arg_index) noexcept {
+  return udf_args->args[arg_index] == nullptr ||
+         udf_args->lengths[arg_index] == 0;
+}
+
+/*
+  A NULL constant and a prepared statement parameter, which has no value
+  yet when the statement is reprepared for execution, are NULL with a zero
+  length in the _init function, so the UDF function checks them.
+*/
+bool is_empty_constant_arg(const UDF_ARGS *udf_args,
+                           unsigned int arg_index) noexcept {
+  return udf_args->args[arg_index] != nullptr &&
+         udf_args->lengths[arg_index] == 0;
+}
+
+/*
+  Names and passwords are stored and looked up as C strings, so a value with
+  a NUL byte would be used truncated.
+*/
+bool has_nul_byte(const UDF_ARGS *udf_args, unsigned int arg_index) noexcept {
+  return udf_args->args[arg_index] != nullptr &&
+         std::memchr(udf_args->args[arg_index], '\0',
+                     udf_args->lengths[arg_index]) != nullptr;
+}
+
+char *set_error_result(char *result, unsigned long *length,
+                       const char *error) noexcept {
+  static constexpr char prefix[] = "ERROR: ";
+  std::snprintf(result, MYSQL_ERRMSG_SIZE, "%s%.*s", prefix,
+                static_cast<int>(MYSQL_ERRMSG_SIZE - sizeof(prefix)), error);
+  *length = std::strlen(result);
+  return result;
+}
+
+/*
+  The length of an argument which is not a constant is its maximum length in
+  the _init function, so _init checks the length of constants only and the
+  UDF function checks the length of each value.
+*/
+bool is_constant_arg_too_long(const UDF_ARGS *udf_args, unsigned int arg_index,
+                              size_t max_length) noexcept {
+  return udf_args->args[arg_index] != nullptr &&
+         udf_args->lengths[arg_index] > max_length;
+}
+
+char *set_too_long_result(char *result, unsigned long *length,
+                          const char *arg_name, size_t max_length) noexcept {
+  std::snprintf(result, MYSQL_ERRMSG_SIZE,
+                "ERROR: Wrong argument: %s is too long, max length is %zu",
+                arg_name, max_length);
+  *length = std::strlen(result);
+  return result;
+}
+
+char *set_wrong_argument_result(char *result, unsigned long *length,
+                                const char *error) noexcept {
+  std::snprintf(result, MYSQL_ERRMSG_SIZE, "ERROR: Wrong argument: %s", error);
+  *length = std::strlen(result);
+  return result;
+}
+
+/*
+  The server passes a constant argument to the _init function in its own
+  character set, but converts the arguments passed to the UDF function to
+  the character set requested with set_args_charset(). For the lifetime of
+  this object the constant string arguments are replaced with their utf8mb4
+  conversions, so that the _init function checks, and caches, the values
+  the UDF function gets. Must be used before set_args_charset().
+*/
+class ConstantArgsConverter {
+ public:
+  explicit ConstantArgsConverter(UDF_ARGS *udf_args) noexcept
+      : m_udf_args{udf_args} {}
+
+  ConstantArgsConverter(const ConstantArgsConverter &) = delete;
+  ConstantArgsConverter &operator=(const ConstantArgsConverter &) = delete;
+
+  ~ConstantArgsConverter() {
+    for (const auto &[arg_index, arg, arg_length] : m_original_args) {
+      m_udf_args->args[arg_index] = arg;
+      m_udf_args->lengths[arg_index] = arg_length;
+    }
+  }
+
+  bool convert(char *message) noexcept {
+    unsigned int index = m_udf_args->arg_count;
+    bool invalid = false;
+    try {
+      if (convert_args(index, invalid)) return true;
+    } catch (...) {
+    }
+    if (invalid) {
+      std::snprintf(message, MYSQL_ERRMSG_SIZE,
+                    "Wrong argument: argument %u is not valid utf8mb4",
+                    index + 1);
+    } else if (index < m_udf_args->arg_count) {
+      std::snprintf(message, MYSQL_ERRMSG_SIZE,
+                    "Unable to convert argument %u to utf8mb4", index + 1);
+    } else {
+      std::snprintf(message, MYSQL_ERRMSG_SIZE,
+                    "Unable to convert the arguments to utf8mb4");
+    }
+    return false;
+  }
+
+ private:
+  bool convert_args(unsigned int &index, bool &invalid) {
+    const auto *reg_srv = SysVars::get_comp_registry_srv();
+    my_service<SERVICE_TYPE(mysql_udf_metadata)> udf_metadata_srv(
+        "mysql_udf_metadata", reg_srv);
+    my_service<SERVICE_TYPE(mysql_charset)> charset_srv("mysql_charset",
+                                                        reg_srv);
+    my_service<SERVICE_TYPE(mysql_string_factory)> string_srv(
+        "mysql_string_factory", reg_srv);
+    my_service<SERVICE_TYPE(mysql_string_copy_converter)> convert_srv(
+        "mysql_string_copy_converter", reg_srv);
+    my_service<SERVICE_TYPE(mysql_string_get_data_in_charset)> data_srv(
+        "mysql_string_get_data_in_charset", reg_srv);
+
+    if (!udf_metadata_srv.is_valid() || !charset_srv.is_valid() ||
+        !string_srv.is_valid() || !convert_srv.is_valid() ||
+        !data_srv.is_valid()) {
+      return false;
+    }
+
+    // The arguments point to the values, which must not move
+    m_values.reserve(m_udf_args->arg_count);
+
+    for (index = 0; index < m_udf_args->arg_count; ++index) {
+      if (m_udf_args->arg_type[index] != STRING_RESULT ||
+          m_udf_args->args[index] == nullptr) {
+        continue;
+      }
+
+      DBUG_EXECUTE_IF("audit_log_filter_fail_constant_conversion", {
+        if (index == 1) return false;
+      });
+      void *collation_name = nullptr;
+
+      if (udf_metadata_srv->argument_get(m_udf_args, "collation", index,
+                                         &collation_name)) {
+        return false;
+      }
+
+      CHARSET_INFO_h arg_charset =
+          charset_srv->get(static_cast<const char *>(collation_name));
+
+      if (arg_charset == nullptr) {
+        return false;
+      }
+
+      audit_table::HStringContainer converted{string_srv};
+      uint errors = 0;
+      const char *data = nullptr;
+      size_t data_length = 0;
+      CHARSET_INFO_h data_charset = nullptr;
+
+      if (converted.get() == nullptr ||
+          convert_srv->copy_convert(converted.get(), m_udf_args->args[index],
+                                    m_udf_args->lengths[index], arg_charset,
+                                    charset_srv->get_utf8mb4(), &errors) ||
+          data_srv->get_data(converted.get(), &data, &data_length,
+                             &data_charset)) {
+        return false;
+      }
+
+      if (errors != 0 || !is_well_formed_utf8mb4(data, data_length)) {
+        invalid = true;
+        return false;
+      }
+      m_values.emplace_back(data, data_length);
+      m_original_args.emplace_back(index, m_udf_args->args[index],
+                                   m_udf_args->lengths[index]);
+      m_udf_args->args[index] = m_values.back().data();
+      m_udf_args->lengths[index] = m_values.back().length();
+    }
+
+    return true;
+  }
+
+  UDF_ARGS *m_udf_args;
+  std::vector<std::string> m_values;
+  std::vector<std::tuple<unsigned int, char *, unsigned long>> m_original_args;
+};
+
 bool reload_audit_rules_or_set_error(char *result,
                                      unsigned long *length) noexcept {
   std::string error_msg;
@@ -237,45 +470,146 @@ bool reload_audit_rules_or_set_error(char *result,
   return false;
 }
 
+// The UDF calls counted by AuditUdf::udf_call_started()
+std::atomic<int> udf_calls_in_progress{0};
+
+#ifndef NDEBUG
+std::atomic<int> password_result_buffer_count{0};
+#endif
+
+/*
+  The result buffer of audit_log_encryption_password_get(), allocated by its
+  _init function and freed by its _deinit function. Debug builds count the
+  buffers, so that deinit() can check that none of them leaked.
+*/
+struct PasswordResultBuffer {
+  PasswordResultBuffer() noexcept
+      : value{Malloc_allocator<char>{
+            key_memory_audit_log_filter_password_buffer}} {
+#ifndef NDEBUG
+    ++password_result_buffer_count;
+#endif
+  }
+
+#ifndef NDEBUG
+  ~PasswordResultBuffer() { --password_result_buffer_count; }
+#endif
+
+  static PasswordResultBuffer *create() noexcept {
+    void *memory = my_malloc(key_memory_audit_log_filter_password_buffer,
+                             sizeof(PasswordResultBuffer), MYF(0));
+    return memory == nullptr ? nullptr : new (memory) PasswordResultBuffer;
+  }
+
+  static void destroy(PasswordResultBuffer *buffer) noexcept {
+    if (buffer == nullptr) return;
+    buffer->~PasswordResultBuffer();
+    my_free(buffer);
+  }
+
+  std::basic_string<char, std::char_traits<char>, Malloc_allocator<char>> value;
+};
+
 }  // namespace
 
 AuditUdf::~AuditUdf() { deinit(); }
 
-bool AuditUdf::init(UdfFuncInfo *begin, UdfFuncInfo *end) {
-  my_service<SERVICE_TYPE(udf_registration)> udf_registration_srv(
-      "udf_registration", SysVars::get_comp_registry_srv());
-
-  for (UdfFuncInfo *it = begin; it != end; ++it) {
-    assert(it->return_type == STRING_RESULT || it->return_type == INT_RESULT);
-
-    if (udf_registration_srv->udf_register(
-            it->udf_name, it->return_type,
-            (it->return_type == STRING_RESULT)
-                ? reinterpret_cast<Udf_func_any>(it->udf_str_func)
-                : reinterpret_cast<Udf_func_any>(it->udf_int_func),
-            it->init_func, it->deinit_func) == 1) {
-      LogComponentErr(ERROR_LEVEL, ER_AUDIT_UDF_REGISTER_FAILURE, it->udf_name);
-      return false;
-    }
-
-    m_active_udf_names.emplace_back(it->udf_name);
+namespace {
+bool register_udf(SERVICE_TYPE(udf_registration) * service,
+                  const UdfFuncInfo &udf) {
+  const auto func = udf.return_type == STRING_RESULT
+                        ? reinterpret_cast<Udf_func_any>(udf.udf_str_func)
+                        : reinterpret_cast<Udf_func_any>(udf.udf_int_func);
+  if (service->udf_register(udf.udf_name, udf.return_type, func, udf.init_func,
+                            udf.deinit_func)) {
+    LogComponentErr(ERROR_LEVEL, ER_AUDIT_UDF_REGISTER_FAILURE, udf.udf_name);
+    return false;
   }
+  return true;
+}
+}  // namespace
 
+bool AuditUdf::init(UdfFuncInfo *begin, UdfFuncInfo *end) {
+  my_service<SERVICE_TYPE(udf_registration)> service(
+      "udf_registration", SysVars::get_comp_registry_srv());
+  m_registered_udfs.reserve(end - begin);
+  for (auto *udf = begin; udf != end; ++udf) {
+    if (!register_udf(service, *udf)) return false;
+    m_registered_udfs.push_back(udf);
+  }
   return true;
 }
 
-void AuditUdf::deinit() noexcept {
-  if (!m_active_udf_names.empty()) {
-    int was_present = 0;
-    my_service<SERVICE_TYPE(udf_registration)> udf_registration_srv(
-        "udf_registration", SysVars::get_comp_registry_srv());
+void AuditUdf::udf_call_started() noexcept { ++udf_calls_in_progress; }
 
-    for (const auto &name : m_active_udf_names) {
-      udf_registration_srv->udf_unregister(name.c_str(), &was_present);
+void AuditUdf::udf_call_ended() noexcept {
+  [[maybe_unused]] const auto calls = udf_calls_in_progress--;
+  assert(calls > 0);
+}
+
+bool AuditUdf::deinit(bool keep_if_in_use) noexcept {
+  if (m_registered_udfs.empty()) return true;
+
+  // The server unregisters a UDF only when no statement uses it. Check all
+  // of them first, so that the UDFs do not go away when one is in use.
+  if (keep_if_in_use &&
+      (udf_calls_in_progress > 0 ||
+       DBUG_EVALUATE_IF("audit_log_filter_busy_udf", true, false))) {
+    return false;
+  }
+
+  my_service<SERVICE_TYPE(udf_registration)> service(
+      "udf_registration", SysVars::get_comp_registry_srv());
+
+  // The check does not see a statement which uses a UDF outside of the
+  // counted call: the server marks the UDF as used before it calls _init
+  // and until after _deinit. Move the UDFs which the server does not
+  // unregister to the front.
+  auto in_use_end = m_registered_udfs.begin();
+  for (auto it = m_registered_udfs.begin(); it != m_registered_udfs.end();
+       ++it) {
+    int was_present = 0;
+    // Simulates a statement which still uses audit_log_filter_flush()
+    const bool simulate_in_use = DBUG_EVALUATE_IF(
+        "audit_log_filter_unregister_busy_udf",
+        std::strcmp((*it)->udf_name, "audit_log_filter_flush") == 0, false);
+
+    if (simulate_in_use ||
+        (service->udf_unregister((*it)->udf_name, &was_present) &&
+         was_present)) {
+      std::iter_swap(in_use_end++, it);
+    }
+  }
+
+  if (in_use_end != m_registered_udfs.begin()) {
+    if (!keep_if_in_use) {
+      // The component is unloaded anyway, so there is no later attempt, and
+      // registering the UDFs again would leave more of them behind.
+      m_registered_udfs.clear();
+      return false;
     }
 
-    m_active_udf_names.clear();
+    // The component stays installed, with all its UDFs. One which cannot be
+    // registered again, as its name was taken in the meantime, is no longer
+    // a UDF of the component, and is missing until the component is
+    // installed again.
+    for (auto it = in_use_end; it != m_registered_udfs.end();) {
+      const bool simulate_failure = DBUG_EVALUATE_IF(
+          "audit_log_filter_register_udf_failure",
+          std::strcmp((*it)->udf_name, "audit_log_rotate") == 0, false);
+
+      if (!simulate_failure && register_udf(service, **it)) {
+        ++it;
+      } else {
+        it = m_registered_udfs.erase(it);
+      }
+    }
+    return false;
   }
+
+  m_registered_udfs.clear();
+  assert(password_result_buffer_count == 0);
+  return true;
 }
 
 bool AuditUdf::audit_log_filter_set_filter_udf_init(AuditUdf *udf
@@ -302,26 +636,34 @@ bool AuditUdf::audit_log_filter_set_filter_udf_init(AuditUdf *udf
     return true;
   }
 
-  if (udf_args->lengths[0] == 0) {
+  ConstantArgsConverter constant_args{udf_args};
+
+  if (!constant_args.convert(message)) {
+    return true;
+  }
+
+  if (is_empty_constant_arg(udf_args, 0)) {
     std::snprintf(message, MYSQL_ERRMSG_SIZE,
                   "Wrong argument: empty filter name");
     return true;
   }
 
-  if (udf_args->lengths[1] == 0) {
+  if (is_empty_constant_arg(udf_args, 1)) {
     std::snprintf(message, MYSQL_ERRMSG_SIZE,
                   "Wrong argument: empty filter definition");
     return true;
   }
 
-  if (udf_args->lengths[0] > audit_table::kAuditFieldLengthFiltername) {
+  if (is_constant_arg_too_long(udf_args, 0,
+                               audit_table::kAuditFieldLengthFiltername)) {
     std::snprintf(message, MYSQL_ERRMSG_SIZE,
                   "Wrong argument: filter_name is too long, max length is %ld",
                   audit_table::kAuditFieldLengthFiltername);
     return true;
   }
 
-  if (udf_args->lengths[1] > audit_table::kAuditFieldLengthFilter) {
+  if (is_constant_arg_too_long(udf_args, 1,
+                               audit_table::kAuditFieldLengthFilter)) {
     std::snprintf(message, MYSQL_ERRMSG_SIZE,
                   "Wrong argument: definition is too long, max length is %ld",
                   audit_table::kAuditFieldLengthFilter);
@@ -347,7 +689,47 @@ char *AuditUdf::audit_log_filter_set_filter_udf(
     unsigned char *is_null, unsigned char *error) noexcept {
   *is_null = 0;
   *error = 0;
-  auto rule = std::make_unique<AuditRule>(udf_args->args[0]);
+
+  if (is_empty_arg(udf_args, 0)) {
+    return set_wrong_argument_result(result, length, "empty filter name");
+  }
+
+  if (is_empty_arg(udf_args, 1)) {
+    return set_wrong_argument_result(result, length, "empty filter definition");
+  }
+
+  if (has_nul_byte(udf_args, 0)) {
+    return set_wrong_argument_result(result, length,
+                                     "filter name contains a NUL byte");
+  }
+  if (!is_valid_utf8_arg(udf_args, 0)) {
+    return set_wrong_argument_result(result, length,
+                                     "filter name is not valid utf8mb4");
+  }
+
+  if (has_nul_byte(udf_args, 1)) {
+    return set_wrong_argument_result(result, length,
+                                     "filter definition contains a NUL byte");
+  }
+  if (!is_valid_utf8_arg(udf_args, 1)) {
+    return set_wrong_argument_result(result, length,
+                                     "filter definition is not valid utf8mb4");
+  }
+
+  if (udf_args->lengths[0] > audit_table::kAuditFieldLengthFiltername) {
+    return set_too_long_result(result, length, "filter_name",
+                               audit_table::kAuditFieldLengthFiltername);
+  }
+
+  if (udf_args->lengths[1] > audit_table::kAuditFieldLengthFilter) {
+    return set_too_long_result(result, length, "definition",
+                               audit_table::kAuditFieldLengthFilter);
+  }
+
+  const std::string filter_name{udf_args->args[0], udf_args->lengths[0]};
+  const std::string filter_definition{udf_args->args[1], udf_args->lengths[1]};
+
+  auto rule = std::make_unique<AuditRule>(filter_name.c_str());
 
   if (rule == nullptr) {
     LogComponentErr(ERROR_LEVEL, ER_AUDIT_UDF_INTERNAL_ERROR);
@@ -356,9 +738,9 @@ char *AuditUdf::audit_log_filter_set_filter_udf(
     return result;
   }
 
-  if (!AuditRuleParser::parse(udf_args->args[1], rule.get())) {
+  if (!AuditRuleParser::parse(filter_definition.c_str(), rule.get())) {
     LogComponentErr(ERROR_LEVEL, ER_AUDIT_UDF_SET_FILTER_BAD_DEFINITION,
-                    udf_args->args[1]);
+                    filter_definition.c_str());
     if (rule->get_parse_error().empty()) {
       std::snprintf(result, MYSQL_ERRMSG_SIZE,
                     "ERROR: Incorrect rule definition");
@@ -374,7 +756,7 @@ char *AuditUdf::audit_log_filter_set_filter_udf(
   audit_table::AuditLogFilter audit_log_filter{
       SysVars::get_config_database_name()};
 
-  auto check_result = audit_log_filter.check_name_exists(udf_args->args[0]);
+  auto check_result = audit_log_filter.check_name_exists(filter_name);
 
   if (check_result == audit_table::TableResult::Fail) {
     LogComponentErr(ERROR_LEVEL, ER_AUDIT_UDF_SET_FILTER_UNIQUE_CHECK_FAIL);
@@ -386,7 +768,7 @@ char *AuditUdf::audit_log_filter_set_filter_udf(
 
   if (check_result == audit_table::TableResult::Found) {
     LogComponentErr(ERROR_LEVEL, ER_AUDIT_UDF_SET_FILTER_NAME_EXISTS,
-                    udf_args->args[0]);
+                    filter_name.c_str());
     std::snprintf(result, MYSQL_ERRMSG_SIZE,
                   "ERROR: Rule with this name already exists");
     *length = std::strlen(result);
@@ -394,11 +776,11 @@ char *AuditUdf::audit_log_filter_set_filter_udf(
   }
 
   auto insert_result =
-      audit_log_filter.insert_filter(udf_args->args[0], udf_args->args[1]);
+      audit_log_filter.insert_filter(filter_name, filter_definition);
 
   if (insert_result != audit_table::TableResult::Ok) {
     LogComponentErr(ERROR_LEVEL, ER_AUDIT_UDF_SET_FILTER_FAILURE,
-                    udf_args->args[0], udf_args->args[1]);
+                    filter_name.c_str(), filter_definition.c_str());
     std::snprintf(result, MYSQL_ERRMSG_SIZE, "ERROR: Failed to insert rule");
     *length = std::strlen(result);
     return result;
@@ -436,13 +818,20 @@ bool AuditUdf::audit_log_filter_remove_filter_udf_init(AuditUdf *udf
     return true;
   }
 
-  if (udf_args->lengths[0] == 0) {
+  ConstantArgsConverter constant_args{udf_args};
+
+  if (!constant_args.convert(message)) {
+    return true;
+  }
+
+  if (is_empty_constant_arg(udf_args, 0)) {
     std::snprintf(message, MYSQL_ERRMSG_SIZE,
                   "Wrong argument: empty filter name");
     return true;
   }
 
-  if (udf_args->lengths[0] > audit_table::kAuditFieldLengthFiltername) {
+  if (is_constant_arg_too_long(udf_args, 0,
+                               audit_table::kAuditFieldLengthFiltername)) {
     std::snprintf(message, MYSQL_ERRMSG_SIZE,
                   "Wrong argument: filter_name is too long, max length is %ld",
                   audit_table::kAuditFieldLengthFiltername);
@@ -469,13 +858,33 @@ char *AuditUdf::audit_log_filter_remove_filter_udf(
   *is_null = 0;
   *error = 0;
 
+  if (is_empty_arg(udf_args, 0)) {
+    return set_wrong_argument_result(result, length, "empty filter name");
+  }
+
+  if (has_nul_byte(udf_args, 0)) {
+    return set_wrong_argument_result(result, length,
+                                     "filter name contains a NUL byte");
+  }
+  if (!is_valid_utf8_arg(udf_args, 0)) {
+    return set_wrong_argument_result(result, length,
+                                     "filter name is not valid utf8mb4");
+  }
+
+  if (udf_args->lengths[0] > audit_table::kAuditFieldLengthFiltername) {
+    return set_too_long_result(result, length, "filter_name",
+                               audit_table::kAuditFieldLengthFiltername);
+  }
+
+  const std::string filter_name{udf_args->args[0], udf_args->lengths[0]};
+
   audit_table::AuditLogFilter audit_log_filter{
       SysVars::get_config_database_name()};
   audit_table::AuditLogUser audit_log_user{SysVars::get_config_database_name()};
 
   uint64_t removed_filter_id = 0;
   auto check_result =
-      audit_log_filter.get_filter_id(udf_args->args[0], removed_filter_id);
+      audit_log_filter.get_filter_id(filter_name, removed_filter_id);
 
   if (check_result == audit_table::TableResult::Fail) {
     LogComponentErr(ERROR_LEVEL, ER_AUDIT_REMOVE_FILTER_UDF_NAME_CHECK_FAIL);
@@ -491,20 +900,20 @@ char *AuditUdf::audit_log_filter_remove_filter_udf(
     return result;
   }
 
-  if (audit_log_user.delete_user_by_filter(udf_args->args[0]) ==
+  if (audit_log_user.delete_user_by_filter(filter_name) ==
       audit_table::TableResult::Fail) {
     LogComponentErr(ERROR_LEVEL, ER_AUDIT_REMOVE_FILTER_UDF_REMOVE_USER_FAIL,
-                    udf_args->args[0]);
+                    filter_name.c_str());
     std::snprintf(result, MYSQL_ERRMSG_SIZE,
                   "ERROR: Failed to remove filter from users table");
     *length = std::strlen(result);
     return result;
   }
 
-  if (audit_log_filter.delete_filter(udf_args->args[0]) ==
+  if (audit_log_filter.delete_filter(filter_name) ==
       audit_table::TableResult::Fail) {
     LogComponentErr(ERROR_LEVEL, ER_AUDIT_REMOVE_FILTER_UDF_REMOVE_FILTER_FAIL,
-                    udf_args->args[0]);
+                    filter_name.c_str());
     std::snprintf(result, MYSQL_ERRMSG_SIZE, "ERROR: Failed to remove filter");
     *length = std::strlen(result);
     return result;
@@ -549,25 +958,38 @@ bool AuditUdf::audit_log_filter_set_user_udf_init(AuditUdf *udf
     return true;
   }
 
-  if (udf_args->lengths[0] == 0) {
+  ConstantArgsConverter constant_args{udf_args};
+
+  if (!constant_args.convert(message)) {
+    return true;
+  }
+
+  if (is_empty_constant_arg(udf_args, 0)) {
     std::snprintf(message, MYSQL_ERRMSG_SIZE,
                   "Wrong argument: empty user name");
     return true;
   }
 
-  if (udf_args->lengths[1] == 0) {
+  if (is_empty_constant_arg(udf_args, 1)) {
     std::snprintf(message, MYSQL_ERRMSG_SIZE,
                   "Wrong argument: empty filter name");
     return true;
   }
 
-  auto user_info_data = check_parse_user_name_host(udf_args->args[0], message);
+  // A user name which is not a constant is parsed for each row
+  std::unique_ptr<UserNameInfo> user_info_data;
 
-  if (user_info_data == nullptr) {
-    return true;
+  if (udf_args->args[0] != nullptr) {
+    user_info_data = check_parse_user_name_host(
+        std::string{udf_args->args[0], udf_args->lengths[0]}, message);
+
+    if (user_info_data == nullptr) {
+      return true;
+    }
   }
 
-  if (udf_args->lengths[1] > audit_table::kAuditFieldLengthFiltername) {
+  if (is_constant_arg_too_long(udf_args, 1,
+                               audit_table::kAuditFieldLengthFiltername)) {
     std::snprintf(message, MYSQL_ERRMSG_SIZE,
                   "Wrong argument: filter_name is too long, max length is %ld",
                   audit_table::kAuditFieldLengthFiltername);
@@ -598,11 +1020,48 @@ char *AuditUdf::audit_log_filter_set_user_udf(AuditUdf *udf [[maybe_unused]],
   *is_null = 0;
   *error = 0;
 
+  std::unique_ptr<UserNameInfo> row_user_info_data;
+  auto *user_info_data = reinterpret_cast<UserNameInfo *>(initid->ptr);
+
+  if (user_info_data == nullptr) {
+    if (is_empty_arg(udf_args, 0)) {
+      return set_wrong_argument_result(result, length, "empty user name");
+    }
+
+    char message[MYSQL_ERRMSG_SIZE];
+    row_user_info_data = check_parse_user_name_host(
+        std::string{udf_args->args[0], udf_args->lengths[0]}, message);
+
+    if (row_user_info_data == nullptr) {
+      return set_error_result(result, length, message);
+    }
+
+    user_info_data = row_user_info_data.get();
+  }
+
+  if (is_empty_arg(udf_args, 1)) {
+    return set_wrong_argument_result(result, length, "empty filter name");
+  }
+
+  if (has_nul_byte(udf_args, 1)) {
+    return set_wrong_argument_result(result, length,
+                                     "filter name contains a NUL byte");
+  }
+  if (!is_valid_utf8_arg(udf_args, 1)) {
+    return set_wrong_argument_result(result, length,
+                                     "filter name is not valid utf8mb4");
+  }
+
+  if (udf_args->lengths[1] > audit_table::kAuditFieldLengthFiltername) {
+    return set_too_long_result(result, length, "filter_name",
+                               audit_table::kAuditFieldLengthFiltername);
+  }
+
   audit_table::AuditLogFilter audit_log_filter{
       SysVars::get_config_database_name()};
   audit_table::AuditLogUser audit_log_user{SysVars::get_config_database_name()};
 
-  std::string filter_name{udf_args->args[1]};
+  std::string filter_name{udf_args->args[1], udf_args->lengths[1]};
 
   auto filter_check_result = audit_log_filter.check_name_exists(filter_name);
 
@@ -623,8 +1082,6 @@ char *AuditUdf::audit_log_filter_set_user_udf(AuditUdf *udf [[maybe_unused]],
     *length = std::strlen(result);
     return result;
   }
-
-  auto *user_info_data = reinterpret_cast<UserNameInfo *>(initid->ptr);
 
   auto filter_set_result = audit_log_user.set_update_filter(
       user_info_data->username, user_info_data->userhost, filter_name);
@@ -681,16 +1138,28 @@ bool AuditUdf::audit_log_filter_remove_user_udf_init(AuditUdf *udf
     return true;
   }
 
-  if (udf_args->lengths[0] == 0) {
+  ConstantArgsConverter constant_args{udf_args};
+
+  if (!constant_args.convert(message)) {
+    return true;
+  }
+
+  if (is_empty_constant_arg(udf_args, 0)) {
     std::snprintf(message, MYSQL_ERRMSG_SIZE,
                   "Wrong argument: empty user name");
     return true;
   }
 
-  auto user_info_data = check_parse_user_name_host(udf_args->args[0], message);
+  // A user name which is not a constant is parsed for each row
+  std::unique_ptr<UserNameInfo> user_info_data;
 
-  if (user_info_data == nullptr) {
-    return true;
+  if (udf_args->args[0] != nullptr) {
+    user_info_data = check_parse_user_name_host(
+        std::string{udf_args->args[0], udf_args->lengths[0]}, message);
+
+    if (user_info_data == nullptr) {
+      return true;
+    }
   }
 
   if (!set_return_value_charset(initid) || !set_args_charset(udf_args)) {
@@ -709,15 +1178,32 @@ bool AuditUdf::audit_log_filter_remove_user_udf_init(AuditUdf *udf
 }
 
 char *AuditUdf::audit_log_filter_remove_user_udf(
-    AuditUdf *udf [[maybe_unused]], UDF_INIT *initid,
-    UDF_ARGS *udf_args [[maybe_unused]], char *result, unsigned long *length,
-    unsigned char *is_null, unsigned char *error) noexcept {
+    AuditUdf *udf [[maybe_unused]], UDF_INIT *initid, UDF_ARGS *udf_args,
+    char *result, unsigned long *length, unsigned char *is_null,
+    unsigned char *error) noexcept {
   *is_null = 0;
   *error = 0;
 
-  audit_table::AuditLogUser audit_log_user{SysVars::get_config_database_name()};
-
+  std::unique_ptr<UserNameInfo> row_user_info_data;
   auto *user_info_data = reinterpret_cast<UserNameInfo *>(initid->ptr);
+
+  if (user_info_data == nullptr) {
+    if (is_empty_arg(udf_args, 0)) {
+      return set_wrong_argument_result(result, length, "empty user name");
+    }
+
+    char message[MYSQL_ERRMSG_SIZE];
+    row_user_info_data = check_parse_user_name_host(
+        std::string{udf_args->args[0], udf_args->lengths[0]}, message);
+
+    if (row_user_info_data == nullptr) {
+      return set_error_result(result, length, message);
+    }
+
+    user_info_data = row_user_info_data.get();
+  }
+
+  audit_table::AuditLogUser audit_log_user{SysVars::get_config_database_name()};
 
   if (audit_log_user.delete_user_by_name_host(user_info_data->username,
                                               user_info_data->userhost) ==
@@ -877,11 +1363,20 @@ char *AuditUdf::audit_log_read_udf(AuditUdf *udf [[maybe_unused]],
   auto *reader_context = SysVars::get_log_reader_context(thd);
   auto reader_args = std::make_unique<AuditLogReaderArgs>();
 
-  if (udf_args->arg_count == 1 && udf_args->args != nullptr &&
-      udf_args->args[0] != nullptr) {
+  // A NULL value is not the JSON null which closes the read sequence, and
+  // rapidjson takes a NUL byte for the end of the JSON text
+  if (udf_args->arg_count == 1 &&
+      (udf_args->args[0] == nullptr || has_nul_byte(udf_args, 0) ||
+       !is_valid_utf8_arg(udf_args, 0))) {
+    my_error(ER_UDF_ERROR, MYF(0), "audit_log_read", "Bad JSON format");
+    *error = 1;
+    return result;
+  }
+
+  if (udf_args->arg_count == 1) {
     // argument either JSON null or JSON hash
     rapidjson::Document json_doc;
-    json_doc.Parse(udf_args->args[0]);
+    json_doc.Parse(udf_args->args[0], udf_args->lengths[0]);
 
     if (json_doc.HasParseError()) {
       my_error(ER_UDF_ERROR, MYF(0), "audit_log_read", "Bad JSON format");
@@ -898,7 +1393,8 @@ char *AuditUdf::audit_log_read_udf(AuditUdf *udf [[maybe_unused]],
     */
     if (json_doc.IsObject()) {
       for (const auto &member : json_doc.GetObject()) {
-        const auto *member_name = member.name.GetString();
+        const std::string member_name(member.name.GetString(),
+                                      member.name.GetStringLength());
         if (log_read_udf_allowed_args.count(member_name) == 0) {
           my_error(ER_UDF_ERROR, MYF(0), "audit_log_read",
                    "Wrong JSON argument");
@@ -942,7 +1438,9 @@ char *AuditUdf::audit_log_read_udf(AuditUdf *udf [[maybe_unused]],
         }
 
         reader_args->command = AuditLogReaderArgs::Command::ReadFromTimestamp;
-        reader_args->timestamp = json_doc["start"]["timestamp"].GetString();
+        const auto &timestamp = json_doc["start"]["timestamp"];
+        reader_args->timestamp.assign(timestamp.GetString(),
+                                      timestamp.GetStringLength());
       } else if (has_timestamp_tag) {
         if (!json_doc["timestamp"].IsString() || !json_doc["id"].IsUint64()) {
           my_error(ER_UDF_ERROR, MYF(0), "audit_log_read",
@@ -952,8 +1450,10 @@ char *AuditUdf::audit_log_read_udf(AuditUdf *udf [[maybe_unused]],
         }
 
         reader_args->command = AuditLogReaderArgs::Command::ReadFromBookmark;
-        reader_args->timestamp = json_doc["timestamp"].GetString();
-        reader_args->id = json_doc["id"].GetUint();
+        const auto &timestamp = json_doc["timestamp"];
+        reader_args->timestamp.assign(timestamp.GetString(),
+                                      timestamp.GetStringLength());
+        reader_args->id = json_doc["id"].GetUint64();
       }
 
       if ((has_start_tag || has_timestamp_tag) &&
@@ -1187,19 +1687,20 @@ char *AuditUdf::audit_log_rotate_udf(AuditUdf *udf [[maybe_unused]],
                                      char *result, unsigned long *length,
                                      unsigned char *is_null,
                                      unsigned char *error) noexcept {
-  auto rotation_result = std::make_unique<log_writer::FileRotationResult>();
+  log_writer::FileRotationResult rotation_result{};
 
   get_audit_log_filter_instance()->on_audit_log_rotate_requested(
-      rotation_result.get());
+      &rotation_result);
 
-  if (rotation_result->error_code == 0) {
+  if (rotation_result.error_code == 0) {
     std::snprintf(result, MYSQL_ERRMSG_SIZE, "%s",
-                  rotation_result->status_string.c_str());
+                  rotation_result.status_string.c_str());
   } else {
-    LogComponentErr(ERROR_LEVEL, ER_AUDIT_LOG_ROTATE_UDF_FAIL,
-                    rotation_result->status_string.c_str());
+    char message[MYSQL_ERRMSG_SIZE];
+    const char *reason = rotation_result.reason(message, sizeof(message));
+    LogComponentErr(ERROR_LEVEL, ER_AUDIT_LOG_ROTATE_UDF_FAIL, reason);
     std::snprintf(result, MYSQL_ERRMSG_SIZE, "ERROR: Log rotation failed: '%s'",
-                  rotation_result->status_string.c_str());
+                  reason);
   }
 
   *is_null = 0;
@@ -1238,14 +1739,22 @@ bool AuditUdf::audit_log_encryption_password_get_udf_init(
           "Wrong argument type: audit_log_encryption_password_get(string)");
       return true;
     }
+  }
 
-    if (udf_args->lengths[0] == 0) {
+  ConstantArgsConverter constant_args{udf_args};
+
+  if (!constant_args.convert(message)) {
+    return true;
+  }
+
+  if (udf_args->arg_count == 1) {
+    if (is_empty_constant_arg(udf_args, 0)) {
       std::snprintf(message, MYSQL_ERRMSG_SIZE,
                     "Wrong argument: empty keyring_id");
       return true;
     }
 
-    if (udf_args->lengths[0] > kKeyringIdLength) {
+    if (is_constant_arg_too_long(udf_args, 0, kKeyringIdLength)) {
       std::snprintf(message, MYSQL_ERRMSG_SIZE,
                     "Wrong argument: keyring_id is too long, max length is %ld",
                     kKeyringIdLength);
@@ -1260,6 +1769,16 @@ bool AuditUdf::audit_log_encryption_password_get_udf_init(
     return true;
   }
 
+  // The result buffer of all rows
+  auto *result_buffer = PasswordResultBuffer::create();
+
+  if (result_buffer == nullptr) {
+    std::snprintf(message, MYSQL_ERRMSG_SIZE,
+                  "Could not allocate result buffer");
+    return true;
+  }
+
+  initid->ptr = reinterpret_cast<char *>(result_buffer);
   initid->max_length = kEncryptionOptionsResultLength;
   initid->maybe_null = false;
   initid->const_item = false;
@@ -1274,16 +1793,34 @@ char *AuditUdf::audit_log_encryption_password_get_udf(
   *is_null = 0;
   *error = 0;
 
-  // The function is called for every row of the result, release the buffer
-  // of the previous row. The last one is released by the deinit function.
-  my_free(initid->ptr);
-  initid->ptr = nullptr;
-
   std::unique_ptr<encryption::EncryptionOptions> options;
 
-  if (udf_args->arg_count == 1 && udf_args->args != nullptr &&
-      udf_args->args[0] != nullptr) {
-    options = audit_keyring::get_encryption_options(udf_args->args[0]);
+  if (udf_args->arg_count == 1) {
+    const char *arg_error = nullptr;
+    char message[MYSQL_ERRMSG_SIZE];
+
+    if (is_empty_arg(udf_args, 0)) {
+      arg_error = "Wrong argument: empty keyring_id";
+    } else if (has_nul_byte(udf_args, 0)) {
+      arg_error = "Wrong argument: keyring_id contains a NUL byte";
+    } else if (!is_valid_utf8_arg(udf_args, 0)) {
+      arg_error = "Wrong argument: keyring_id is not valid utf8mb4";
+    } else if (udf_args->lengths[0] > kKeyringIdLength) {
+      std::snprintf(message, sizeof(message),
+                    "Wrong argument: keyring_id is too long, max length is %zu",
+                    kKeyringIdLength);
+      arg_error = message;
+    }
+
+    if (arg_error != nullptr) {
+      my_error(ER_UDF_ERROR, MYF(0), "audit_log_encryption_password_get_udf",
+               arg_error);
+      *error = 1;
+      return result;
+    }
+
+    options = audit_keyring::get_encryption_options(
+        std::string{udf_args->args[0], udf_args->lengths[0]});
   } else {
     options = audit_keyring::get_encryption_options();
   }
@@ -1295,28 +1832,26 @@ char *AuditUdf::audit_log_encryption_password_get_udf(
     return result;
   }
 
-  const auto options_json_str = options->to_json_string();
+  auto *result_buffer = reinterpret_cast<PasswordResultBuffer *>(initid->ptr);
 
-  initid->ptr =
-      static_cast<char *>(my_malloc(key_memory_audit_log_filter_password_buffer,
-                                    options_json_str.length(), MY_ZEROFILL));
-
-  if (initid->ptr == nullptr) {
+  try {
+    result_buffer->value = options->to_json_string();
+  } catch (...) {
     my_error(ER_UDF_ERROR, MYF(0), "audit_log_encryption_password_get_udf",
              "Could not allocate result buffer");
     *error = 1;
     return result;
   }
 
-  memcpy(initid->ptr, options_json_str.c_str(), options_json_str.length());
-  *length = options_json_str.length();
+  *length = result_buffer->value.length();
 
-  return initid->ptr;
+  return result_buffer->value.data();
 }
 
 void AuditUdf::audit_log_encryption_password_get_udf_deinit(UDF_INIT *initid) {
-  if (initid != nullptr && initid->ptr != nullptr) {
-    my_free(initid->ptr);
+  if (initid != nullptr) {
+    PasswordResultBuffer::destroy(
+        reinterpret_cast<PasswordResultBuffer *>(initid->ptr));
   }
 }
 
@@ -1347,12 +1882,18 @@ bool AuditUdf::audit_log_encryption_password_set_udf_init(
     return true;
   }
 
-  if (udf_args->lengths[0] == 0) {
+  ConstantArgsConverter constant_args{udf_args};
+
+  if (!constant_args.convert(message)) {
+    return true;
+  }
+
+  if (is_empty_constant_arg(udf_args, 0)) {
     std::snprintf(message, MYSQL_ERRMSG_SIZE, "Wrong argument: empty password");
     return true;
   }
 
-  if (udf_args->lengths[0] > kKeyringPasswordLength) {
+  if (is_constant_arg_too_long(udf_args, 0, kKeyringPasswordLength)) {
     std::snprintf(message, MYSQL_ERRMSG_SIZE,
                   "Wrong argument: password is too long, max length is %ld",
                   kKeyringPasswordLength);
@@ -1380,15 +1921,69 @@ char *AuditUdf::audit_log_encryption_password_set_udf(
   *is_null = 0;
   *error = 0;
 
-  if (!audit_keyring::set_encryption_options(udf_args->args[0])) {
+  if (is_empty_arg(udf_args, 0)) {
+    my_error(ER_UDF_ERROR, MYF(0), "audit_log_encryption_password_set_udf",
+             "Wrong argument: empty password");
+    *error = 1;
+    return result;
+  }
+
+  if (has_nul_byte(udf_args, 0)) {
+    my_error(ER_UDF_ERROR, MYF(0), "audit_log_encryption_password_set_udf",
+             "Wrong argument: password contains a NUL byte");
+    *error = 1;
+    return result;
+  }
+
+  if (!is_valid_utf8_arg(udf_args, 0)) {
+    my_error(ER_UDF_ERROR, MYF(0), "audit_log_encryption_password_set_udf",
+             "Wrong argument: password is not valid utf8mb4");
+    *error = 1;
+    return result;
+  }
+
+  if (udf_args->lengths[0] > kKeyringPasswordLength) {
+    char message[MYSQL_ERRMSG_SIZE];
+    std::snprintf(message, sizeof(message),
+                  "Wrong argument: password is too long, max length is %zu",
+                  kKeyringPasswordLength);
+    my_error(ER_UDF_ERROR, MYF(0), "audit_log_encryption_password_set_udf",
+             message);
+    *error = 1;
+    return result;
+  }
+
+  if (!get_audit_log_filter_instance()->set_encryption_password(
+          std::string{udf_args->args[0], udf_args->lengths[0]})) {
     my_error(ER_UDF_ERROR, MYF(0), "audit_log_encryption_password_set_udf",
              "ERROR: Could not set password");
     *error = 1;
     return result;
   }
 
-  get_audit_log_filter_instance()->on_audit_log_rotate_requested();
+  log_writer::FileRotationResult rotation_result{};
+  get_audit_log_filter_instance()->on_audit_log_rotate_requested(
+      &rotation_result);
   get_audit_log_filter_instance()->on_encryption_password_prune_requested();
+
+  if (rotation_result.error_code != 0) {
+    // The password is stored and is used for the next log. When the
+    // previous log could not be renamed, that log is open already, and a
+    // later rotation renames the file left behind.
+    char reason_buffer[MYSQL_ERRMSG_SIZE];
+    const char *reason =
+        rotation_result.reason(reason_buffer, sizeof(reason_buffer));
+    LogComponentErr(ERROR_LEVEL, ER_AUDIT_LOG_ROTATE_UDF_FAIL, reason);
+    char message[MYSQL_ERRMSG_SIZE];
+    std::snprintf(message, sizeof(message),
+                  "ERROR: The password is set, but the log rotation failed: "
+                  "'%s'",
+                  reason);
+    my_error(ER_UDF_ERROR, MYF(0), "audit_log_encryption_password_set_udf",
+             message);
+    *error = 1;
+    return result;
+  }
 
   std::snprintf(result, MYSQL_ERRMSG_SIZE, "OK");
   *length = std::strlen(result);

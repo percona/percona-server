@@ -15,6 +15,10 @@
 
 #include "components/audit_log_filter/audit_encryption.h"
 
+#include "my_dbug.h"
+
+#include <new>
+
 #include "components/audit_log_filter/sys_vars.h"
 
 #include "my_rapidjson_size_t.h"
@@ -105,7 +109,7 @@ std::unique_ptr<EncryptionOptions> EncryptionOptions::generate(
 }
 
 std::unique_ptr<EncryptionOptions> EncryptionOptions::from_json_string(
-    const std::string &json_string) noexcept {
+    const std::string &json_string) noexcept try {
   rapidjson::Document doc;
   doc.Parse(json_string.c_str());
 
@@ -136,6 +140,8 @@ std::unique_ptr<EncryptionOptions> EncryptionOptions::from_json_string(
 
   return std::unique_ptr<EncryptionOptions>(new EncryptionOptions{
       std::move(password), salt, doc["iterations"].GetUint()});
+} catch (...) {
+  return {};
 }
 
 std::size_t EncryptionOptions::get_iterations() const noexcept {
@@ -152,7 +158,9 @@ bool EncryptionOptions::check_valid() const noexcept {
   return m_iterations > 0 && !m_password.empty() && !m_salt.empty();
 }
 
-std::string EncryptionOptions::to_json_string() const noexcept {
+std::string EncryptionOptions::to_json_string() const {
+  DBUG_EXECUTE_IF("audit_log_filter_fail_options_serialization",
+                  throw std::bad_alloc(););
   std::string salt_hex_string;
   boost::algorithm::hex(m_salt.cbegin(), m_salt.cend(),
                         std::back_inserter(salt_hex_string));

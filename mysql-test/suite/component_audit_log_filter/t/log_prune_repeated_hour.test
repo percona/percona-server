@@ -1,0 +1,44 @@
+--disable_query_log
+--disable_result_log
+--source include/have_component_audit_log.inc
+--source include/have_debug.inc
+--source ../inc/audit_tables_init.inc
+--let $dir = `SELECT @@datadir`
+--remove_files_wildcard $dir audit_filter*
+--source ../inc/audit_comp_install.inc
+--disable_query_log
+--disable_result_log
+SET GLOBAL DEBUG='+d,audit_log_filter_debug_timestamp';
+SET @saved=@@global.audit_log_filter.max_size;
+SET SESSION DEBUG='+d,audit_log_filter_first_dst_hour';
+SET @first=audit_log_rotate();
+SET SESSION DEBUG='-d,audit_log_filter_first_dst_hour';
+--let $first_file = `SELECT CONCAT(@@datadir,@first)`
+--file_exists $first_file
+SET GLOBAL audit_log_filter.prune_seconds=1;
+--error 1
+--file_exists $first_file
+SET GLOBAL audit_log_filter.prune_seconds=0;
+SET SESSION DEBUG='+d,audit_log_filter_second_dst_hour';
+SET @second=audit_log_rotate();
+SET SESSION DEBUG='-d,audit_log_filter_second_dst_hour';
+# Remove the second rotation directly, so the only reservation is still
+# the first file's. Both physical occurrences must find that reservation,
+# whichever occurrence mktime chose when the original file was pruned.
+--let $second_file = `SELECT CONCAT(@@datadir,@second)`
+--remove_file $second_file
+SET SESSION DEBUG='+d,audit_log_filter_first_dst_hour';
+SET @daylight_again=audit_log_rotate();
+SET SESSION DEBUG='-d,audit_log_filter_first_dst_hour';
+if (`SELECT @first NOT LIKE '%20121028T021500.log' OR @second NOT LIKE '%20121028T021500-1.log' OR @daylight_again <> @second`) {
+  --die Repeated local hour lost its filename reservation
+}
+SET GLOBAL audit_log_filter.max_size=@saved;
+SET GLOBAL DEBUG='-d,audit_log_filter_debug_timestamp';
+--source ../inc/audit_comp_uninstall.inc
+--let $cleanup_dir = `SELECT @@datadir`
+--remove_files_wildcard $cleanup_dir audit_filter*
+--source ../inc/audit_tables_cleanup.inc
+--enable_result_log
+--enable_query_log
+--echo log_prune_repeated_hour OK

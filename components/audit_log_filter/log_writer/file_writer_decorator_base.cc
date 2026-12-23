@@ -17,7 +17,9 @@
 
 namespace audit_log_filter::log_writer {
 
-bool FileWriterDecoratorBase::open() noexcept { return m_file_writer->open(); }
+bool FileWriterDecoratorBase::open(const std::string &key_id) noexcept {
+  return m_file_writer->open(key_id);
+}
 
 void FileWriterDecoratorBase::close() noexcept { m_file_writer->close(); }
 

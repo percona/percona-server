@@ -1,0 +1,25 @@
+--source include/have_component_audit_log.inc
+--source include/have_debug.inc
+--source ../inc/audit_tables_init.inc
+--source ../inc/audit_comp_install.inc
+CREATE TABLE t1(i INT);
+SELECT audit_log_filter_set_filter('ins','{"filter":{"class":{"name":"table_access","event":{"name":"insert","log":true}}}}');
+SELECT audit_log_filter_set_user('%','ins');
+--source clean_all_audit_logs.inc
+SET GLOBAL DEBUG='+d,audit_log_filter_debug_timestamp';
+INSERT INTO t1 VALUES (1);
+--let $archive = `SELECT audit_log_rotate()`
+# Capture the dated current file while empty, then refresh it after a write.
+--disable_query_log
+--disable_result_log
+SELECT audit_log_read('{"start":{"timestamp":"2000-01-01 00:00:00"}}');
+SELECT audit_log_read('null');
+--enable_result_log
+--enable_query_log
+INSERT INTO t1 VALUES (2);
+SELECT JSON_EXTRACT(audit_log_read('{"start":{"timestamp":"2000-01-01 00:00:00"}}'),'$[*].table_access_data.query') AS event_order;
+SELECT audit_log_read('null');
+SET GLOBAL DEBUG='-d,audit_log_filter_debug_timestamp';
+DROP TABLE t1;
+--source ../inc/audit_comp_uninstall.inc
+--source ../inc/audit_tables_cleanup.inc

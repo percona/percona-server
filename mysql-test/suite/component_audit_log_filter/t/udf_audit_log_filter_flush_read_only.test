@@ -1,0 +1,28 @@
+--source include/have_component_audit_log.inc
+--source ../inc/audit_tables_init.inc
+--source ../inc/audit_comp_install.inc
+--source include/count_sessions.inc
+
+CREATE USER replica_admin@localhost;
+GRANT AUDIT_ADMIN ON *.* TO replica_admin@localhost;
+SELECT audit_log_filter_set_filter('replica_rule', '{"filter":{"log":true}}');
+SELECT audit_log_filter_flush();
+INSERT INTO mysql.audit_log_user VALUES ('replica_admin','localhost','replica_rule');
+
+SET GLOBAL super_read_only = ON;
+SELECT audit_log_filter_flush();
+connect (replica, localhost, replica_admin,,);
+SELECT audit_log_session_filter_id() > 0 AS replicated_assignment_loaded;
+connection default;
+SET GLOBAL super_read_only = OFF;
+connection replica;
+SELECT @@global.read_only, audit_log_filter_flush();
+disconnect replica;
+connection default;
+SET GLOBAL read_only = OFF;
+SELECT audit_log_filter_flush();
+
+DROP USER replica_admin@localhost;
+--source include/wait_until_count_sessions.inc
+--source ../inc/audit_comp_uninstall.inc
+--source ../inc/audit_tables_cleanup.inc

@@ -1,0 +1,12 @@
+SELECT JSON_EXTRACT(audit_log_read('{"start":{"timestamp":"2000-01-01 00:00:00"}}'),'$[*].marker') AS returned_markers;
+returned_markers
+["archive1", "unrotated"]
+SELECT audit_log_read('null');
+audit_log_read('null')
+OK
+SELECT JSON_EXTRACT(audit_log_read('{"start":{"timestamp":"2000-01-01 00:00:00"}}'),'$[*].marker') AS returned_markers;
+returned_markers
+["archive1", "unrotated"]
+SELECT audit_log_read('null');
+audit_log_read('null')
+OK

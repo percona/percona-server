@@ -1,0 +1,147 @@
+# A rule load reads the audit tables in a child session on the thread of the
+# caller, which waits for the child. A session which holds a lock on one of
+# them must not start a load: the child could wait for this lock, or for a
+# request of another session which waits for it.
+--source include/have_component_audit_log.inc
+--source include/have_debug.inc
+--source ../inc/audit_tables_init.inc
+--source include/count_sessions.inc
+
+CALL mtr.add_suppression("Failed to load filtering rules");
+CALL mtr.add_suppression("the session holds a lock on the table which blocks the access");
+CALL mtr.add_suppression("Failed to set 'log_all' filtering rule for user 'root@localhost'");
+CALL mtr.add_suppression("Failed to check filtering rule name existence");
+
+--source ../inc/audit_comp_install.inc
+SELECT audit_log_filter_set_filter('log_all', '{"filter":{"log":true}}');
+SELECT audit_log_filter_set_filter('log_none', '{"filter":{"log":false}}');
+SELECT audit_log_filter_set_user('%', 'log_all');
+--let $log_all_id = `SELECT filter_id FROM mysql.audit_log_filter WHERE name = 'log_all'`
+--let $log_none_id = `SELECT filter_id FROM mysql.audit_log_filter WHERE name = 'log_none'`
+--let $refused = SELECT COUNT(*) FROM performance_schema.error_log WHERE DATA LIKE '%the session holds a lock on the table which blocks the access%'
+--let $refused_before = `$refused`
+
+--echo # A failed reload leaves the rules to a lazy load
+SET GLOBAL debug = '+d,audit_log_filter_fail_filters_flush';
+SELECT audit_log_filter_set_user('root@localhost', 'log_none');
+
+--echo # A session which connects now resolves its rule again on each event
+connect (locker, localhost, root,,);
+LOCK TABLES mysql.audit_log_filter WRITE;
+SET GLOBAL debug = '-d,audit_log_filter_fail_filters_flush';
+SET SESSION debug = '+d,audit_log_filter_retry_load_without_delay';
+
+--echo # Its events do not start the load while it holds the lock
+--replace_result $log_all_id LOG_ALL_ID
+SELECT audit_log_session_filter_id() AS filter_id_under_lock;
+--echo # A load which it requests fails
+SELECT audit_log_filter_flush();
+UNLOCK TABLES;
+
+--echo # Its next event loads the rules
+--replace_result $log_none_id LOG_NONE_ID
+SELECT audit_log_session_filter_id() AS filter_id_after_unlock;
+SET SESSION debug = '-d,audit_log_filter_retry_load_without_delay';
+--let $refused_after = `$refused`
+--let $assert_text = only the requested load was refused
+--let $assert_cond = $refused_after = $refused_before + 1
+--source include/assert.inc
+
+--echo # A request of another session waits for a lock of the session which
+--echo # is compatible with a read
+connection default;
+SET GLOBAL debug = '+d,audit_log_filter_fail_filters_flush';
+SELECT audit_log_filter_remove_user('root@localhost');
+connect (reader, localhost, root,,);
+START TRANSACTION;
+SELECT COUNT(*) FROM mysql.audit_log_filter;
+connect (writer, localhost, root,,);
+--let $writer_id = `SELECT CONNECTION_ID()`
+send LOCK TABLES mysql.audit_log_filter WRITE;
+connection default;
+--let $wait_condition = SELECT COUNT(*) = 1 FROM performance_schema.metadata_locks WHERE OBJECT_SCHEMA = 'mysql' AND OBJECT_NAME = 'audit_log_filter' AND LOCK_STATUS = 'PENDING'
+--source include/wait_condition.inc
+SET GLOBAL debug = '-d,audit_log_filter_fail_filters_flush';
+connection reader;
+SET SESSION debug = '+d,audit_log_filter_retry_load_without_delay';
+--echo # The events of the session do not start the load
+--replace_result $log_none_id LOG_NONE_ID
+SELECT audit_log_session_filter_id() AS filter_id_in_transaction;
+connection default;
+--replace_result $writer_id WRITER_ID
+eval KILL QUERY $writer_id;
+connection writer;
+--error ER_QUERY_INTERRUPTED
+reap;
+connection reader;
+COMMIT;
+--echo # Its next event loads the rules
+--replace_result $log_all_id LOG_ALL_ID
+SELECT audit_log_session_filter_id() AS filter_id_after_commit;
+SET SESSION debug = '-d,audit_log_filter_retry_load_without_delay';
+connection locker;
+disconnect reader;
+disconnect writer;
+
+--echo # A lock which blocks writes fails a UDF which changes the table
+LOCK TABLES mysql.audit_log_user READ;
+SELECT audit_log_filter_set_user('root@localhost', 'log_all');
+UNLOCK TABLES;
+SELECT audit_log_filter_set_user('root@localhost', 'log_all');
+
+--echo # A lock on the table of the assignments alone defers the load as well
+connection default;
+SET GLOBAL debug = '+d,audit_log_filter_fail_filters_flush';
+SELECT audit_log_filter_set_user('root@localhost', 'log_none');
+connect (user_locker, localhost, root,,);
+LOCK TABLES mysql.audit_log_user WRITE;
+SET GLOBAL debug = '-d,audit_log_filter_fail_filters_flush';
+SET SESSION debug = '+d,audit_log_filter_retry_load_without_delay';
+--let $refused_before = `$refused`
+--replace_result $log_all_id LOG_ALL_ID
+SELECT audit_log_session_filter_id() AS filter_id_under_user_lock;
+--echo # A load which it requests fails
+SELECT audit_log_filter_flush();
+--echo # So does a UDF which changes the locked table
+SELECT audit_log_filter_set_user('root@localhost', 'log_all');
+UNLOCK TABLES;
+--replace_result $log_none_id LOG_NONE_ID
+SELECT audit_log_session_filter_id() AS filter_id_after_user_unlock;
+--let $refused_after = `$refused`
+--let $assert_text = only the two requests were refused under the lock on the assignments
+--let $assert_cond = $refused_after = $refused_before + 2
+--source include/assert.inc
+
+SET SESSION debug = '-d,audit_log_filter_retry_load_without_delay';
+
+--echo # So does a transaction which has only read the assignments
+connection default;
+SET GLOBAL debug = '+d,audit_log_filter_fail_filters_flush';
+SELECT audit_log_filter_remove_user('root@localhost');
+connect (user_reader, localhost, root,,);
+START TRANSACTION;
+SELECT COUNT(*) FROM mysql.audit_log_user;
+SET GLOBAL debug = '-d,audit_log_filter_fail_filters_flush';
+SET SESSION debug = '+d,audit_log_filter_retry_load_without_delay';
+--replace_result $log_none_id LOG_NONE_ID
+SELECT audit_log_session_filter_id() AS filter_id_in_user_transaction;
+COMMIT;
+--replace_result $log_all_id LOG_ALL_ID
+SELECT audit_log_session_filter_id() AS filter_id_after_user_commit;
+SET SESSION debug = '-d,audit_log_filter_retry_load_without_delay';
+--let $refused_final = `$refused`
+--let $assert_text = no load was started in the transaction
+--let $assert_cond = $refused_final = $refused_after
+--source include/assert.inc
+
+connection default;
+disconnect locker;
+disconnect user_locker;
+disconnect user_reader;
+--source include/wait_until_count_sessions.inc
+SELECT audit_log_filter_remove_user('root@localhost');
+SELECT audit_log_filter_remove_user('%');
+SELECT audit_log_filter_remove_filter('log_all');
+SELECT audit_log_filter_remove_filter('log_none');
+--source ../inc/audit_comp_uninstall.inc
+--source ../inc/audit_tables_cleanup.inc

@@ -91,9 +91,9 @@ void prune_encryption_options(
  * @param options_id Keyring options ID
  * @return Options ID timestamp
  */
-std::string get_options_id_timestamp(const std::string &options_id) noexcept;
+std::string get_options_id_timestamp(const std::string &options_id);
 
-std::string get_options_id_for_file_name(const std::string &file_name) noexcept;
+std::string get_options_id_for_file_name(const std::string &file_name);
 
 }  // namespace audit_log_filter::audit_keyring
 

@@ -1,0 +1,89 @@
+--source include/have_component_audit_log.inc
+--source include/have_debug.inc
+--source ../inc/audit_tables_init.inc
+--source ../inc/audit_comp_install.inc
+--let $audit_dir = `SELECT @@global.datadir`
+--write_file $audit_dir/audit_filter_aux.log
+[{"timestamp":"2020-01-01 01:00:00","id":0,"marker":"different_stream"}]
+EOF
+--write_file $audit_dir/audit_filter.log
+[{"timestamp":"2020-01-01 00:00:00","id":8,"marker":"unrotated"}]
+EOF
+--write_file $audit_dir/audit_filter.20200101T000000.log
+[{"timestamp":"2020-01-01 02:58:00","id":4294967300,"marker":"archive1","map":{"id":7,"timestamp":"2019-01-01 01:01:01"}}]
+EOF
+--disable_query_log
+--disable_result_log
+SET SESSION DEBUG='+d,audit_log_filter_archive_read_failure';
+--error ER_UDF_ERROR
+SELECT audit_log_read('{"start":{"timestamp":"2000-01-01 00:00:00"}}');
+SET @later = audit_log_read('{"timestamp":"2020-01-01 00:00:00","id":8}');
+if (`SELECT NOT (JSON_UNQUOTE(JSON_EXTRACT(@later,'$[0].marker')) <=> 'unrotated')`) {
+  --die An earlier unavailable archive blocked the current bookmark
+}
+SELECT audit_log_read('null');
+--error ER_UDF_ERROR
+SELECT audit_log_read('{"timestamp":"2020-01-01 00:00:00","id":99}');
+SET SESSION DEBUG='-d,audit_log_filter_archive_read_failure';
+--enable_query_log
+--enable_result_log
+--disable_query_log
+--disable_result_log
+SET SESSION DEBUG='+d,audit_log_filter_fail_archive_payload_open';
+SET @cold = audit_log_read('{"timestamp":"2020-01-01 00:00:00","id":8}');
+if (`SELECT NOT (JSON_UNQUOTE(JSON_EXTRACT(@cold,'$[0].marker')) <=> 'unrotated')`) {
+  --die Cold exact lookup missed the current file
+}
+SELECT audit_log_read('null');
+SET SESSION DEBUG='-d,audit_log_filter_fail_archive_payload_open';
+--enable_query_log
+--enable_result_log
+SELECT JSON_EXTRACT(audit_log_read('{"start":{"timestamp":"2000-01-01 00:00:00"}}'),'$[*].marker') AS returned_markers;
+SELECT audit_log_read('null');
+--disable_query_log
+--disable_result_log
+SET @record = audit_log_read('{"timestamp":"2020-01-01 02:58:00","id":4294967300,"max_array_length":1}');
+if (`SELECT NOT (JSON_UNQUOTE(JSON_EXTRACT(@record,'$[0].marker')) <=> 'archive1')`) {
+  --die Could not read the event by its top-level bookmark
+}
+SELECT audit_log_read('null');
+--enable_query_log
+--enable_result_log
+--write_file $audit_dir/audit_filter.20200102T000000.log
+[{"timestamp":"2020-01-01 00:00:00","id":0,"marker":"archive2"}]
+EOF
+SELECT JSON_EXTRACT(audit_log_read('{"start":{"timestamp":"2000-01-01 00:00:00"}}'),'$[*].marker') AS returned_markers;
+SELECT audit_log_read('null');
+--remove_file $audit_dir/audit_filter.log
+--source ../inc/audit_comp_uninstall.inc
+--source ../inc/audit_comp_install.inc
+--disable_query_log
+--disable_result_log
+SELECT audit_log_read('{"start":{"timestamp":"2000-01-01 00:00:00"}}');
+SELECT audit_log_read('null');
+SET SESSION DEBUG='+d,audit_log_filter_fail_current_probe';
+SELECT audit_log_read('{"start":{"timestamp":"2000-01-01 00:00:00"}}');
+SELECT audit_log_read('null');
+SET SESSION DEBUG='-d,audit_log_filter_fail_current_probe';
+--enable_query_log
+--enable_result_log
+--source ../inc/audit_comp_uninstall.inc
+--write_file $audit_dir/audit_filter.20191201T000000.log
+[{"timestamp":"2019-12-01 00:00:00","id":1
+EOF
+--source ../inc/audit_comp_install.inc
+--disable_query_log
+--disable_result_log
+--error ER_UDF_ERROR
+SELECT audit_log_read('{"start":{"timestamp":"2000-01-01 00:00:00"}}');
+--remove_file $audit_dir/audit_filter.20191201T000000.log
+--write_file $audit_dir/audit_filter.20191201T000000.log
+[]
+EOF
+SELECT audit_log_read('{"start":{"timestamp":"2000-01-01 00:00:00"}}');
+SELECT audit_log_read('null');
+--enable_query_log
+--enable_result_log
+--source ../inc/audit_comp_uninstall.inc
+--remove_files_wildcard $audit_dir audit_filter*
+--source ../inc/audit_tables_cleanup.inc

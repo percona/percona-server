@@ -1,0 +1,57 @@
+#
+# PS-11934: the pruning removes only the rotated logs named after the
+# current audit_log_filter.file. A timestamp anywhere else in a file name
+# is not a rotation time.
+#
+SELECT @@global.audit_log_filter.file;
+@@global.audit_log_filter.file
+audit_filter.log
+# Logs of this audit_log_filter.file rotated long ago, a plain and a
+# compressed one
+# Encrypted logs of this audit_log_filter.file rotated long ago. The
+# second one is empty, as when it was rotated before anything was
+# written to it, and has no header of an encrypted log.
+# A file named like them, which has data and no header of an encrypted
+# log
+# Files that may be logs written under another audit_log_filter.file
+# (audit_filter.xml, audit_filter.enc, audit_filter.log.json) or copies of
+# rotated logs: the name does not tell, and they are not removed. The log
+# of audit_filter.enc was rotated in the same second as another one, its
+# sequence number looks like a key ID.
+# Files that are not rotated logs: the timestamp is not after the base name
+# or is not followed by an extension
+# An encrypted log that is not rotated, written under audit_filter: it has a
+# key ID and the header of an encrypted log
+# The same, but the file cannot be read to check for the header
+#
+# The pruning removes the four rotated logs of this audit_log_filter.file
+SET GLOBAL audit_log_filter.prune_seconds = 86400;
+audit_filter.20200101T000000.log.bak
+audit_filter.20200101T000000notes.txt
+audit_filter.20200101T000002.xml
+audit_filter.20200101T000003-1.enc
+audit_filter.20200101T000004.log.json
+audit_filter.20200101T000005-1.enc
+audit_filter.20200101T000006-1.enc
+audit_filter.20200101T000009.log.20200101T000000-1.enc
+audit_filter.log
+audit_filter.log.20200101T000000-1.enc.bak
+audit_filter.log.20200101T000000.bak
+SET GLOBAL audit_log_filter.prune_seconds = 0;
+#
+# With audit_log_filter.file=audit_filter.enc a log rotated in the same
+# second as another one is named as an encrypted log written under
+# audit_filter that is not rotated. Only the first one is removed, it has
+# no header of an encrypted log.
+# restart: --loose-audit_log_filter.file=audit_filter.enc
+SELECT @@global.audit_log_filter.file;
+@@global.audit_log_filter.file
+audit_filter.enc
+SET GLOBAL audit_log_filter.prune_seconds = 86400;
+audit_filter.20200101T000002-1.enc
+audit_filter.20200101T000003-1.enc
+audit_filter.enc
+#
+# Cleanup
+SET GLOBAL audit_log_filter.prune_seconds = 0;
+# restart:

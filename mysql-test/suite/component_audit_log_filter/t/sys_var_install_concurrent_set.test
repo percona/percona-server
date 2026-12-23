@@ -1,0 +1,71 @@
+--echo #
+--echo # PS-11934: what another session sets while INSTALL COMPONENT registers the
+--echo # variables takes effect after the persisted max_size and prune_seconds
+--echo #
+
+--source include/have_debug_sync.inc
+--source include/have_component_audit_log.inc
+--source ../inc/audit_tables_init.inc
+--source ../inc/audit_comp_install.inc
+
+--echo #
+--echo # Nothing persisted, prune_seconds set during the install: the logs are
+--echo # pruned once the component is installed
+--let $datadir = `SELECT @@global.datadir`
+--write_file $datadir/audit_filter.20200101T000000.log
+An old audit log
+EOF
+--source ../inc/audit_comp_uninstall.inc
+--let $concurrent_statement_1 = SET GLOBAL audit_log_filter.prune_seconds = 3600
+--source ../inc/audit_comp_install_concurrent_set.inc
+--error 1
+--file_exists $datadir/audit_filter.20200101T000000.log
+SET GLOBAL audit_log_filter.prune_seconds = 0;
+
+--echo #
+--echo # max_size persisted, prune_seconds set during the install
+SET PERSIST audit_log_filter.max_size = 1073741824;
+--source ../inc/audit_comp_uninstall.inc
+--let $concurrent_statement_1 = SET GLOBAL audit_log_filter.prune_seconds = 3600
+--source ../inc/audit_comp_install_concurrent_set.inc
+
+--echo #
+--echo # Both set during the install, the last one wins
+--source ../inc/audit_comp_uninstall.inc
+--let $concurrent_statement_1 = SET GLOBAL audit_log_filter.prune_seconds = 3600
+--let $concurrent_statement_2 = SET GLOBAL audit_log_filter.max_size = 2147483648
+--source ../inc/audit_comp_install_concurrent_set.inc
+
+--source ../inc/audit_comp_uninstall.inc
+--let $concurrent_statement_1 = SET GLOBAL audit_log_filter.max_size = 2147483648
+--let $concurrent_statement_2 = SET GLOBAL audit_log_filter.prune_seconds = 3600
+--source ../inc/audit_comp_install_concurrent_set.inc
+RESET PERSIST audit_log_filter.max_size;
+
+--echo #
+--echo # Both persisted, max_size set to 0 during the install
+SET PERSIST audit_log_filter.prune_seconds = 86400;
+SET PERSIST audit_log_filter.max_size = 1073741824;
+--source ../inc/audit_comp_uninstall.inc
+--let $concurrent_statement_1 = SET GLOBAL audit_log_filter.max_size = 0
+--source ../inc/audit_comp_install_concurrent_set.inc
+RESET PERSIST audit_log_filter.prune_seconds;
+RESET PERSIST audit_log_filter.max_size;
+
+--echo #
+--echo # prune_seconds persisted again during the install: the order of the
+--echo # values that the install applied counts
+SET PERSIST audit_log_filter.prune_seconds = 86400;
+SET PERSIST audit_log_filter.max_size = 67108864;
+--source ../inc/audit_comp_uninstall.inc
+--let $concurrent_statement_1 = SET PERSIST_ONLY audit_log_filter.prune_seconds = 172800
+--source ../inc/audit_comp_install_concurrent_set.inc
+RESET PERSIST audit_log_filter.prune_seconds;
+RESET PERSIST audit_log_filter.max_size;
+
+--echo #
+--echo # Cleanup
+SET GLOBAL audit_log_filter.max_size = 0;
+SET GLOBAL audit_log_filter.prune_seconds = 0;
+--source ../inc/audit_comp_uninstall.inc
+--source ../inc/audit_tables_cleanup.inc

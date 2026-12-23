@@ -1,0 +1,8 @@
+--source include/have_component_audit_log.inc
+--source include/have_perfschema.inc
+--source ../inc/audit_tables_init.inc
+--source ../inc/audit_comp_install.inc
+SELECT NAME FROM performance_schema.setup_instruments
+WHERE NAME LIKE 'memory/audit_filter/%' ORDER BY NAME;
+--source ../inc/audit_comp_uninstall.inc
+--source ../inc/audit_tables_cleanup.inc

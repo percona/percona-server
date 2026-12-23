@@ -1,0 +1,85 @@
+--source include/have_rocksdb.inc
+
+# PS-12354: a read through a partial index while a bulk load into the same
+# group is unfinished materializes the group from the primary key without the
+# load's pending rows. After the load finishes, the partial index lacks the
+# loaded rows of that group permanently.
+#
+# Default settings except rocksdb_bulk_load=1 (rocksdb_bulk_load_allow_sk is
+# OFF). Group i=1 has 6 committed rows (threshold 5, not yet materialized)
+# before the load.
+# ik2 is the full twin: a normal index on (i, k, l).
+# t1: another session reads the group through the partial index mid-load.
+# t2: the loading session itself reads it mid-load.
+# t3: like t1, no twin index; checked by a query without index hints.
+# Expected: ik1 (partial) returns the same rows as ik2 (full twin) and the
+# primary key, after the load and after a restart.
+
+--connect (con1, localhost, root,,)
+--connection default
+
+CREATE TABLE t1 (i INT, j INT, k INT, l INT, PRIMARY KEY (i, j),
+  KEY ik1 (i, k) COMMENT 'partial_group_keyparts=1;partial_group_threshold=5',
+  KEY ik2 (i, k, l)) ENGINE=ROCKSDB;
+CREATE TABLE t2 LIKE t1;
+CREATE TABLE t3 (i INT, j INT, k INT, l INT, PRIMARY KEY (i, j),
+  KEY ik1 (i, k) COMMENT 'partial_group_keyparts=1;partial_group_threshold=5')
+  ENGINE=ROCKSDB;
+
+--let $t= 1
+while ($t <= 3)
+{
+  eval INSERT INTO t$t VALUES (1,1,1,11),(1,2,2,12),(1,3,3,13),(1,4,4,14),
+    (1,5,5,15),(1,6,6,16);
+
+  SET rocksdb_bulk_load = 1;
+  eval INSERT INTO t$t WITH RECURSIVE r(n) AS
+    (SELECT 101 UNION ALL SELECT n + 1 FROM r WHERE n < 120)
+    SELECT 1, n, n, n + 100 FROM r;
+
+  # Read the group through the partial index while the load is unfinished.
+  # Its result is not part of the check (it does not include the pending rows
+  # in any case), and a fix may make it wait or fail.
+  if ($t != 2)
+  {
+    --connection con1
+  }
+  --disable_result_log
+  --error 0,ER_LOCK_WAIT_TIMEOUT,ER_LOCK_DEADLOCK
+  eval SELECT i, j, k FROM t$t FORCE INDEX(ik1) WHERE i = 1;
+  --enable_result_log
+  --connection default
+
+  SET rocksdb_bulk_load = 0;
+  inc $t;
+}
+
+--let $restarted= 0
+while ($restarted <= 1)
+{
+  --echo # restarted: $restarted
+  --let $t= 1
+  while ($t <= 2)
+  {
+    eval SELECT COUNT(*), GROUP_CONCAT(j, ':', l ORDER BY j) AS pk_rows
+      FROM t$t FORCE INDEX(PRIMARY) WHERE i = 1;
+    eval SELECT COUNT(*), GROUP_CONCAT(j, ':', l ORDER BY j) AS ik2_rows
+      FROM t$t FORCE INDEX(ik2) WHERE i = 1;
+    eval SELECT COUNT(*), GROUP_CONCAT(j, ':', l ORDER BY j) AS ik1_rows
+      FROM t$t FORCE INDEX(ik1) WHERE i = 1;
+    inc $t;
+  }
+  SELECT COUNT(*), GROUP_CONCAT(j, ':', l ORDER BY j) AS pk_rows
+    FROM t3 FORCE INDEX(PRIMARY) WHERE i = 1;
+  # No index hints: the optimizer uses ik1 here.
+  SELECT j, k, l FROM t3 WHERE i = 1 ORDER BY k;
+
+  if (!$restarted)
+  {
+    --disconnect con1
+    --source include/restart_mysqld.inc
+  }
+  inc $restarted;
+}
+
+DROP TABLE t1, t2, t3;

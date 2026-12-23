@@ -764,6 +764,7 @@ static bool rocksdb_compact_lzero_now_var = false;
 static bool rocksdb_cancel_manual_compactions_var = false;
 static bool rocksdb_enable_ttl = true;
 static bool rocksdb_enable_ttl_read_filtering = true;
+static bool rocksdb_ttl_skip_missing_pk = true;
 static int rocksdb_debug_ttl_rec_ts = 0;
 static int rocksdb_debug_ttl_snapshot_ts = 0;
 static int rocksdb_debug_ttl_read_filter_ts = 0;
@@ -2328,6 +2329,15 @@ static MYSQL_SYSVAR_BOOL(
     "transactions as they are dropped during compaction. Use with caution.",
     nullptr, nullptr, true);
 
+static MYSQL_SYSVAR_BOOL(
+    ttl_skip_missing_pk, rocksdb_ttl_skip_missing_pk, PLUGIN_VAR_RQCMDARG,
+    "For tables with TTL, a secondary index read skips an index entry whose "
+    "primary key record is missing, instead of ending the read there. "
+    "Compaction drops expired records from each index independently, so the "
+    "primary key record of an expired row can be dropped before its secondary "
+    "index entries.",
+    nullptr, nullptr, true);
+
 static MYSQL_SYSVAR_INT(
     debug_ttl_rec_ts, rocksdb_debug_ttl_rec_ts, PLUGIN_VAR_RQCMDARG,
     "For debugging purposes only.  Overrides the TTL of records to "
@@ -2902,6 +2912,7 @@ static struct SYS_VAR *rocksdb_system_variables[] = {
     MYSQL_SYSVAR(cancel_manual_compactions),
     MYSQL_SYSVAR(enable_ttl),
     MYSQL_SYSVAR(enable_ttl_read_filtering),
+    MYSQL_SYSVAR(ttl_skip_missing_pk),
     MYSQL_SYSVAR(debug_ttl_rec_ts),
     MYSQL_SYSVAR(debug_ttl_snapshot_ts),
     MYSQL_SYSVAR(debug_ttl_read_filter_ts),
@@ -12373,6 +12384,11 @@ int ha_rocksdb::index_next_with_direction_intern(uchar *const buf,
         // SKIP LOCKED
         continue;
       }
+
+      if (should_skip_missing_ttl_pk(rc, skip_row)) {
+        global_stats.rows_skipped_missing_pk.inc();
+        continue;
+      }
     }
 
     if (!should_skip_invalidated_record(rc)) {
@@ -17384,6 +17400,8 @@ static void myrocks_update_status() {
 
   export_stats.covered_secondary_key_lookups =
       global_stats.covered_secondary_key_lookups;
+
+  export_stats.rows_skipped_missing_pk = global_stats.rows_skipped_missing_pk;
 }
 
 static void myrocks_update_memory_status() {
@@ -17442,6 +17460,8 @@ static SHOW_VAR myrocks_status_variables[] = {
     DEF_STATUS_VAR_FUNC("covered_secondary_key_lookups",
                         &export_stats.covered_secondary_key_lookups,
                         SHOW_LONGLONG),
+    DEF_STATUS_VAR_FUNC("rows_skipped_missing_pk",
+                        &export_stats.rows_skipped_missing_pk, SHOW_LONGLONG),
 
     {NullS, NullS, SHOW_LONG, SHOW_SCOPE_GLOBAL}};
 
@@ -18272,6 +18292,25 @@ bool ha_rocksdb::should_skip_invalidated_record(const int rc) const {
     return true;
   }
   return false;
+}
+
+/*
+  Compaction drops expired TTL records from each index independently, so the
+  primary key record of an expired row can be gone while its secondary index
+  entry is still present. A secondary index scan skips such an entry instead
+  of ending at it.
+
+  secondary_index_read() returns HA_ERR_KEY_NOT_FOUND when the primary key
+  record is missing, when SKIP LOCKED found the row locked (skip_row is set),
+  and when a locking read at READ COMMITTED found the row changed
+  (should_skip_invalidated_record() already skips it). Only the first case
+  reaches here.
+*/
+bool ha_rocksdb::should_skip_missing_ttl_pk(const int rc,
+                                            const bool skip_row) const {
+  return rc == HA_ERR_KEY_NOT_FOUND && !skip_row &&
+         !should_skip_invalidated_record(rc) && rocksdb_ttl_skip_missing_pk &&
+         m_pk_descr->has_ttl();
 }
 
 bool ha_rocksdb::should_skip_locked_record(const int rc) const {

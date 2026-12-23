@@ -1,0 +1,319 @@
+CREATE TABLE t1 (
+id INT UNSIGNED NOT NULL,
+ts BIGINT UNSIGNED NOT NULL,
+b INT UNSIGNED NOT NULL,
+data VARCHAR(16) NOT NULL,
+PRIMARY KEY (id) COMMENT 'cfname=cf_pk',
+KEY kb (b) COMMENT 'cfname=cf_sk'
+) ENGINE=ROCKSDB COMMENT='ttl_duration=3600;ttl_col=ts;';
+# b=3 (id 3) is expired in the middle of b=1..5;
+# b=10 has expired id 11 before live ids 12, 13;
+# b=20 has live id 21 before expired id 22;
+# b=30 has only expired ids 31, 32.
+INSERT INTO t1 VALUES
+(1, UNIX_TIMESTAMP(), 1, 'live'),
+(2, UNIX_TIMESTAMP(), 2, 'live'),
+(3, UNIX_TIMESTAMP() - 7200, 3, 'expired'),
+(4, UNIX_TIMESTAMP(), 4, 'live'),
+(5, UNIX_TIMESTAMP(), 5, 'live'),
+(11, UNIX_TIMESTAMP() - 7200, 10, 'expired'),
+(12, UNIX_TIMESTAMP(), 10, 'live'),
+(13, UNIX_TIMESTAMP(), 10, 'live'),
+(21, UNIX_TIMESTAMP(), 20, 'live'),
+(22, UNIX_TIMESTAMP() - 7200, 20, 'expired'),
+(31, UNIX_TIMESTAMP() - 7200, 30, 'expired'),
+(32, UNIX_TIMESTAMP() - 7200, 30, 'expired');
+set global rocksdb_force_flush_memtable_now = 1;
+set global rocksdb_compact_cf = 'cf_pk';
+# Primary key records of expired rows are gone, secondary entries remain
+SELECT id FROM t1 FORCE INDEX (PRIMARY) ORDER BY id;
+id
+1
+2
+4
+5
+12
+13
+21
+SELECT b, id FROM t1 FORCE INDEX (kb) ORDER BY b, id;
+b	id
+1	1
+2	2
+3	3
+4	4
+5	5
+10	11
+10	12
+10	13
+20	21
+20	22
+30	31
+30	32
+SET SESSION transaction_isolation = 'READ-COMMITTED';
+SELECT @@session.transaction_isolation;
+@@session.transaction_isolation
+READ-COMMITTED
+# Range scan with a missing primary key record in the middle
+select variable_value into @c from performance_schema.global_status where variable_name = 'rocksdb_rows_skipped_missing_pk';
+SELECT id, b, data FROM t1 FORCE INDEX (kb) WHERE b BETWEEN 1 AND 5 ORDER BY b;
+id	b	data
+1	1	live
+2	2	live
+4	4	live
+5	5	live
+select variable_value - @c AS rows_skipped_missing_pk from performance_schema.global_status where variable_name = 'rocksdb_rows_skipped_missing_pk';
+rows_skipped_missing_pk
+1
+# Descending range scan
+SELECT id, b, data FROM t1 FORCE INDEX (kb) WHERE b BETWEEN 1 AND 5 ORDER BY b DESC;
+id	b	data
+5	5	live
+4	4	live
+2	2	live
+1	1	live
+# Prefix equality, missing record first
+SELECT id, b, data FROM t1 FORCE INDEX (kb) WHERE b = 10 ORDER BY id;
+id	b	data
+12	10	live
+13	10	live
+# Prefix equality, missing record last
+SELECT id, b, data FROM t1 FORCE INDEX (kb) WHERE b = 20 ORDER BY id;
+id	b	data
+21	20	live
+# Prefix equality, every record missing
+SELECT id, b, data FROM t1 FORCE INDEX (kb) WHERE b = 30 ORDER BY id;
+id	b	data
+# Range starting at a missing record
+SELECT id, b, data FROM t1 FORCE INDEX (kb) WHERE b >= 3 ORDER BY b, id;
+id	b	data
+4	4	live
+5	5	live
+12	10	live
+13	10	live
+21	20	live
+# Full index scans in both directions
+SELECT id, b, data FROM t1 FORCE INDEX (kb) ORDER BY b, id;
+id	b	data
+1	1	live
+2	2	live
+4	4	live
+5	5	live
+12	10	live
+13	10	live
+21	20	live
+SELECT id, b, data FROM t1 FORCE INDEX (kb) ORDER BY b DESC, id DESC;
+id	b	data
+21	20	live
+13	10	live
+12	10	live
+5	5	live
+4	4	live
+2	2	live
+1	1	live
+# Index condition pushdown
+SELECT id, b, data FROM t1 FORCE INDEX (kb) WHERE b BETWEEN 1 AND 30 AND b % 10 = 0 ORDER BY b, id;
+id	b	data
+12	10	live
+13	10	live
+21	20	live
+# Full key point lookup
+SELECT id, b, data FROM t1 FORCE INDEX (kb) WHERE b = 3 AND id = 3;
+id	b	data
+SELECT id, b, data FROM t1 FORCE INDEX (kb) WHERE b = 10 AND id = 12;
+id	b	data
+12	10	live
+# Locking reads. READ COMMITTED already skipped these entries and
+# does not count them.
+select variable_value into @c from performance_schema.global_status where variable_name = 'rocksdb_rows_skipped_missing_pk';
+SELECT id, b, data FROM t1 FORCE INDEX (kb) WHERE b BETWEEN 1 AND 30 ORDER BY b, id FOR UPDATE;
+id	b	data
+1	1	live
+2	2	live
+4	4	live
+5	5	live
+12	10	live
+13	10	live
+21	20	live
+SELECT id, b, data FROM t1 FORCE INDEX (kb) WHERE b = 10 ORDER BY id FOR SHARE;
+id	b	data
+12	10	live
+13	10	live
+select variable_value - @c AS rows_skipped_missing_pk from performance_schema.global_status where variable_name = 'rocksdb_rows_skipped_missing_pk';
+rows_skipped_missing_pk
+0
+# Aggregate that reads the row
+SELECT COUNT(data) FROM t1 FORCE INDEX (kb) WHERE b BETWEEN 1 AND 30;
+COUNT(data)
+7
+SET SESSION transaction_isolation = 'REPEATABLE-READ';
+SELECT @@session.transaction_isolation;
+@@session.transaction_isolation
+REPEATABLE-READ
+# Range scan with a missing primary key record in the middle
+select variable_value into @c from performance_schema.global_status where variable_name = 'rocksdb_rows_skipped_missing_pk';
+SELECT id, b, data FROM t1 FORCE INDEX (kb) WHERE b BETWEEN 1 AND 5 ORDER BY b;
+id	b	data
+1	1	live
+2	2	live
+4	4	live
+5	5	live
+select variable_value - @c AS rows_skipped_missing_pk from performance_schema.global_status where variable_name = 'rocksdb_rows_skipped_missing_pk';
+rows_skipped_missing_pk
+1
+# Descending range scan
+SELECT id, b, data FROM t1 FORCE INDEX (kb) WHERE b BETWEEN 1 AND 5 ORDER BY b DESC;
+id	b	data
+5	5	live
+4	4	live
+2	2	live
+1	1	live
+# Prefix equality, missing record first
+SELECT id, b, data FROM t1 FORCE INDEX (kb) WHERE b = 10 ORDER BY id;
+id	b	data
+12	10	live
+13	10	live
+# Prefix equality, missing record last
+SELECT id, b, data FROM t1 FORCE INDEX (kb) WHERE b = 20 ORDER BY id;
+id	b	data
+21	20	live
+# Prefix equality, every record missing
+SELECT id, b, data FROM t1 FORCE INDEX (kb) WHERE b = 30 ORDER BY id;
+id	b	data
+# Range starting at a missing record
+SELECT id, b, data FROM t1 FORCE INDEX (kb) WHERE b >= 3 ORDER BY b, id;
+id	b	data
+4	4	live
+5	5	live
+12	10	live
+13	10	live
+21	20	live
+# Full index scans in both directions
+SELECT id, b, data FROM t1 FORCE INDEX (kb) ORDER BY b, id;
+id	b	data
+1	1	live
+2	2	live
+4	4	live
+5	5	live
+12	10	live
+13	10	live
+21	20	live
+SELECT id, b, data FROM t1 FORCE INDEX (kb) ORDER BY b DESC, id DESC;
+id	b	data
+21	20	live
+13	10	live
+12	10	live
+5	5	live
+4	4	live
+2	2	live
+1	1	live
+# Index condition pushdown
+SELECT id, b, data FROM t1 FORCE INDEX (kb) WHERE b BETWEEN 1 AND 30 AND b % 10 = 0 ORDER BY b, id;
+id	b	data
+12	10	live
+13	10	live
+21	20	live
+# Full key point lookup
+SELECT id, b, data FROM t1 FORCE INDEX (kb) WHERE b = 3 AND id = 3;
+id	b	data
+SELECT id, b, data FROM t1 FORCE INDEX (kb) WHERE b = 10 AND id = 12;
+id	b	data
+12	10	live
+# Locking reads. READ COMMITTED already skipped these entries and
+# does not count them.
+select variable_value into @c from performance_schema.global_status where variable_name = 'rocksdb_rows_skipped_missing_pk';
+SELECT id, b, data FROM t1 FORCE INDEX (kb) WHERE b BETWEEN 1 AND 30 ORDER BY b, id FOR UPDATE;
+id	b	data
+1	1	live
+2	2	live
+4	4	live
+5	5	live
+12	10	live
+13	10	live
+21	20	live
+SELECT id, b, data FROM t1 FORCE INDEX (kb) WHERE b = 10 ORDER BY id FOR SHARE;
+id	b	data
+12	10	live
+13	10	live
+select variable_value - @c AS rows_skipped_missing_pk from performance_schema.global_status where variable_name = 'rocksdb_rows_skipped_missing_pk';
+rows_skipped_missing_pk
+6
+# Aggregate that reads the row
+SELECT COUNT(data) FROM t1 FORCE INDEX (kb) WHERE b BETWEEN 1 AND 30;
+COUNT(data)
+7
+# SKIP LOCKED: the locked row is skipped as before and not counted
+BEGIN;
+SELECT id FROM t1 WHERE id = 12 FOR UPDATE;
+id
+12
+SET SESSION transaction_isolation = 'READ-COMMITTED';
+select variable_value into @c from performance_schema.global_status where variable_name = 'rocksdb_rows_skipped_missing_pk';
+SELECT id, b, data FROM t1 FORCE INDEX (kb) WHERE b = 10 ORDER BY id FOR UPDATE SKIP LOCKED;
+id	b	data
+13	10	live
+select variable_value - @c AS rows_skipped_missing_pk from performance_schema.global_status where variable_name = 'rocksdb_rows_skipped_missing_pk';
+rows_skipped_missing_pk
+0
+ROLLBACK;
+# Covering read does not fetch the primary key record (unchanged)
+SELECT b, id FROM t1 FORCE INDEX (kb) WHERE b BETWEEN 1 AND 5 ORDER BY b;
+b	id
+1	1
+2	2
+3	3
+4	4
+5	5
+# UPDATE and DELETE through the secondary index
+SET SESSION transaction_isolation = 'REPEATABLE-READ';
+UPDATE t1 FORCE INDEX (kb) SET data = 'updated' WHERE b BETWEEN 1 AND 30;
+SELECT ROW_COUNT();
+ROW_COUNT()
+7
+SET SESSION transaction_isolation = 'READ-COMMITTED';
+DELETE /*+ INDEX(t1 kb) */ FROM t1 WHERE b = 10;
+SELECT ROW_COUNT();
+ROW_COUNT()
+2
+SELECT id, b, data FROM t1 FORCE INDEX (PRIMARY) ORDER BY id;
+id	b	data
+1	1	updated
+2	2	updated
+4	4	updated
+5	5	updated
+21	20	updated
+# rocksdb_ttl_skip_missing_pk=OFF: the read ends at the missing record
+set @orig_skip_missing_pk = @@global.rocksdb_ttl_skip_missing_pk;
+set global rocksdb_ttl_skip_missing_pk = OFF;
+select variable_value into @c from performance_schema.global_status where variable_name = 'rocksdb_rows_skipped_missing_pk';
+SELECT id, b, data FROM t1 FORCE INDEX (kb) WHERE b BETWEEN 1 AND 5 ORDER BY b;
+id	b	data
+1	1	updated
+2	2	updated
+SELECT id, b, data FROM t1 FORCE INDEX (kb) WHERE b = 30 ORDER BY id;
+id	b	data
+SELECT id, b, data FROM t1 FORCE INDEX (kb) WHERE b BETWEEN 1 AND 30 ORDER BY b, id FOR UPDATE;
+id	b	data
+1	1	updated
+2	2	updated
+4	4	updated
+5	5	updated
+21	20	updated
+select variable_value - @c AS rows_skipped_missing_pk from performance_schema.global_status where variable_name = 'rocksdb_rows_skipped_missing_pk';
+rows_skipped_missing_pk
+0
+set global rocksdb_ttl_skip_missing_pk = @orig_skip_missing_pk;
+# TTL read filtering on: expired entries are hidden before the lookup
+set global rocksdb_enable_ttl_read_filtering = ON;
+select variable_value into @c from performance_schema.global_status where variable_name = 'rocksdb_rows_skipped_missing_pk';
+SELECT id, b, data FROM t1 FORCE INDEX (kb) WHERE b BETWEEN 1 AND 30 ORDER BY b, id;
+id	b	data
+1	1	updated
+2	2	updated
+4	4	updated
+5	5	updated
+21	20	updated
+select variable_value - @c AS rows_skipped_missing_pk from performance_schema.global_status where variable_name = 'rocksdb_rows_skipped_missing_pk';
+rows_skipped_missing_pk
+0
+set global rocksdb_enable_ttl_read_filtering = OFF;
+DROP TABLE t1;

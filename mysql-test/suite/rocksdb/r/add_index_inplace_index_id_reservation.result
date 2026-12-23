@@ -1,0 +1,147 @@
+CREATE TABLE t1 (id INT PRIMARY KEY, x INT, y INT) ENGINE=ROCKSDB;
+INSERT INTO t1 WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM s WHERE n < 100)
+SELECT n, n % 7, n FROM s;
+CREATE TABLE t3 (id INT PRIMARY KEY, x INT) ENGINE=ROCKSDB;
+INSERT INTO t3 VALUES (1, 1), (2, 2), (3, 3);
+#
+# CREATE TABLE waits for an ADD INDEX with a lower index id.
+#
+SET DEBUG_SYNC = 'rocksdb_create_key_def_after_index_id_allocated SIGNAL allocated WAIT_FOR go';
+ALTER TABLE t1 ADD INDEX kx (x), ALGORITHM=INPLACE;
+SET DEBUG_SYNC = 'now WAIT_FOR allocated';
+CREATE TABLE t2 (id INT PRIMARY KEY) ENGINE=ROCKSDB;
+# t2 is not written while the ALTER holds its reservation.
+SELECT COUNT(*) FROM information_schema.rocksdb_ddl WHERE table_schema = 'test' AND table_name = 't2';
+COUNT(*)
+0
+SET DEBUG_SYNC = 'now SIGNAL go';
+SELECT COUNT(*) FROM information_schema.rocksdb_ddl WHERE table_schema = 'test' AND table_name = 't2';
+COUNT(*)
+1
+DROP TABLE t2;
+#
+# A waiting CREATE TABLE can be killed.
+#
+SET DEBUG_SYNC = 'rocksdb_create_key_def_after_index_id_allocated SIGNAL allocated WAIT_FOR go';
+ALTER TABLE t1 ADD INDEX ky (y), ALGORITHM=INPLACE;
+SET DEBUG_SYNC = 'now WAIT_FOR allocated';
+CREATE TABLE t2 (id INT PRIMARY KEY) ENGINE=ROCKSDB;
+KILL QUERY OTHER_ID;
+ERROR 70100: Query execution was interrupted
+SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'test' AND table_name = 't2';
+COUNT(*)
+0
+SET DEBUG_SYNC = 'now SIGNAL go';
+#
+# An ADD INDEX with a higher index id ingests after the lower one.
+#
+SET DEBUG_SYNC = 'rocksdb_create_key_def_after_index_id_allocated SIGNAL allocated WAIT_FOR go';
+ALTER TABLE t1 ADD INDEX kxy (x, y), ALGORITHM=INPLACE;
+SET DEBUG_SYNC = 'now WAIT_FOR allocated';
+ALTER TABLE t3 ADD INDEX kx (x), ALGORITHM=INPLACE;
+# The ADD INDEX on t3 has not finished while the ALTER on t1 is held.
+SELECT COUNT(*) FROM information_schema.rocksdb_ddl WHERE table_schema = 'test' AND table_name = 't3' AND index_name = 'kx';
+COUNT(*)
+0
+SET DEBUG_SYNC = 'now SIGNAL go';
+SELECT COUNT(*) FROM information_schema.rocksdb_ddl WHERE table_schema = 'test' AND table_name = 't3' AND index_name = 'kx';
+COUNT(*)
+1
+#
+# No reservation is left after an ALTER that builds several indexes.
+#
+ALTER TABLE t1 ADD INDEX k1 (y, x), ADD INDEX k2 (id, x), ALGORITHM=INPLACE;
+CREATE TABLE reservation_check (id INT PRIMARY KEY) ENGINE=ROCKSDB;
+DROP TABLE reservation_check;
+#
+# ... on an empty table.
+#
+CREATE TABLE t4 (id INT PRIMARY KEY, x INT) ENGINE=ROCKSDB;
+ALTER TABLE t4 ADD INDEX kx (x), ALGORITHM=INPLACE;
+CREATE TABLE reservation_check (id INT PRIMARY KEY) ENGINE=ROCKSDB;
+DROP TABLE reservation_check;
+#
+# ... on a partitioned table.
+#
+CREATE TABLE t5 (id INT PRIMARY KEY, x INT) ENGINE=ROCKSDB PARTITION BY HASH (id) PARTITIONS 3;
+INSERT INTO t5 VALUES (1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (6, 6);
+ALTER TABLE t5 ADD INDEX kx (x), ALGORITHM=INPLACE;
+CREATE TABLE reservation_check (id INT PRIMARY KEY) ENGINE=ROCKSDB;
+DROP TABLE reservation_check;
+#
+# ... after a duplicate key, with another index in the same ALTER.
+#
+ALTER TABLE t1 ADD UNIQUE INDEX ux (x), ADD INDEX k3 (y, id), ALGORITHM=INPLACE;
+ERROR 23000: Duplicate entry '0' for key '#sql-TMP.ux'
+CREATE TABLE reservation_check (id INT PRIMARY KEY) ENGINE=ROCKSDB;
+DROP TABLE reservation_check;
+#
+# ... after a failed ingest of the first of several indexes.
+#
+SET SESSION debug = '+d,rocksdb_bulk_load_ingest_fail';
+ALTER TABLE t1 ADD INDEX k3 (y, id), ADD INDEX k4 (x, id), ADD INDEX k5 (id, y), ALGORITHM=INPLACE;
+ERROR HY000: Rows inserted during bulk load must not overlap existing rows
+SET SESSION debug = '-d,rocksdb_bulk_load_ingest_fail';
+CREATE TABLE reservation_check (id INT PRIMARY KEY) ENGINE=ROCKSDB;
+DROP TABLE reservation_check;
+#
+# ... after a failed ingest of the first partition.
+#
+SET SESSION debug = '+d,rocksdb_bulk_load_ingest_fail';
+ALTER TABLE t5 ADD INDEX kx2 (x, id), ALGORITHM=INPLACE;
+ERROR HY000: Rows inserted during bulk load must not overlap existing rows
+SET SESSION debug = '-d,rocksdb_bulk_load_ingest_fail';
+CREATE TABLE reservation_check (id INT PRIMARY KEY) ENGINE=ROCKSDB;
+DROP TABLE reservation_check;
+#
+# ... after an error when all indexes are built.
+#
+SET SESSION debug = '+d,myrocks_simulate_index_create_rollback';
+ALTER TABLE t1 ADD INDEX k3 (y, id), ADD INDEX k4 (x, id), ALGORITHM=INPLACE;
+ERROR HY000: Intentional failure in inplace alter occurred.
+SET SESSION debug = '-d,myrocks_simulate_index_create_rollback';
+CREATE TABLE reservation_check (id INT PRIMARY KEY) ENGINE=ROCKSDB;
+DROP TABLE reservation_check;
+#
+# ... after KILL QUERY while the ALTER waits for a lower reserved id.
+#
+SET DEBUG_SYNC = 'rocksdb_create_key_def_after_index_id_allocated SIGNAL allocated WAIT_FOR go';
+ALTER TABLE t1 ADD INDEX k3 (y, id), ALGORITHM=INPLACE;
+SET DEBUG_SYNC = 'now WAIT_FOR allocated';
+SET DEBUG_SYNC = 'rocksdb_before_wait_for_reserved_index_ids SIGNAL waiting';
+ALTER TABLE t3 ADD INDEX kx2 (x, id), ADD INDEX kx3 (id, x), ALGORITHM=INPLACE;
+SET DEBUG_SYNC = 'now WAIT_FOR waiting';
+KILL QUERY OTHER_ID;
+ERROR HY000: MyRocks failed populating secondary key during alter.
+SET DEBUG_SYNC = 'now SIGNAL go';
+CREATE TABLE reservation_check (id INT PRIMARY KEY) ENGINE=ROCKSDB;
+DROP TABLE reservation_check;
+SELECT COUNT(*) FROM t1 FORCE INDEX (kx);
+COUNT(*)
+100
+SELECT COUNT(*) FROM t1 FORCE INDEX (ky);
+COUNT(*)
+100
+SELECT COUNT(*) FROM t1 FORCE INDEX (kxy);
+COUNT(*)
+100
+SELECT COUNT(*) FROM t1 FORCE INDEX (k1);
+COUNT(*)
+100
+SELECT COUNT(*) FROM t1 FORCE INDEX (k2);
+COUNT(*)
+100
+SELECT COUNT(*) FROM t3 FORCE INDEX (kx);
+COUNT(*)
+3
+SELECT COUNT(*) FROM t5 FORCE INDEX (kx);
+COUNT(*)
+6
+CHECK TABLE t1, t3, t4, t5;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+test.t3	check	status	OK
+test.t4	check	status	OK
+test.t5	check	status	OK
+SET DEBUG_SYNC = 'RESET';
+DROP TABLE t1, t3, t4, t5;

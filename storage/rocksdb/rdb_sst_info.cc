@@ -510,12 +510,22 @@ void Rdb_sst_info::report_error_msg(const rocksdb::Status &s,
                     "during bulk load operation",
                     MYF(0));
   } else if (s.IsInvalidArgument() &&
-             strcmp(s.getState(), "Global seqno is required, but disabled") ==
-                 0) {
+             strcmp(s.getState(), k_global_seqno_required) == 0) {
     my_printf_error(ER_OVERLAPPING_KEYS,
                     "Rows inserted during bulk load "
                     "must not overlap existing rows",
                     MYF(0));
+  } else if (s.IsBusy() && s.getState() != nullptr &&
+             strcmp(s.getState(), k_ingest_blocked) == 0) {
+    my_printf_error(ER_UNKNOWN_ERROR,
+                    "Bulk load failed: no existing row overlaps the loaded "
+                    "rows, but a concurrent compaction or ingest, an SST file "
+                    "that spans their key range, or deleted rows not yet "
+                    "compacted kept blocking the ingest",
+                    MYF(0));
+  } else if (s.IsAborted() && s.getState() != nullptr &&
+             strcmp(s.getState(), k_ingest_interrupted) == 0) {
+    my_error(ER_QUERY_INTERRUPTED, MYF(0));
   } else {
     my_printf_error(ER_UNKNOWN_ERROR, "[%s] bulk load error: %s", MYF(0),
                     sst_file_name, s.ToString().c_str());

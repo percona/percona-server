@@ -1184,12 +1184,11 @@ static trx_rseg_t *get_next_redo_rseg_from_undo_spaces() {
 
   static std::atomic<ulint> rseg_counter{0};
   trx_rseg_t *rseg = nullptr;
-  ulint current = rseg_counter;
-
+  /* Consume a global position even for an inactive undo space. Reusing the
+  next position locally would favor its successor (Bug #32173457).
+  The next caller must not reissue the position used by a retry. */
   while (rseg == nullptr) {
-    /* Increment the static redo_rseg_slot so the next call from any thread
-    starts with the next rseg. */
-    rseg_counter.fetch_add(1);
+    const auto current = rseg_counter.fetch_add(1);
 
     /* Traverse the rsegs like this: (space, rseg_id)
     (0,0), (1,0), ... (n,0), (0,1), (1,1), ... (n,1), ... */
@@ -1197,8 +1196,6 @@ static trx_rseg_t *get_next_redo_rseg_from_undo_spaces() {
         current % (target_rollback_segments * target_undo_tablespaces);
     ulint spaces_slot = window % target_undo_tablespaces;
     ulint rseg_slot = window / target_undo_tablespaces;
-
-    current++;
 
     undo_space = undo::spaces->at(spaces_slot);
 

@@ -1,0 +1,23 @@
+--source include/have_hypergraph.inc
+
+--echo #
+--echo # SQL-2026 standard compliance
+--echo #
+
+--echo #
+--echo # PS-12421: The metric of DISTANCE() and VECTOR_DISTANCE() can be written
+--echo #           as a bare keyword, VECTOR_DISTANCE(a, b, COSINE).
+--echo #
+
+CREATE TABLE t (id INT PRIMARY KEY, v VECTOR(4) NOT NULL);
+INSERT INTO t VALUES (1, STRING_TO_VECTOR('[1,0,0,0]')),
+                     (2, STRING_TO_VECTOR('[0,1,0,0]')),
+                     (3, STRING_TO_VECTOR('[1,2,3,5]'));
+
+SELECT id FROM t
+  QUALIFY ROW_NUMBER() OVER
+    (ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,2,3,4]'), cosine)) = 1;
+
+DROP TABLE t;
+
+--source include/disable_hypergraph.inc

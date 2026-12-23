@@ -156,6 +156,7 @@
 #include "template_utils.h"  // pointer_cast
 #include "thr_mutex.h"
 #include "vector-common/vector_constants.h"  // get_dimensions
+#include "vector-common/vector_distance.h"  // vector_distance_euclidean_squared, vector_distance_cosine, vector_distance_dot
 
 using std::max;
 using std::min;
@@ -4502,6 +4503,134 @@ longlong Item_func_vector_dim::val_int() {
     return error_int(); /* purecov: inspected */
   }
   return (longlong)dimensions;
+}
+
+bool Item_func_vector_distance::do_itemize(Parse_context *pc, Item **res) {
+  if (skip_itemize(res)) return false;
+  if (Item_real_func::do_itemize(pc, res)) return true;
+  // Unsafe for statement-based replication: results depend on the SIMD tier
+  // dispatched at runtime (AVX-512/AVX2/SSE4.2/NEON/scalar), which can differ
+  // between source and replica hardware and yield slightly different
+  // floating-point results.
+  pc->thd->lex->set_stmt_unsafe(LEX::BINLOG_STMT_UNSAFE_SYSTEM_FUNCTION);
+
+  /* Register with the query block so the optimizer can consider the
+  vector index for the canonical ANN shape (ORDER BY ... LIMIT). WHERE
+  placement is registered too, but only the ORDER BY shape activates
+  the index - an approximate index inside a filter would silently drop
+  qualifying rows. */
+  const auto select = pc->select;
+  if (select->parsing_place == CTX_WHERE ||
+      select->parsing_place == CTX_ORDER_BY) {
+    select->add_vector_func_to_list(this);
+  }
+
+  return false;
+}
+
+void Item_func_vector_distance::print(const THD *thd, String *str,
+                                      enum_query_type query_type) const {
+  // Print the metric in upper case, as a string literal, so that views and
+  // SHOW CREATE output can be read by servers that do not accept the keyword.
+  str->append(func_name());
+  str->append('(');
+  print_args(thd, str, 0, query_type);
+  str->append(",'");
+  for (const char c : vector_constants::metric_name(m_metric))
+    str->append(my_toupper(&my_charset_latin1, c));
+  str->append("')");
+}
+
+bool Item_func_vector_distance::resolve_type(THD *thd) {
+  if (param_type_is_default(thd, 0, 2, MYSQL_TYPE_VECTOR)) return true;
+  if (m_metric == vector_constants::Metric::kHamming) {
+    my_error(ER_NOT_SUPPORTED_YET, MYF(0), "the specified distance metric");
+    return true;
+  }
+
+  // VECTOR_NORM isn't implemented yet:
+  if (arg_count == 1) {
+    my_error(ER_NOT_SUPPORTED_YET, MYF(0), "VECTOR_NORM");
+    return true;
+  }
+
+  for (uint i = 0; i < 2; ++i) {
+    if (!(args[i]->data_type() == MYSQL_TYPE_VECTOR ||
+          args[i]->data_type() == MYSQL_TYPE_NULL ||
+          (is_string_type(args[i]->data_type()) &&
+           args[i]->collation.collation == &my_charset_bin))) {
+      my_error(ER_WRONG_ARGUMENTS, MYF(0), func_name());
+      return true;
+    }
+  }
+
+  // Cosine can return NULL for zero-length vectors at runtime. Mark nullable
+  // unconditionally so that derived columns and metadata (SHOW CREATE TABLE)
+  // reflect the true nullability of the function regardless of whether the
+  // input arguments are themselves nullable.
+  set_nullable(true);
+
+  return false;
+}
+
+double Item_func_vector_distance::val_real() {
+  assert(fixed);
+  null_value = false;
+
+  String *res1 = args[0]->val_str(&m_operand_buffers[0]);
+  if (res1 == nullptr || res1->ptr() == nullptr) {
+    return error_real();
+  }
+
+  String *res2 = args[1]->val_str(&m_operand_buffers[1]);
+  if (res2 == nullptr || res2->ptr() == nullptr) {
+    return error_real();
+  }
+
+  const uint32 dims1 = get_dimensions(res1->length(), Field_vector::precision);
+  if (dims1 == UINT32_MAX) {
+    my_error(ER_TO_VECTOR_CONVERSION, MYF(0), res1->length(), res1->ptr());
+    return error_real();
+  }
+  const uint32 dims2 = get_dimensions(res2->length(), Field_vector::precision);
+  if (dims2 == UINT32_MAX) {
+    my_error(ER_TO_VECTOR_CONVERSION, MYF(0), res2->length(), res2->ptr());
+    return error_real();
+  }
+  if (dims1 != dims2) {
+    my_error(ER_DIMENSION_UNSUPPORTED, MYF(0), func_name(), dims1, dims2);
+    return error_real();
+  }
+  if (dims1 > Field_vector::max_dimensions) {
+    my_error(ER_WRONG_ARGUMENTS, MYF(0), func_name());
+    return error_real();
+  }
+
+  const char *ptr1 = res1->ptr(), *ptr2 = res2->ptr();
+
+  switch (m_metric) {
+    case Metric::kEuclidean:
+      return check_float_overflow(
+          std::sqrt(vector_distance_euclidean_squared(ptr1, ptr2, dims1)));
+    case Metric::kEuclideanSquared:
+      return check_float_overflow(
+          vector_distance_euclidean_squared(ptr1, ptr2, dims1));
+    case Metric::kCosine: {
+      const double distance = vector_distance_cosine(ptr1, ptr2, dims1);
+      if (std::isinf(distance)) {
+        null_value = true;  // The kernel's sentinel for an undefined zero norm.
+        return 0.0;
+      }
+      return check_float_overflow(distance);
+    }
+    case Metric::kDotProduct:
+      return check_float_overflow(-vector_distance_dot(ptr1, ptr2, dims1));
+    case Metric::kManhattan:
+      return check_float_overflow(vector_distance_manhattan(ptr1, ptr2, dims1));
+    default:
+      assert(false);
+      return 0.0;
+  }
 }
 
 longlong Item_func_char_length::val_int() {

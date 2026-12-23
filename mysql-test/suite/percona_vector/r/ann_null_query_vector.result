@@ -19,7 +19,7 @@ EXPLAIN SELECT id FROM t ORDER BY DISTANCE(v, NULL, 'EUCLIDEAN') LIMIT 2;
 id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
 1	SIMPLE	t	NULL	ALL	NULL	NULL	NULL	NULL	#	#	Using filesort
 Warnings:
-Note	1003	/* select#1 */ select `test`.`t`.`id` AS `id` from `test`.`t` order by distance(`test`.`t`.`v`,NULL,'EUCLIDEAN') limit 2
+Note	1003	/* select#1 */ select `test`.`t`.`id` AS `id` from `test`.`t` order by vector_distance(`test`.`t`.`v`,NULL,'EUCLIDEAN') limit 2
 SELECT COUNT(*) FROM
 (SELECT id FROM t ORDER BY DISTANCE(v, NULL, 'EUCLIDEAN') LIMIT 2) d;
 COUNT(*)

@@ -87,7 +87,7 @@ ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,0]'), 'COSINE') LIMIT 3;
 id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
 1	SIMPLE	t1	NULL	vector_ann	vk	vk	0	const	#	#	NULL
 Warnings:
-Note	1003	/* select#1 */ select `test`.`t1`.`id` AS `id` from `test`.`t1` order by distance(`test`.`t1`.`v`,to_vector('[1,0]'),'COSINE') limit 3
+Note	1003	/* select#1 */ select `test`.`t1`.`id` AS `id` from `test`.`t1` order by vector_distance(`test`.`t1`.`v`,to_vector('[1,0]'),'COSINE') limit 3
 SELECT id FROM t1
 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,0]'), 'COSINE') LIMIT 3;
 id
@@ -100,7 +100,7 @@ ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,0]'), 'COSINE') LIMIT 3;
 id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
 1	SIMPLE	t1	NULL	ALL	NULL	NULL	NULL	NULL	#	#	Using filesort
 Warnings:
-Note	1003	/* select#1 */ select `test`.`t1`.`id` AS `id` from `test`.`t1` IGNORE INDEX (`vk`) order by distance(`test`.`t1`.`v`,to_vector('[1,0]'),'COSINE') limit 3
+Note	1003	/* select#1 */ select `test`.`t1`.`id` AS `id` from `test`.`t1` IGNORE INDEX (`vk`) order by vector_distance(`test`.`t1`.`v`,to_vector('[1,0]'),'COSINE') limit 3
 SELECT id FROM t1 IGNORE INDEX (vk)
 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,0]'), 'COSINE') LIMIT 3;
 id
@@ -122,13 +122,13 @@ ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,0]'), 'EUCLIDEAN') LIMIT 3;
 id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
 1	SIMPLE	t1	NULL	ALL	NULL	NULL	NULL	NULL	#	#	Using filesort
 Warnings:
-Note	1003	/* select#1 */ select `test`.`t1`.`id` AS `id` from `test`.`t1` order by distance(`test`.`t1`.`v`,to_vector('[1,0]'),'EUCLIDEAN') limit 3
+Note	1003	/* select#1 */ select `test`.`t1`.`id` AS `id` from `test`.`t1` order by vector_distance(`test`.`t1`.`v`,to_vector('[1,0]'),'EUCLIDEAN') limit 3
 EXPLAIN SELECT id FROM t1
 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,0]'), 'EUCLIDEAN_SQUARED') LIMIT 3;
 id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
 1	SIMPLE	t1	NULL	ALL	NULL	NULL	NULL	NULL	#	#	Using filesort
 Warnings:
-Note	1003	/* select#1 */ select `test`.`t1`.`id` AS `id` from `test`.`t1` order by distance(`test`.`t1`.`v`,to_vector('[1,0]'),'EUCLIDEAN_SQUARED') limit 3
+Note	1003	/* select#1 */ select `test`.`t1`.`id` AS `id` from `test`.`t1` order by vector_distance(`test`.`t1`.`v`,to_vector('[1,0]'),'EUCLIDEAN_SQUARED') limit 3
 DROP TABLE t1;
 #
 # The reverse mismatch: an L2 (default euclidean) index must not
@@ -147,13 +147,13 @@ ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,0]'), 'COSINE') LIMIT 1;
 id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
 1	SIMPLE	t1	NULL	ALL	NULL	NULL	NULL	NULL	#	#	Using filesort
 Warnings:
-Note	1003	/* select#1 */ select `test`.`t1`.`id` AS `id` from `test`.`t1` order by distance(`test`.`t1`.`v`,to_vector('[1,0]'),'COSINE') limit 1
+Note	1003	/* select#1 */ select `test`.`t1`.`id` AS `id` from `test`.`t1` order by vector_distance(`test`.`t1`.`v`,to_vector('[1,0]'),'COSINE') limit 1
 EXPLAIN SELECT id FROM t1
 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,0]'), 'EUCLIDEAN') LIMIT 1;
 id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
 1	SIMPLE	t1	NULL	vector_ann	vk	vk	0	const	#	#	NULL
 Warnings:
-Note	1003	/* select#1 */ select `test`.`t1`.`id` AS `id` from `test`.`t1` order by distance(`test`.`t1`.`v`,to_vector('[1,0]'),'EUCLIDEAN') limit 1
+Note	1003	/* select#1 */ select `test`.`t1`.`id` AS `id` from `test`.`t1` order by vector_distance(`test`.`t1`.`v`,to_vector('[1,0]'),'EUCLIDEAN') limit 1
 DROP TABLE t1;
 #
 # Zero vectors are undefined under cosine: INSERT, UPDATE and
@@ -255,7 +255,7 @@ ORDER BY DISTANCE(v, NULL, 'COSINE') LIMIT 3;
 id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
 1	SIMPLE	t1	NULL	ALL	NULL	NULL	NULL	NULL	#	#	Using filesort
 Warnings:
-Note	1003	/* select#1 */ select `test`.`t1`.`id` AS `id` from `test`.`t1` order by distance(`test`.`t1`.`v`,NULL,'COSINE') limit 3
+Note	1003	/* select#1 */ select `test`.`t1`.`id` AS `id` from `test`.`t1` order by vector_distance(`test`.`t1`.`v`,NULL,'COSINE') limit 3
 SELECT COUNT(*) FROM
 (SELECT id FROM t1 ORDER BY DISTANCE(v, NULL, 'COSINE') LIMIT 3) d;
 COUNT(*)
@@ -284,7 +284,7 @@ ORDER BY DISTANCE(v, STRING_TO_VECTOR('[0,0,0,0]'), 'COSINE') LIMIT 3;
 id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
 1	SIMPLE	t1	NULL	vector_ann	vk	vk	0	const	#	#	NULL
 Warnings:
-Note	1003	/* select#1 */ select `test`.`t1`.`id` AS `id` from `test`.`t1` order by distance(`test`.`t1`.`v`,to_vector('[0,0,0,0]'),'COSINE') limit 3
+Note	1003	/* select#1 */ select `test`.`t1`.`id` AS `id` from `test`.`t1` order by vector_distance(`test`.`t1`.`v`,to_vector('[0,0,0,0]'),'COSINE') limit 3
 SELECT COUNT(*) FROM
 (SELECT id FROM t1
 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[0,0,0,0]'), 'COSINE') LIMIT 3) d;
@@ -360,13 +360,13 @@ ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,0]'), 'COSINE') LIMIT 3;
 id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
 1	SIMPLE	t1	NULL	vector_ann	vk	vk	0	const	#	#	NULL
 Warnings:
-Note	1003	/* select#1 */ select `test`.`t1`.`id` AS `id` from `test`.`t1` order by distance(`test`.`t1`.`v`,to_vector('[1,0]'),'COSINE') limit 3
+Note	1003	/* select#1 */ select `test`.`t1`.`id` AS `id` from `test`.`t1` order by vector_distance(`test`.`t1`.`v`,to_vector('[1,0]'),'COSINE') limit 3
 EXPLAIN SELECT id FROM t1
 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,0]'), 'EUCLIDEAN') LIMIT 3;
 id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
 1	SIMPLE	t1	NULL	ALL	NULL	NULL	NULL	NULL	#	#	Using filesort
 Warnings:
-Note	1003	/* select#1 */ select `test`.`t1`.`id` AS `id` from `test`.`t1` order by distance(`test`.`t1`.`v`,to_vector('[1,0]'),'EUCLIDEAN') limit 3
+Note	1003	/* select#1 */ select `test`.`t1`.`id` AS `id` from `test`.`t1` order by vector_distance(`test`.`t1`.`v`,to_vector('[1,0]'),'EUCLIDEAN') limit 3
 # The graph, loaded back from the aux table, ranks by cosine: [10,1]
 # is far from [1,0] in L2 but close in angle. The exact path agrees.
 SELECT id FROM t1
@@ -387,13 +387,13 @@ ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,0]'), 'EUCLIDEAN') LIMIT 3;
 id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
 1	SIMPLE	t2	NULL	vector_ann	vk	vk	0	const	#	#	NULL
 Warnings:
-Note	1003	/* select#1 */ select `test`.`t2`.`id` AS `id` from `test`.`t2` order by distance(`test`.`t2`.`v`,to_vector('[1,0]'),'EUCLIDEAN') limit 3
+Note	1003	/* select#1 */ select `test`.`t2`.`id` AS `id` from `test`.`t2` order by vector_distance(`test`.`t2`.`v`,to_vector('[1,0]'),'EUCLIDEAN') limit 3
 EXPLAIN SELECT id FROM t2
 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,0]'), 'COSINE') LIMIT 3;
 id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
 1	SIMPLE	t2	NULL	ALL	NULL	NULL	NULL	NULL	#	#	Using filesort
 Warnings:
-Note	1003	/* select#1 */ select `test`.`t2`.`id` AS `id` from `test`.`t2` order by distance(`test`.`t2`.`v`,to_vector('[1,0]'),'COSINE') limit 3
+Note	1003	/* select#1 */ select `test`.`t2`.`id` AS `id` from `test`.`t2` order by vector_distance(`test`.`t2`.`v`,to_vector('[1,0]'),'COSINE') limit 3
 SELECT id FROM t2
 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,0]'), 'EUCLIDEAN') LIMIT 3;
 id

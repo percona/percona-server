@@ -31,7 +31,7 @@ EXPLAIN SELECT id, g, s FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[33.4,0,0
 id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
 1	SIMPLE	t1	NULL	vector_ann	vk	vk	0	const	#	#	NULL
 Warnings:
-Note	1003	/* select#1 */ select `test`.`t1`.`id` AS `id`,`test`.`t1`.`g` AS `g`,`test`.`t1`.`s` AS `s` from `test`.`t1` order by distance(`test`.`t1`.`v`,to_vector('[33.4,0,0,0]'),'EUCLIDEAN') limit 3
+Note	1003	/* select#1 */ select `test`.`t1`.`id` AS `id`,`test`.`t1`.`g` AS `g`,`test`.`t1`.`s` AS `s` from `test`.`t1` order by vector_distance(`test`.`t1`.`v`,to_vector('[33.4,0,0,0]'),'EUCLIDEAN') limit 3
 SELECT id, g, s FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[33.4,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
 id	g	s
 33	66	99
@@ -47,7 +47,7 @@ EXPLAIN SELECT id, g, s FROM t1 WHERE g > 66 ORDER BY DISTANCE(v, STRING_TO_VECT
 id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
 1	SIMPLE	t1	NULL	vector_ann	vk	vk	0	const	#	#	Using where
 Warnings:
-Note	1003	/* select#1 */ select `test`.`t1`.`id` AS `id`,`test`.`t1`.`g` AS `g`,`test`.`t1`.`s` AS `s` from `test`.`t1` where (`test`.`t1`.`g` > 66) order by distance(`test`.`t1`.`v`,to_vector('[33.4,0,0,0]'),'EUCLIDEAN') limit 3
+Note	1003	/* select#1 */ select `test`.`t1`.`id` AS `id`,`test`.`t1`.`g` AS `g`,`test`.`t1`.`s` AS `s` from `test`.`t1` where (`test`.`t1`.`g` > 66) order by vector_distance(`test`.`t1`.`v`,to_vector('[33.4,0,0,0]'),'EUCLIDEAN') limit 3
 SELECT id, g, s FROM t1 WHERE g > 66 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[33.4,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
 id	g	s
 34	68	102
@@ -97,7 +97,7 @@ EXPLAIN SELECT id, g FROM t1 WHERE g > 66 ORDER BY DISTANCE(v, STRING_TO_VECTOR(
 id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
 1	SIMPLE	t1	NULL	vector_ann	vk,kg	vk	0	const	#	#	Using where
 Warnings:
-Note	1003	/* select#1 */ select `test`.`t1`.`id` AS `id`,`test`.`t1`.`g` AS `g` from `test`.`t1` where (`test`.`t1`.`g` > 66) order by distance(`test`.`t1`.`v`,to_vector('[33.4,0,0,0]'),'EUCLIDEAN') limit 3
+Note	1003	/* select#1 */ select `test`.`t1`.`id` AS `id`,`test`.`t1`.`g` AS `g` from `test`.`t1` where (`test`.`t1`.`g` > 66) order by vector_distance(`test`.`t1`.`v`,to_vector('[33.4,0,0,0]'),'EUCLIDEAN') limit 3
 SELECT id, g FROM t1 WHERE g > 66 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[33.4,0,0,0]'), 'EUCLIDEAN') LIMIT 3;
 id	g
 34	68
@@ -112,7 +112,7 @@ EXPLAIN SELECT id, g FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[33.4,0,0,0]
 id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
 1	SIMPLE	t1	NULL	vector_ann	vk	vk	0	const	#	#	NULL
 Warnings:
-Note	1003	/* select#1 */ select `test`.`t1`.`id` AS `id`,`test`.`t1`.`g` AS `g` from `test`.`t1` order by distance(`test`.`t1`.`v`,to_vector('[33.4,0,0,0]'),'EUCLIDEAN') limit 3
+Note	1003	/* select#1 */ select `test`.`t1`.`id` AS `id`,`test`.`t1`.`g` AS `g` from `test`.`t1` order by vector_distance(`test`.`t1`.`v`,to_vector('[33.4,0,0,0]'),'EUCLIDEAN') limit 3
 BEGIN;
 SELECT id, g FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[33.4,0,0,0]'), 'EUCLIDEAN') LIMIT 3 FOR UPDATE;
 id	g
@@ -184,7 +184,7 @@ id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered
 1	UPDATE	t2	NULL	eq_ref	PRIMARY	PRIMARY	8	d.id	#	#	NULL
 2	DERIVED	t1	NULL	vector_ann	vk	vk	0	const	#	#	NULL
 Warnings:
-Note	1003	update `test`.`t2` join (/* select#2 */ select `test`.`t1`.`id` AS `id`,`test`.`t1`.`g` AS `g` from `test`.`t1` order by distance(`test`.`t1`.`v`,to_vector('[33.4,0,0,0]'),'EUCLIDEAN') limit 3) `d` set `test`.`t2`.`b` = `d`.`g` where (`test`.`t2`.`id` = `d`.`id`)
+Note	1003	update `test`.`t2` join (/* select#2 */ select `test`.`t1`.`id` AS `id`,`test`.`t1`.`g` AS `g` from `test`.`t1` order by vector_distance(`test`.`t1`.`v`,to_vector('[33.4,0,0,0]'),'EUCLIDEAN') limit 3) `d` set `test`.`t2`.`b` = `d`.`g` where (`test`.`t2`.`id` = `d`.`id`)
 UPDATE t2 JOIN (SELECT id, g FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[33.4,0,0,0]'), 'EUCLIDEAN') LIMIT 3) d USING (id) SET t2.b = d.g;
 EXPLAIN UPDATE t1 JOIN (SELECT id FROM t1 WHERE g > 0 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[20.4,0,0,0]'), 'EUCLIDEAN') LIMIT 2) d USING (id) SET t1.a = t1.a + 100;
 id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
@@ -192,7 +192,7 @@ id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered
 1	UPDATE	t1	NULL	eq_ref	PRIMARY	PRIMARY	8	d.id	#	#	NULL
 2	DERIVED	t1	NULL	vector_ann	vk,kg	vk	0	const	#	#	Using where
 Warnings:
-Note	1003	update `test`.`t1` join (/* select#2 */ select `test`.`t1`.`id` AS `id` from `test`.`t1` where (`test`.`t1`.`g` > 0) order by distance(`test`.`t1`.`v`,to_vector('[20.4,0,0,0]'),'EUCLIDEAN') limit 2) `d` set `test`.`t1`.`a` = (`test`.`t1`.`a` + 100) where (`test`.`t1`.`id` = `d`.`id`)
+Note	1003	update `test`.`t1` join (/* select#2 */ select `test`.`t1`.`id` AS `id` from `test`.`t1` where (`test`.`t1`.`g` > 0) order by vector_distance(`test`.`t1`.`v`,to_vector('[20.4,0,0,0]'),'EUCLIDEAN') limit 2) `d` set `test`.`t1`.`a` = (`test`.`t1`.`a` + 100) where (`test`.`t1`.`id` = `d`.`id`)
 UPDATE t1 JOIN (SELECT id FROM t1 WHERE g > 0 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[20.4,0,0,0]'), 'EUCLIDEAN') LIMIT 2) d USING (id) SET t1.a = t1.a + 100;
 EXPLAIN UPDATE /*+ JOIN_ORDER(t2, t1) */ t1, t2 SET t1.a = t1.a + 7, t2.b = t1.g WHERE t1.id = t2.id AND t1.id IN (SELECT id FROM (SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[5.4,0,0,0]'), 'EUCLIDEAN') LIMIT 2) x);
 id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
@@ -202,14 +202,14 @@ id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered
 2	MATERIALIZED	<derived3>	NULL	ALL	NULL	NULL	NULL	NULL	#	#	NULL
 3	DERIVED	t1	NULL	vector_ann	vk	vk	0	const	#	#	NULL
 Warnings:
-Note	1003	update /*+ JOIN_ORDER(@`select#1` `t2`,`t1`) */ `test`.`t1` join `test`.`t2` semi join ((/* select#3 */ select `test`.`t1`.`id` AS `id` from `test`.`t1` order by distance(`test`.`t1`.`v`,to_vector('[5.4,0,0,0]'),'EUCLIDEAN') limit 2) `x`) set `test`.`t1`.`a` = (`test`.`t1`.`a` + 7),`test`.`t2`.`b` = `test`.`t1`.`g` where ((`test`.`t2`.`id` = `<subquery2>`.`id`) and (`test`.`t1`.`id` = `<subquery2>`.`id`))
+Note	1003	update /*+ JOIN_ORDER(@`select#1` `t2`,`t1`) */ `test`.`t1` join `test`.`t2` semi join ((/* select#3 */ select `test`.`t1`.`id` AS `id` from `test`.`t1` order by vector_distance(`test`.`t1`.`v`,to_vector('[5.4,0,0,0]'),'EUCLIDEAN') limit 2) `x`) set `test`.`t1`.`a` = (`test`.`t1`.`a` + 7),`test`.`t2`.`b` = `test`.`t1`.`g` where ((`test`.`t2`.`id` = `<subquery2>`.`id`) and (`test`.`t1`.`id` = `<subquery2>`.`id`))
 UPDATE /*+ JOIN_ORDER(t2, t1) */ t1, t2 SET t1.a = t1.a + 7, t2.b = t1.g WHERE t1.id = t2.id AND t1.id IN (SELECT id FROM (SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[5.4,0,0,0]'), 'EUCLIDEAN') LIMIT 2) x);
 EXPLAIN UPDATE t2 SET b = (SELECT g FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[25.4,0,0,0]'), 'EUCLIDEAN') LIMIT 1) WHERE id = 1;
 id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
 1	UPDATE	t2	NULL	range	PRIMARY	PRIMARY	8	const	#	#	Using where
 2	SUBQUERY	t1	NULL	vector_ann	vk	vk	0	const	#	#	NULL
 Warnings:
-Note	1003	update `test`.`t2` set `test`.`t2`.`b` = (/* select#2 */ select `test`.`t1`.`g` from `test`.`t1` order by distance(`test`.`t1`.`v`,to_vector('[25.4,0,0,0]'),'EUCLIDEAN') limit 1) where (`test`.`t2`.`id` = 1)
+Note	1003	update `test`.`t2` set `test`.`t2`.`b` = (/* select#2 */ select `test`.`t1`.`g` from `test`.`t1` order by vector_distance(`test`.`t1`.`v`,to_vector('[25.4,0,0,0]'),'EUCLIDEAN') limit 1) where (`test`.`t2`.`id` = 1)
 UPDATE t2 SET b = (SELECT g FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[25.4,0,0,0]'), 'EUCLIDEAN') LIMIT 1) WHERE id = 1;
 EXPLAIN DELETE t1 FROM t1 JOIN (SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[40.4,0,0,0]'), 'EUCLIDEAN') LIMIT 2) d USING (id);
 id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
@@ -217,7 +217,7 @@ id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered
 1	DELETE	t1	NULL	eq_ref	PRIMARY	PRIMARY	8	d.id	#	#	NULL
 2	DERIVED	t1	NULL	vector_ann	vk	vk	0	const	#	#	NULL
 Warnings:
-Note	1003	delete `test`.`t1` from `test`.`t1` join (/* select#2 */ select `test`.`t1`.`id` AS `id` from `test`.`t1` order by distance(`test`.`t1`.`v`,to_vector('[40.4,0,0,0]'),'EUCLIDEAN') limit 2) `d` where (`test`.`t1`.`id` = `d`.`id`)
+Note	1003	delete `test`.`t1` from `test`.`t1` join (/* select#2 */ select `test`.`t1`.`id` AS `id` from `test`.`t1` order by vector_distance(`test`.`t1`.`v`,to_vector('[40.4,0,0,0]'),'EUCLIDEAN') limit 2) `d` where (`test`.`t1`.`id` = `d`.`id`)
 DELETE t1 FROM t1 JOIN (SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[40.4,0,0,0]'), 'EUCLIDEAN') LIMIT 2) d USING (id);
 EXPLAIN DELETE t2 FROM t2 JOIN (SELECT id, g FROM t1 WHERE g > 90 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[45.4,0,0,0]'), 'EUCLIDEAN') LIMIT 2) d USING (id);
 id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
@@ -225,7 +225,7 @@ id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered
 1	DELETE	t2	NULL	eq_ref	PRIMARY	PRIMARY	8	d.id	#	#	NULL
 2	DERIVED	t1	NULL	vector_ann	vk,kg	vk	0	const	#	#	Using where
 Warnings:
-Note	1003	delete `test`.`t2` from `test`.`t2` join (/* select#2 */ select `test`.`t1`.`id` AS `id`,`test`.`t1`.`g` AS `g` from `test`.`t1` where (`test`.`t1`.`g` > 90) order by distance(`test`.`t1`.`v`,to_vector('[45.4,0,0,0]'),'EUCLIDEAN') limit 2) `d` where (`test`.`t2`.`id` = `d`.`id`)
+Note	1003	delete `test`.`t2` from `test`.`t2` join (/* select#2 */ select `test`.`t1`.`id` AS `id`,`test`.`t1`.`g` AS `g` from `test`.`t1` where (`test`.`t1`.`g` > 90) order by vector_distance(`test`.`t1`.`v`,to_vector('[45.4,0,0,0]'),'EUCLIDEAN') limit 2) `d` where (`test`.`t2`.`id` = `d`.`id`)
 DELETE t2 FROM t2 JOIN (SELECT id, g FROM t1 WHERE g > 90 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[45.4,0,0,0]'), 'EUCLIDEAN') LIMIT 2) d USING (id);
 SELECT id, a, g FROM t1 WHERE a > 0 ORDER BY id;
 id	a	g

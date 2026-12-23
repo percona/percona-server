@@ -1634,6 +1634,8 @@ rocksdb_bloom_filter_full_true_positive	#
 rocksdb_bloom_filter_prefix_checked	#
 rocksdb_bloom_filter_prefix_useful	#
 rocksdb_bloom_filter_useful	#
+rocksdb_bulk_load_ingest_retried	#
+rocksdb_bulk_load_ingest_retry_exhausted	#
 rocksdb_bytes_read	#
 rocksdb_bytes_written	#
 rocksdb_compact_read_bytes	#
@@ -1757,6 +1759,8 @@ rocksdb_bloom_filter_full_true_positive
 rocksdb_bloom_filter_prefix_checked
 rocksdb_bloom_filter_prefix_useful
 rocksdb_bloom_filter_useful
+rocksdb_bulk_load_ingest_retried
+rocksdb_bulk_load_ingest_retry_exhausted
 rocksdb_bytes_read
 rocksdb_bytes_written
 rocksdb_compact_read_bytes
@@ -1882,6 +1886,8 @@ rocksdb_bloom_filter_full_true_positive
 rocksdb_bloom_filter_prefix_checked
 rocksdb_bloom_filter_prefix_useful
 rocksdb_bloom_filter_useful
+rocksdb_bulk_load_ingest_retried
+rocksdb_bulk_load_ingest_retry_exhausted
 rocksdb_bytes_read
 rocksdb_bytes_written
 rocksdb_compact_read_bytes

@@ -1,0 +1,130 @@
+CREATE TABLE t1 (pk INT, a INT, PRIMARY KEY (pk), KEY ka (a)) ENGINE=ROCKSDB;
+#
+# (a) A refusal that goes away: the load succeeds after the retry.
+#
+SET SESSION rocksdb_bulk_load_use_sst_partitioner = 0;
+SET SESSION debug = '+d,rocksdb_bulk_load_ingest_refuse_3';
+SET SESSION rocksdb_bulk_load_allow_sk = 1;
+SET SESSION rocksdb_bulk_load = 1;
+INSERT INTO t1 VALUES (1, 1), (2, 2), (3, 3);
+SET SESSION rocksdb_bulk_load = 0;
+SET SESSION debug = '-d,rocksdb_bulk_load_ingest_refuse_3';
+SELECT COUNT(*), SUM(pk) FROM t1 FORCE INDEX (PRIMARY);
+COUNT(*)	SUM(pk)
+3	6
+SELECT COUNT(*), SUM(a) FROM t1 FORCE INDEX (ka);
+COUNT(*)	SUM(a)
+3	6
+retried: 1
+TRUNCATE TABLE t1;
+SET SESSION rocksdb_bulk_load_use_sst_partitioner = 1;
+SET SESSION debug = '+d,rocksdb_bulk_load_ingest_refuse_3';
+SET SESSION rocksdb_bulk_load_allow_sk = 1;
+SET SESSION rocksdb_bulk_load = 1;
+INSERT INTO t1 VALUES (1, 1), (2, 2), (3, 3);
+SET SESSION rocksdb_bulk_load = 0;
+SET SESSION debug = '-d,rocksdb_bulk_load_ingest_refuse_3';
+SELECT COUNT(*), SUM(pk) FROM t1 FORCE INDEX (PRIMARY);
+COUNT(*)	SUM(pk)
+3	6
+SELECT COUNT(*), SUM(a) FROM t1 FORCE INDEX (ka);
+COUNT(*)	SUM(a)
+3	6
+retried: 1
+TRUNCATE TABLE t1;
+SET SESSION rocksdb_bulk_load_use_sst_partitioner = DEFAULT;
+#
+# (b) A refusal that lasts beyond the backoff: the load fails, and the
+#     error says that no existing row overlaps the loaded rows.
+#
+SET SESSION debug = '+d,rocksdb_bulk_load_ingest_refuse_always';
+SET SESSION rocksdb_bulk_load = 1;
+INSERT INTO t1 VALUES (1, 1), (2, 2), (3, 3);
+SET SESSION rocksdb_bulk_load = 0;
+ERROR HY000: Bulk load failed: no existing row overlaps the loaded rows, but a concurrent compaction or ingest, an SST file that spans their key range, or deleted rows not yet compacted kept blocking the ingest
+SET SESSION debug = '-d,rocksdb_bulk_load_ingest_refuse_always';
+SELECT COUNT(*) FROM t1;
+COUNT(*)
+0
+exhausted: 1
+#
+# (c) A real overlap with flushed rows fails at once, without a retry.
+#
+INSERT INTO t1 VALUES (1, 1), (10, 10);
+SET GLOBAL rocksdb_force_flush_memtable_now = 1;
+SET SESSION rocksdb_bulk_load = 1;
+INSERT INTO t1 VALUES (2, 2), (22, 22);
+SET SESSION rocksdb_bulk_load = 0;
+ERROR HY000: Rows inserted during bulk load must not overlap existing rows
+SELECT pk FROM t1 ORDER BY pk;
+pk
+1
+10
+# A real overlap with unflushed rows fails at once too.
+INSERT INTO t1 VALUES (30, 30);
+SET SESSION rocksdb_bulk_load = 1;
+INSERT INTO t1 VALUES (25, 25), (35, 35);
+SET SESSION rocksdb_bulk_load = 0;
+ERROR HY000: Rows inserted during bulk load must not overlap existing rows
+SELECT pk FROM t1 ORDER BY pk;
+pk
+1
+10
+30
+retried: 0
+exhausted: 0
+TRUNCATE TABLE t1;
+#
+# (d) "External file requires flush": the memtables are flushed and the
+#     ingest is retried.
+#
+SET SESSION debug = '+d,rocksdb_bulk_load_ingest_need_flush';
+SET DEBUG_SYNC = 'rocksdb.bulk_load_after_flush SIGNAL flushed';
+SET SESSION rocksdb_bulk_load = 1;
+INSERT INTO t1 VALUES (1, 1), (2, 2), (3, 3);
+SET SESSION rocksdb_bulk_load = 0;
+SET SESSION debug = '-d,rocksdb_bulk_load_ingest_need_flush';
+SET DEBUG_SYNC = 'now WAIT_FOR flushed';
+SET DEBUG_SYNC = 'RESET';
+SELECT COUNT(*), SUM(pk) FROM t1;
+COUNT(*)	SUM(pk)
+3	6
+retried: 1
+TRUNCATE TABLE t1;
+#
+# (e) KILL QUERY during the backoff interrupts the load, and nothing is
+#     ingested.
+#
+SET SESSION rocksdb_bulk_load_allow_sk = 1;
+SET SESSION debug = '+d,rocksdb_bulk_load_ingest_refuse_always';
+SET DEBUG_SYNC = 'rocksdb.bulk_load_before_ingest_backoff SIGNAL in_backoff WAIT_FOR never';
+SET SESSION rocksdb_bulk_load = 1;
+INSERT INTO t1 VALUES (1, 1), (2, 2), (3, 3);
+SET SESSION rocksdb_bulk_load = 0;
+SET DEBUG_SYNC = 'now WAIT_FOR in_backoff';
+KILL QUERY CON1_ID;
+ERROR 70100: Query execution was interrupted
+SET SESSION debug = '-d,rocksdb_bulk_load_ingest_refuse_always';
+SET DEBUG_SYNC = 'RESET';
+SELECT COUNT(*) FROM t1 FORCE INDEX (PRIMARY);
+COUNT(*)
+0
+SELECT COUNT(*) FROM t1 FORCE INDEX (ka);
+COUNT(*)
+0
+exhausted: 0
+#
+# (f) INPLACE ADD INDEX ingests through the same retry.
+#
+INSERT INTO t1 VALUES (1, 1), (2, 2), (3, 3);
+SET SESSION debug = '+d,rocksdb_bulk_load_ingest_refuse_3';
+ALTER TABLE t1 ADD INDEX kb (a, pk), ALGORITHM=INPLACE;
+SET SESSION debug = '-d,rocksdb_bulk_load_ingest_refuse_3';
+SELECT COUNT(*), SUM(a) FROM t1 FORCE INDEX (kb);
+COUNT(*)	SUM(a)
+3	6
+retried: 1
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+DROP TABLE t1;

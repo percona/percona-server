@@ -83,6 +83,7 @@
 #include "rocksdb/rate_limiter.h"
 #include "rocksdb/slice_transform.h"
 #include "rocksdb/sst_file_manager.h"
+#include "rocksdb/sst_file_reader.h"
 #include "rocksdb/thread_status.h"
 #include "rocksdb/trace_reader_writer.h"
 #include "rocksdb/utilities/checkpoint.h"
@@ -857,6 +858,8 @@ static ulong rocksdb_file_checksums = file_checksums_type::CHECKSUMS_OFF;
 static std::atomic<uint64_t> rocksdb_row_lock_deadlocks(0);
 static std::atomic<uint64_t> rocksdb_row_lock_wait_timeouts(0);
 static std::atomic<uint64_t> rocksdb_snapshot_conflict_errors(0);
+static std::atomic<uint64_t> rocksdb_bulk_load_ingest_retried(0);
+static std::atomic<uint64_t> rocksdb_bulk_load_ingest_retry_exhausted(0);
 static std::atomic<uint64_t> rocksdb_wal_group_syncs(0);
 static std::atomic<uint64_t> rocksdb_manual_compactions_processed(0);
 static std::atomic<uint64_t> rocksdb_manual_compactions_cancelled(0);
@@ -4034,39 +4037,277 @@ class Rdb_transaction {
     }
   };
 
+  /*
+    Ingest one set of bulk-load files. Debug builds can make the ingest refuse
+    the files without calling RocksDB, so that the files are not moved.
+  */
+  rocksdb::Status try_ingest_bulk_load_files(
+      const std::vector<rocksdb::IngestExternalFileArg> &args,
+      uint attempt MY_ATTRIBUTE((__unused__))) {
+#ifndef NDEBUG
+    if (DBUG_EVALUATE_IF("rocksdb_bulk_load_ingest_refuse_always", true,
+                         false) ||
+        (attempt < 3 &&
+         DBUG_EVALUATE_IF("rocksdb_bulk_load_ingest_refuse_3", true, false))) {
+      return rocksdb::Status::InvalidArgument(
+          Rdb_sst_info::k_global_seqno_required);
+    }
+    if (attempt == 0 &&
+        DBUG_EVALUATE_IF("rocksdb_bulk_load_ingest_need_flush", true, false)) {
+      return rocksdb::Status::InvalidArgument(
+          Rdb_sst_info::k_ingest_requires_flush);
+    }
+#endif
+    return rdb->IngestExternalFiles(args);
+  }
+
+  /* Key range of a file to ingest, see bulk_load_files_overlap_rows(). */
+  struct bulk_load_file_range {
+    rocksdb::ColumnFamilyHandle *cf;
+    std::string smallest;
+    std::string largest;
+  };
+
+  /*
+    Read the smallest and the largest key of every file to ingest. Returns
+    false when a file cannot be read.
+  */
+  bool get_bulk_load_file_ranges(
+      const std::vector<rocksdb::IngestExternalFileArg> &args,
+      std::vector<bulk_load_file_range> *ranges) {
+    for (const auto &arg : args) {
+      const rocksdb::Options cf_options = rdb->GetOptions(arg.column_family);
+      for (const auto &file : arg.external_files) {
+        rocksdb::SstFileReader reader(cf_options);
+        if (!reader.Open(file).ok()) return false;
+        std::unique_ptr<rocksdb::Iterator> it(
+            reader.NewIterator(rocksdb::ReadOptions()));
+        it->SeekToFirst();
+        if (!it->Valid()) {
+          if (!it->status().ok()) return false;
+          continue;
+        }
+        bulk_load_file_range range{arg.column_family, it->key().ToString(),
+                                   std::string()};
+        it->SeekToLast();
+        if (!it->Valid()) return false;
+        range.largest = it->key().ToString();
+        ranges->push_back(std::move(range));
+      }
+    }
+    return true;
+  }
+
+  /*
+    Whether a row that is visible in the database lies inside the key range of
+    one of the files to ingest. RocksDB refuses such files because they overlap
+    existing data, and no retry can help. An entry that is not visible (a
+    deleted row) is not found by this check. The seek skips a bounded number
+    of deleted entries; when it gives up, *unknown is set.
+  */
+  bool bulk_load_files_overlap_rows(
+      const std::vector<bulk_load_file_range> &ranges, bool *unknown) {
+    *unknown = false;
+    rocksdb::ReadOptions read_opts;
+    read_opts.total_order_seek = true;
+    read_opts.max_skippable_internal_keys = 10000;
+    for (const auto &range : ranges) {
+      std::unique_ptr<rocksdb::Iterator> it(
+          rdb->NewIterator(read_opts, range.cf));
+      it->Seek(range.smallest);
+      if (it->Valid()) {
+        if (range.cf->GetComparator()->Compare(it->key(), range.largest) <= 0)
+          return true;
+      } else if (!it->status().ok()) {
+        *unknown = true;
+        return false;
+      }
+    }
+    return false;
+  }
+
+  /* Flush the memtables of the column families of the files to ingest. */
+  rocksdb::Status flush_bulk_load_cfs(
+      const std::vector<rocksdb::IngestExternalFileArg> &args) {
+    std::vector<rocksdb::ColumnFamilyHandle *> cfs;
+    for (const auto &arg : args) cfs.push_back(arg.column_family);
+    rocksdb::FlushOptions flush_opts;
+    flush_opts.wait = true;
+    flush_opts.allow_write_stall = true;
+    return rdb->Flush(flush_opts, cfs);
+  }
+
+  /*
+    Ingest the bulk-load files and retry the refusals that do not come from
+    existing rows.
+
+    RocksDB refuses a file that needs a global sequence number, which MyRocks
+    disables, or that cannot be placed at the bottommost level
+    (Status::TryAgain). Besides existing rows, the cause can be a running
+    compaction, a manual CompactRange or another ingest whose key range
+    covers the file. Those refusals are transient. When no visible row lies in
+    the files' key ranges, the ingest is retried: with the SST partitioner,
+    first after a compaction of the loaded index ranges, as for PS-11754, and
+    then with a growing sleep, at most about 2.5 s in total. When a row lies
+    in the range, the load fails at once.
+
+    MyRocks ingests with allow_blocking_flush=false, so RocksDB refuses a file
+    whose range has data in a memtable. The memtables are then flushed here,
+    outside of the ingest, and the ingest is retried once. RocksDB would
+    otherwise flush while it holds the write queue, which stops every write
+    to the database until the flush has finished.
+  */
   rocksdb::Status ingest_bulk_load_files(
       const std::vector<rocksdb::IngestExternalFileArg> &args) {
     assert(!is_ac_nl_ro_rc_transaction());
 
     DBUG_EXECUTE_IF("rocksdb_bulk_load_ingest_fail",
                     return rocksdb::Status::InvalidArgument(
-                        "Global seqno is required, but disabled"););
+                        Rdb_sst_info::k_global_seqno_required););
+
+    // Backoff: sleep 2 ms, 4 ms, ..., 2 ms * n, at most 2.55 s in total (50
+    // sleeps). This bound was measured with the RocksDB revert removed, and it
+    // only applies to refusals that do not come from existing rows.
+    constexpr uint64_t backoff_step_us = 2000;
+    constexpr uint64_t max_backoff_total_us = 2550000;
+    // A compaction that starts after the retry compaction can again produce a
+    // bottommost file over the loaded indexes, so compact a few times. The
+    // compaction is not exclusive: it waits for running compactions over the
+    // same key range and then cuts the bottommost files at the index
+    // boundaries (PS-11754).
+    constexpr uint max_compaction_retries = 3;
 
     auto ctx = get_bulk_load_ctx();
     auto &bulk_load_index_registry = ctx->bulk_load_index_registry();
+    uint attempt = 0;
+    uint compaction_retries = 0;
+    uint backoff_retries = 0;
+    uint64_t backoff_total_us = 0;
+    bool flushed = false;
+    std::vector<bulk_load_file_range> file_ranges;
+    bool file_ranges_read = false;
+    bool file_ranges_known = false;
     RDB_CRASH_POINT("bulk_load_ingest");
-    rocksdb::Status s = rdb->IngestExternalFiles(args);
-    if (!s.ok() &&
-        bulk_load_index_registry.index_registered_in_sst_partitioner()) {
-      // NO_LINT_DEBUG
-      LogPluginErrMsg(INFORMATION_LEVEL, ER_LOG_PRINTF_MSG,
-                      "MyRocks: failed to bulk load, retry with compaction. "
-                      "status code = %d, status = %s",
-                      s.code(), s.ToString().c_str());
-      s = bulk_load_index_registry.compact_index_ranges(
-          rdb, getCompactRangeOptions());
-      if (!s.ok()) {
+    rocksdb::Status s = try_ingest_bulk_load_files(args, attempt++);
+
+    while (!s.ok()) {
+      const bool need_flush =
+          s.IsInvalidArgument() && s.getState() != nullptr &&
+          strcmp(s.getState(), Rdb_sst_info::k_ingest_requires_flush) == 0;
+      const bool refused =
+          s.IsTryAgain() ||
+          (s.IsInvalidArgument() && s.getState() != nullptr &&
+           strcmp(s.getState(), Rdb_sst_info::k_global_seqno_required) == 0);
+      const bool partitioner =
+          bulk_load_index_registry.index_registered_in_sst_partitioner();
+
+      if (!refused && !need_flush &&
+          !(partitioner && compaction_retries < max_compaction_retries)) {
+        break;
+      }
+
+      if ((refused || need_flush) && !file_ranges_read) {
+        file_ranges_read = true;
+        file_ranges_known = get_bulk_load_file_ranges(args, &file_ranges);
+      }
+      // Without the key ranges the cause cannot be told: keep the status.
+      if ((refused || need_flush) && !file_ranges_known) break;
+      bool overlap_unknown = false;
+      const bool overlap =
+          (refused || need_flush) &&
+          bulk_load_files_overlap_rows(file_ranges, &overlap_unknown);
+      // Too many deleted entries in the range: they are what RocksDB sees,
+      // and no retry helps. Keep the status.
+      if (overlap_unknown) break;
+      if (overlap) {
+        // NO_LINT_DEBUG
+        LogPluginErrMsg(INFORMATION_LEVEL, ER_LOG_PRINTF_MSG,
+                        "MyRocks: bulk load ingest refused, existing rows "
+                        "overlap the loaded rows. status = %s",
+                        s.ToString().c_str());
+        s = rocksdb::Status::InvalidArgument(
+            Rdb_sst_info::k_global_seqno_required);
+        break;
+      }
+
+      if (need_flush) {
+        if (flushed) break;
+        flushed = true;
+        // NO_LINT_DEBUG
+        LogPluginErrMsg(INFORMATION_LEVEL, ER_LOG_PRINTF_MSG,
+                        "MyRocks: bulk load ingest needs a memtable flush, "
+                        "flushing and retrying");
+        s = flush_bulk_load_cfs(args);
+        if (!s.ok()) {
+          // NO_LINT_DEBUG
+          LogPluginErrMsg(WARNING_LEVEL, ER_LOG_PRINTF_MSG,
+                          "MyRocks: flush failed in bulk load. "
+                          "status code = %d, status = %s",
+                          s.code(), s.ToString().c_str());
+          return s;
+        }
+        DEBUG_SYNC(m_thd, "rocksdb.bulk_load_after_flush");
+        s = try_ingest_bulk_load_files(args, attempt++);
+        continue;
+      }
+
+      if (partitioner && compaction_retries < max_compaction_retries) {
+        compaction_retries++;
+        // NO_LINT_DEBUG
+        LogPluginErrMsg(INFORMATION_LEVEL, ER_LOG_PRINTF_MSG,
+                        "MyRocks: failed to bulk load, retry %u with "
+                        "compaction. status code = %d, status = %s",
+                        compaction_retries, s.code(), s.ToString().c_str());
+        s = bulk_load_index_registry.compact_index_ranges(
+            rdb, getCompactRangeOptions());
+        if (!s.ok()) {
+          // NO_LINT_DEBUG
+          LogPluginErrMsg(WARNING_LEVEL, ER_LOG_PRINTF_MSG,
+                          "MyRocks: compaction failed in bulk load. "
+                          "status code = %d, status = %s",
+                          s.code(), s.ToString().c_str());
+          return s;
+        }
+        DEBUG_SYNC(m_thd, "rocksdb.bulk_load_after_retry_compaction");
+        // try again after compaction
+        RDB_CRASH_POINT("bulk_load_ingest_retry");
+        s = try_ingest_bulk_load_files(args, attempt++);
+        continue;
+      }
+
+      const uint64_t sleep_us = backoff_step_us * (backoff_retries + 1);
+      if (backoff_total_us + sleep_us > max_backoff_total_us) {
+        rocksdb_bulk_load_ingest_retry_exhausted++;
         // NO_LINT_DEBUG
         LogPluginErrMsg(WARNING_LEVEL, ER_LOG_PRINTF_MSG,
-                        "MyRocks: compaction failed in bulk load. "
-                        "status code = %d, status = %s",
-                        s.code(), s.ToString().c_str());
-        return s;
+                        "MyRocks: bulk load ingest still refused after %u "
+                        "retries, no existing row overlaps the loaded rows. "
+                        "status = %s",
+                        backoff_retries, s.ToString().c_str());
+        s = rocksdb::Status::Busy(Rdb_sst_info::k_ingest_blocked);
+        break;
       }
-      // try again after compaction
-      RDB_CRASH_POINT("bulk_load_ingest_retry");
-      s = rdb->IngestExternalFiles(args);
+      if (backoff_retries == 0) {
+        DEBUG_SYNC(m_thd, "rocksdb.bulk_load_before_ingest_backoff");
+      }
+      // Sleep in slices so that KILL QUERY ends the wait quickly.
+      for (uint64_t slept = 0; slept < sleep_us;) {
+        if (m_thd != nullptr && thd_killed(m_thd)) {
+          return rocksdb::Status::Aborted(Rdb_sst_info::k_ingest_interrupted);
+        }
+        const uint64_t slice = std::min<uint64_t>(sleep_us - slept, 10000);
+        my_sleep(slice);
+        slept += slice;
+      }
+      if (m_thd != nullptr && thd_killed(m_thd)) {
+        return rocksdb::Status::Aborted(Rdb_sst_info::k_ingest_interrupted);
+      }
+      backoff_total_us += sleep_us;
+      backoff_retries++;
+      s = try_ingest_bulk_load_files(args, attempt++);
     }
+
+    if (s.ok() && attempt > 1) rocksdb_bulk_load_ingest_retried++;
     return s;
   }
 
@@ -17777,6 +18018,11 @@ static SHOW_VAR rocksdb_status_vars[] = {
                        &rocksdb_row_lock_wait_timeouts, SHOW_LONGLONG),
     DEF_STATUS_VAR_PTR("snapshot_conflict_errors",
                        &rocksdb_snapshot_conflict_errors, SHOW_LONGLONG),
+    DEF_STATUS_VAR_PTR("bulk_load_ingest_retried",
+                       &rocksdb_bulk_load_ingest_retried, SHOW_LONGLONG),
+    DEF_STATUS_VAR_PTR("bulk_load_ingest_retry_exhausted",
+                       &rocksdb_bulk_load_ingest_retry_exhausted,
+                       SHOW_LONGLONG),
     DEF_STATUS_VAR_PTR("wal_group_syncs", &rocksdb_wal_group_syncs,
                        SHOW_LONGLONG),
     DEF_STATUS_VAR_PTR("manual_compactions_processed",

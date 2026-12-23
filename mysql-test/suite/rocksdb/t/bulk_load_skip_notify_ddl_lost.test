@@ -1,0 +1,71 @@
+#
+# PS-12389: with rocksdb_skip_bulk_load_notify_ddl=ON, DDL from another
+# session during a bulk load makes SET rocksdb_bulk_load=0 return OK while
+# every loaded row is lost.
+#
+# rocksdb_skip_bulk_load_notify_ddl=ON lets DDL run on a table that another
+# session is bulk loading (by default such DDL fails with error 3177). After
+# DROP INDEX, RENAME INDEX or a COPY ALTER the pending merge of a secondary
+# key of the load refers to an index id that no longer exists. When the load
+# finishes, Rdb_transaction::commit_bulk_load() finds no key definition for
+# it and returns HA_ERR_KEY_NOT_FOUND with is_critical_error=false ("we
+# should revisit this later"), so SET rocksdb_bulk_load=0 succeeds, and no
+# index of the table, not even the primary key, gets the loaded rows.
+#
+# Expected (truthful errors: a statement that succeeds is complete): either
+# SET rocksdb_bulk_load=0 fails, or the table has all loaded rows afterwards.
+# The test accepts both. The switch only skips the conflict check; nothing
+# says that the load may then be discarded without an error.
+#
+# Related: PS-11684 (a COPY ALTER before the bulk load finishes lost its rows,
+# fixed by the notification this switch turns off), PS-8158.
+#
+--source include/have_rocksdb.inc
+
+# Logged when the bulk load reports an error at its end (the expected result)
+CALL mtr.add_suppression("finalizing last SST file while setting bulk loading variable");
+
+SET @saved_skip_notify_ddl = @@global.rocksdb_skip_bulk_load_notify_ddl;
+SET GLOBAL rocksdb_skip_bulk_load_notify_ddl = ON;
+SET SESSION cte_max_recursion_depth = 10000;
+
+DELIMITER |;
+CREATE PROCEDURE finish_bulk_load()
+BEGIN
+  DECLARE CONTINUE HANDLER FOR SQLEXCEPTION SET @finish_failed = 1;
+  SET @finish_failed = 0;
+  SET SESSION rocksdb_bulk_load = 0;
+END|
+DELIMITER ;|
+
+--connect (con1, localhost, root,,)
+SET SESSION cte_max_recursion_depth = 10000;
+SET SESSION rocksdb_bulk_load_allow_sk = ON;
+
+--let $leg = 1
+while ($leg <= 3)
+{
+  --let $ddl = `SELECT ELT($leg, 'ALTER TABLE t1 DROP INDEX ka', 'ALTER TABLE t1 RENAME INDEX ka TO ka2', 'ALTER TABLE t1 FORCE, ALGORITHM=COPY')`
+  --echo # $leg. $ddl while con1 bulk loads 1000 rows
+  --connection default
+  CREATE TABLE t1 (pk INT PRIMARY KEY, a INT, b INT, KEY ka (a), KEY kb (b)) ENGINE=ROCKSDB;
+  --connection con1
+  SET SESSION rocksdb_bulk_load = 1;
+  INSERT INTO t1 WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 1000) SELECT n, n % 7, n % 11 FROM r;
+  --connection default
+  --eval $ddl
+  --connection con1
+  CALL finish_bulk_load();
+  --let $finish_failed = `SELECT @finish_failed`
+  --connection default
+  --let $assert_text = SET rocksdb_bulk_load=0 fails, or t1 has the 1000 loaded rows
+  --let $assert_cond = $finish_failed = 1 OR [SELECT COUNT(*) FROM t1] = 1000
+  --source include/assert.inc
+  DROP TABLE t1;
+  --inc $leg
+}
+
+--disconnect con1
+--connection default
+DROP PROCEDURE finish_bulk_load;
+SET GLOBAL rocksdb_skip_bulk_load_notify_ddl = @saved_skip_notify_ddl;

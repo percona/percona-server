@@ -1,0 +1,38 @@
+CALL mtr.add_suppression("finalizing last SST file while setting bulk loading variable");
+SET @saved_skip_notify_ddl = @@global.rocksdb_skip_bulk_load_notify_ddl;
+SET GLOBAL rocksdb_skip_bulk_load_notify_ddl = ON;
+SET SESSION cte_max_recursion_depth = 10000;
+CREATE PROCEDURE finish_bulk_load()
+BEGIN
+DECLARE CONTINUE HANDLER FOR SQLEXCEPTION SET @finish_failed = 1;
+SET @finish_failed = 0;
+SET SESSION rocksdb_bulk_load = 0;
+END|
+SET SESSION cte_max_recursion_depth = 10000;
+SET SESSION rocksdb_bulk_load_allow_sk = ON;
+# 1. ALTER TABLE t1 DROP INDEX ka while con1 bulk loads 1000 rows
+CREATE TABLE t1 (pk INT PRIMARY KEY, a INT, b INT, KEY ka (a), KEY kb (b)) ENGINE=ROCKSDB;
+SET SESSION rocksdb_bulk_load = 1;
+INSERT INTO t1 WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 1000) SELECT n, n % 7, n % 11 FROM r;
+ALTER TABLE t1 DROP INDEX ka;
+CALL finish_bulk_load();
+include/assert.inc [SET rocksdb_bulk_load=0 fails, or t1 has the 1000 loaded rows]
+DROP TABLE t1;
+# 2. ALTER TABLE t1 RENAME INDEX ka TO ka2 while con1 bulk loads 1000 rows
+CREATE TABLE t1 (pk INT PRIMARY KEY, a INT, b INT, KEY ka (a), KEY kb (b)) ENGINE=ROCKSDB;
+SET SESSION rocksdb_bulk_load = 1;
+INSERT INTO t1 WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 1000) SELECT n, n % 7, n % 11 FROM r;
+ALTER TABLE t1 RENAME INDEX ka TO ka2;
+CALL finish_bulk_load();
+include/assert.inc [SET rocksdb_bulk_load=0 fails, or t1 has the 1000 loaded rows]
+DROP TABLE t1;
+# 3. ALTER TABLE t1 FORCE, ALGORITHM=COPY while con1 bulk loads 1000 rows
+CREATE TABLE t1 (pk INT PRIMARY KEY, a INT, b INT, KEY ka (a), KEY kb (b)) ENGINE=ROCKSDB;
+SET SESSION rocksdb_bulk_load = 1;
+INSERT INTO t1 WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 1000) SELECT n, n % 7, n % 11 FROM r;
+ALTER TABLE t1 FORCE, ALGORITHM=COPY;
+CALL finish_bulk_load();
+include/assert.inc [SET rocksdb_bulk_load=0 fails, or t1 has the 1000 loaded rows]
+DROP TABLE t1;
+DROP PROCEDURE finish_bulk_load;
+SET GLOBAL rocksdb_skip_bulk_load_notify_ddl = @saved_skip_notify_ddl;

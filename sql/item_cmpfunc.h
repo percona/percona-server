@@ -651,6 +651,15 @@ class Item_bool_func2 : public Item_bool_func {
   virtual bool set_cmp_func() {
     return cmp.set_cmp_func(this, args, args + 1, is_nullable());
   }
+  /**
+    Tells whether evaluating this function calls Arg_comparator::compare()
+    on cmp. resolve_type() does not set up the comparator for SHOW CREATE,
+    so such a function must not be evaluated in that statement.
+
+    A subclass whose val_*() functions do not call cmp.compare() overrides
+    this to return false.
+  */
+  virtual bool uses_comparator() const { return true; }
   optimize_type select_optimize(const THD *) override { return OPTIMIZE_OP; }
   /// @returns an operator REV_OP so that "B REV_OP A" is equivalent to
   /// "A this_operator B".
@@ -728,6 +737,7 @@ class Item_func_xor final : public Item_bool_func2 {
   const char *func_name() const override { return "xor"; }
   bool do_itemize(Parse_context *pc, Item **res) override;
   longlong val_int() override;
+  bool uses_comparator() const override { return false; }
   void apply_is_true() override {}
   Item *truth_transformer(THD *, Bool_test) override;
 
@@ -1375,6 +1385,7 @@ class Item_func_strcmp final : public Item_bool_func2 {
   Item_func_strcmp(const POS &pos, Item *a, Item *b)
       : Item_bool_func2(pos, a, b) {}
   longlong val_int() override;
+  bool uses_comparator() const override { return false; }
   optimize_type select_optimize(const THD *) override { return OPTIMIZE_NONE; }
   const char *func_name() const override { return "strcmp"; }
   enum Functype functype() const override { return STRCMP_FUNC; }
@@ -2403,6 +2414,7 @@ class Item_func_like final : public Item_bool_func2 {
       : Item_bool_func2(pos, a, b) {}
 
   longlong val_int() override;
+  bool uses_comparator() const override { return false; }
   enum Functype functype() const override { return LIKE_FUNC; }
   optimize_type select_optimize(const THD *thd) override;
   /// Result may be not equal with equal inputs if ESCAPE character is present

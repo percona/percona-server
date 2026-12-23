@@ -5586,6 +5586,8 @@ bool Rdb_dict_manager::init(rocksdb::TransactionDB *const rdb_dict,
   assert(cf_manager != nullptr);
 
   mysql_mutex_init(0, &m_mutex, MY_MUTEX_INIT_FAST);
+  mysql_mutex_init(0, &m_reserved_mutex, MY_MUTEX_INIT_FAST);
+  mysql_cond_init(0, &m_reserved_cond);
 
   m_db = rdb_dict;
 
@@ -5702,6 +5704,78 @@ void Rdb_dict_manager::delete_with_prefix(
   dump_index_id(&key_writer, dict_type, gl_index_id);
 
   delete_key(batch, key_writer.to_slice());
+}
+
+uint Rdb_dict_manager::allocate_reserved_index_id(
+    uint cf_id, const void *owner, const std::function<uint()> &allocate) {
+  assert(owner != nullptr);
+  // Allocate and reserve atomically, so that a concurrent CREATE TABLE that
+  // gets a higher id always sees the reservation.
+  RDB_MUTEX_LOCK_CHECK(m_reserved_mutex);
+  const uint index_id = allocate();
+  m_reserved_index_ids.emplace(GL_INDEX_ID{cf_id, index_id}, owner);
+  RDB_MUTEX_UNLOCK_CHECK(m_reserved_mutex);
+  return index_id;
+}
+
+void Rdb_dict_manager::release_reserved_index_id(
+    const GL_INDEX_ID &gl_index_id) {
+  RDB_MUTEX_LOCK_CHECK(m_reserved_mutex);
+  if (m_reserved_index_ids.erase(gl_index_id) > 0) {
+    mysql_cond_broadcast(&m_reserved_cond);
+  }
+  RDB_MUTEX_UNLOCK_CHECK(m_reserved_mutex);
+}
+
+void Rdb_dict_manager::release_reserved_index_ids(const void *owner) {
+  RDB_MUTEX_LOCK_CHECK(m_reserved_mutex);
+  bool released = false;
+  for (auto it = m_reserved_index_ids.begin();
+       it != m_reserved_index_ids.end();) {
+    if (it->second == owner) {
+      it = m_reserved_index_ids.erase(it);
+      released = true;
+    } else {
+      ++it;
+    }
+  }
+  if (released) mysql_cond_broadcast(&m_reserved_cond);
+  RDB_MUTEX_UNLOCK_CHECK(m_reserved_mutex);
+}
+
+bool Rdb_dict_manager::wait_for_lower_reserved_index_ids(
+    const GL_INDEX_ID &gl_index_id, const void *owner, THD *thd) {
+  RDB_MUTEX_LOCK_CHECK(m_reserved_mutex);
+  bool killed = false;
+  for (;;) {
+    // Wait only for ids below the lowest id this session still has reserved
+    // in any column family (ids come from one sequence): a session then only
+    // waits for sessions whose lowest reserved id is lower, so waits cannot
+    // form a cycle.
+    uint32_t bound = gl_index_id.index_id;
+    for (const auto &[id, id_owner] : m_reserved_index_ids) {
+      if (id_owner == owner) {
+        bound = std::min(bound, id.index_id);
+      }
+    }
+    const bool conflict =
+        std::any_of(m_reserved_index_ids.begin(), m_reserved_index_ids.end(),
+                    [&](const auto &entry) {
+                      return entry.second != owner &&
+                             entry.first.cf_id == gl_index_id.cf_id &&
+                             entry.first.index_id < bound;
+                    });
+    if (!conflict) break;
+    if (thd != nullptr && thd_killed(thd)) {
+      killed = true;
+      break;
+    }
+    struct timespec abstime;
+    set_timespec(&abstime, 1);
+    mysql_cond_timedwait(&m_reserved_cond, &m_reserved_mutex, &abstime);
+  }
+  RDB_MUTEX_UNLOCK_CHECK(m_reserved_mutex);
+  return killed;
 }
 
 void Rdb_dict_manager::add_or_update_index_cf_mapping(

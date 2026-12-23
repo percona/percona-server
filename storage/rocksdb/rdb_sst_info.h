@@ -257,6 +257,17 @@ class Rdb_sst_info {
 
   static void init(const rocksdb::DB *const db);
 
+  /* Status messages of a refused or abandoned bulk-load ingest. */
+  static constexpr const char *k_global_seqno_required =
+      "Global seqno is required, but disabled";
+  static constexpr const char *k_ingest_requires_flush =
+      "External file requires flush";
+  static constexpr const char *k_ingest_blocked =
+      "Bulk load ingest refused although no existing row overlaps the loaded "
+      "rows";
+  static constexpr const char *k_ingest_interrupted =
+      "Bulk load ingest interrupted";
+
   static void report_error_msg(const rocksdb::Status &s,
                                const char *sst_file_name);
 };

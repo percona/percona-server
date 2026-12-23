@@ -1,0 +1,167 @@
+--source include/have_rocksdb.inc
+--source include/have_debug.inc
+--source include/have_debug_sync.inc
+--source include/count_sessions.inc
+
+--disable_query_log
+call mtr.add_suppression("Failed to bulk load. status code = ");
+call mtr.add_suppression("bulk load ingest still refused after");
+call mtr.add_suppression("Error 504 finalizing last SST file");
+--enable_query_log
+
+#
+# PS-10353: MyRocks retries a bulk-load ingest that RocksDB refuses although
+# no existing row overlaps the loaded rows.
+#
+# RocksDB refuses an ingested file that needs a global sequence number
+# (disabled by MyRocks) or that cannot be placed at the bottommost level. The
+# cause can be existing rows, but also a running compaction or ingest whose
+# key range covers the file. MyRocks retries the ingest with a bounded backoff
+# for every caller (bulk load, INPLACE ADD INDEX) when no visible row lies in
+# the key range of the files, and fails at once when one does. It flushes the
+# memtables and retries once when the file range has unflushed data.
+#
+# The debug keywords make the ingest refuse without calling RocksDB:
+# rocksdb_bulk_load_ingest_refuse_3 refuses the first three attempts,
+# rocksdb_bulk_load_ingest_refuse_always every attempt, and
+# rocksdb_bulk_load_ingest_need_flush returns "External file requires flush"
+# on the first attempt.
+#
+
+CREATE TABLE t1 (pk INT, a INT, PRIMARY KEY (pk), KEY ka (a)) ENGINE=ROCKSDB;
+
+--let $retried = query_get_value(SHOW GLOBAL STATUS LIKE 'rocksdb_bulk_load_ingest_retried', Value, 1)
+--let $exhausted = query_get_value(SHOW GLOBAL STATUS LIKE 'rocksdb_bulk_load_ingest_retry_exhausted', Value, 1)
+
+--echo #
+--echo # (a) A refusal that goes away: the load succeeds after the retry.
+--echo #
+--let $i = 0
+while ($i < 2) {
+  eval SET SESSION rocksdb_bulk_load_use_sst_partitioner = $i;
+  SET SESSION debug = '+d,rocksdb_bulk_load_ingest_refuse_3';
+  SET SESSION rocksdb_bulk_load_allow_sk = 1;
+  SET SESSION rocksdb_bulk_load = 1;
+  INSERT INTO t1 VALUES (1, 1), (2, 2), (3, 3);
+  SET SESSION rocksdb_bulk_load = 0;
+  SET SESSION debug = '-d,rocksdb_bulk_load_ingest_refuse_3';
+  SELECT COUNT(*), SUM(pk) FROM t1 FORCE INDEX (PRIMARY);
+  SELECT COUNT(*), SUM(a) FROM t1 FORCE INDEX (ka);
+  --let $now = query_get_value(SHOW GLOBAL STATUS LIKE 'rocksdb_bulk_load_ingest_retried', Value, 1)
+  --expr $diff = $now - $retried
+  --echo retried: $diff
+  --let $retried = $now
+  TRUNCATE TABLE t1;
+  --inc $i
+}
+SET SESSION rocksdb_bulk_load_use_sst_partitioner = DEFAULT;
+
+--echo #
+--echo # (b) A refusal that lasts beyond the backoff: the load fails, and the
+--echo #     error says that no existing row overlaps the loaded rows.
+--echo #
+SET SESSION debug = '+d,rocksdb_bulk_load_ingest_refuse_always';
+SET SESSION rocksdb_bulk_load = 1;
+INSERT INTO t1 VALUES (1, 1), (2, 2), (3, 3);
+--error ER_UNKNOWN_ERROR
+SET SESSION rocksdb_bulk_load = 0;
+SET SESSION debug = '-d,rocksdb_bulk_load_ingest_refuse_always';
+SELECT COUNT(*) FROM t1;
+--let $now = query_get_value(SHOW GLOBAL STATUS LIKE 'rocksdb_bulk_load_ingest_retry_exhausted', Value, 1)
+--expr $diff = $now - $exhausted
+--echo exhausted: $diff
+--let $exhausted = $now
+
+--echo #
+--echo # (c) A real overlap with flushed rows fails at once, without a retry.
+--echo #
+INSERT INTO t1 VALUES (1, 1), (10, 10);
+SET GLOBAL rocksdb_force_flush_memtable_now = 1;
+SET SESSION rocksdb_bulk_load = 1;
+INSERT INTO t1 VALUES (2, 2), (22, 22);
+--error ER_OVERLAPPING_KEYS
+SET SESSION rocksdb_bulk_load = 0;
+SELECT pk FROM t1 ORDER BY pk;
+
+--echo # A real overlap with unflushed rows fails at once too.
+INSERT INTO t1 VALUES (30, 30);
+SET SESSION rocksdb_bulk_load = 1;
+INSERT INTO t1 VALUES (25, 25), (35, 35);
+--error ER_OVERLAPPING_KEYS
+SET SESSION rocksdb_bulk_load = 0;
+SELECT pk FROM t1 ORDER BY pk;
+--let $now = query_get_value(SHOW GLOBAL STATUS LIKE 'rocksdb_bulk_load_ingest_retried', Value, 1)
+--expr $diff = $now - $retried
+--echo retried: $diff
+--let $now = query_get_value(SHOW GLOBAL STATUS LIKE 'rocksdb_bulk_load_ingest_retry_exhausted', Value, 1)
+--expr $diff = $now - $exhausted
+--echo exhausted: $diff
+TRUNCATE TABLE t1;
+
+--echo #
+--echo # (d) "External file requires flush": the memtables are flushed and the
+--echo #     ingest is retried.
+--echo #
+SET SESSION debug = '+d,rocksdb_bulk_load_ingest_need_flush';
+SET DEBUG_SYNC = 'rocksdb.bulk_load_after_flush SIGNAL flushed';
+SET SESSION rocksdb_bulk_load = 1;
+INSERT INTO t1 VALUES (1, 1), (2, 2), (3, 3);
+SET SESSION rocksdb_bulk_load = 0;
+SET SESSION debug = '-d,rocksdb_bulk_load_ingest_need_flush';
+SET DEBUG_SYNC = 'now WAIT_FOR flushed';
+SET DEBUG_SYNC = 'RESET';
+SELECT COUNT(*), SUM(pk) FROM t1;
+--let $now = query_get_value(SHOW GLOBAL STATUS LIKE 'rocksdb_bulk_load_ingest_retried', Value, 1)
+--expr $diff = $now - $retried
+--echo retried: $diff
+--let $retried = $now
+TRUNCATE TABLE t1;
+
+--echo #
+--echo # (e) KILL QUERY during the backoff interrupts the load, and nothing is
+--echo #     ingested.
+--echo #
+connect (con1,localhost,root,,);
+--let $con1_id = `SELECT CONNECTION_ID()`
+SET SESSION rocksdb_bulk_load_allow_sk = 1;
+SET SESSION debug = '+d,rocksdb_bulk_load_ingest_refuse_always';
+SET DEBUG_SYNC = 'rocksdb.bulk_load_before_ingest_backoff SIGNAL in_backoff WAIT_FOR never';
+SET SESSION rocksdb_bulk_load = 1;
+INSERT INTO t1 VALUES (1, 1), (2, 2), (3, 3);
+--send SET SESSION rocksdb_bulk_load = 0
+
+connection default;
+SET DEBUG_SYNC = 'now WAIT_FOR in_backoff';
+--replace_result $con1_id CON1_ID
+eval KILL QUERY $con1_id;
+
+connection con1;
+--error ER_QUERY_INTERRUPTED
+--reap
+SET SESSION debug = '-d,rocksdb_bulk_load_ingest_refuse_always';
+SET DEBUG_SYNC = 'RESET';
+disconnect con1;
+
+connection default;
+--source include/wait_until_count_sessions.inc
+SELECT COUNT(*) FROM t1 FORCE INDEX (PRIMARY);
+SELECT COUNT(*) FROM t1 FORCE INDEX (ka);
+--let $now = query_get_value(SHOW GLOBAL STATUS LIKE 'rocksdb_bulk_load_ingest_retry_exhausted', Value, 1)
+--expr $diff = $now - $exhausted
+--echo exhausted: $diff
+
+--echo #
+--echo # (f) INPLACE ADD INDEX ingests through the same retry.
+--echo #
+INSERT INTO t1 VALUES (1, 1), (2, 2), (3, 3);
+SET SESSION debug = '+d,rocksdb_bulk_load_ingest_refuse_3';
+ALTER TABLE t1 ADD INDEX kb (a, pk), ALGORITHM=INPLACE;
+SET SESSION debug = '-d,rocksdb_bulk_load_ingest_refuse_3';
+SELECT COUNT(*), SUM(a) FROM t1 FORCE INDEX (kb);
+--let $now = query_get_value(SHOW GLOBAL STATUS LIKE 'rocksdb_bulk_load_ingest_retried', Value, 1)
+--expr $diff = $now - $retried
+--echo retried: $diff
+CHECK TABLE t1;
+
+DROP TABLE t1;
+--source include/wait_until_count_sessions.inc

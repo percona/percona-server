@@ -229,6 +229,8 @@ class Rdb_bulk_load_context {
 
   const char *table_name() const { return m_curr_table_name.c_str(); }
 
+  const char *db_name() const { return m_curr_db_name.c_str(); }
+
   std::map<GL_INDEX_ID, std::unique_ptr<Rdb_sst_info>> &curr_bulk_load() {
     return m_curr_bulk_load;
   }

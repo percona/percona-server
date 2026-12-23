@@ -33,6 +33,8 @@
 
 /* C++ standard header files */
 #include <inttypes.h>
+#include <signal.h>
+#include <unistd.h>
 #include <algorithm>
 #include <cassert>
 #include <deque>
@@ -334,6 +336,7 @@ static int rocksdb_create_checkpoint(const char *checkpoint_dir_raw) {
   rocksdb::Checkpoint *checkpoint;
   auto status = rocksdb::Checkpoint::Create(rdb, &checkpoint);
   if (status.ok()) {
+    RDB_CRASH_POINT("checkpoint");
     status = checkpoint->CreateCheckpoint(checkpoint_dir.c_str());
     delete checkpoint;
     if (status.ok()) {
@@ -761,6 +764,11 @@ static bool rocksdb_collect_sst_properties = true;
 static bool rocksdb_force_flush_memtable_now_var = true;
 static bool rocksdb_force_flush_memtable_and_lzero_now_var = false;
 static bool rocksdb_compact_lzero_now_var = false;
+static bool rocksdb_debug_unsynced_data_loss = false;
+#ifndef NDEBUG
+/* Set when rocksdb_debug_unsynced_data_loss wrapped the file system. */
+static std::shared_ptr<rocksdb::FaultInjectionTestFS> rdb_unsynced_loss_fs;
+#endif
 static bool rocksdb_cancel_manual_compactions_var = false;
 static bool rocksdb_enable_ttl = true;
 static bool rocksdb_enable_ttl_read_filtering = true;
@@ -2472,6 +2480,41 @@ static MYSQL_THDVAR_BOOL(verify_row_debug_checksums,
                          "Verify checksums when reading index/table records",
                          nullptr, nullptr, false /* default value */);
 
+/*
+  Crash-point enumeration hook (see rdb_crash_point()). It models a process
+  crash (abort), not a power loss: data already handed to the OS survives.
+  Caveats for test writers:
+  - The counter is a session variable, so SET GLOBAL arms every session
+    created afterwards, including replication applier and event threads,
+    not only the test connection. Use SET SESSION.
+  - A WAL flush ("flush_wal") that belongs to a binlog group commit runs on
+    the group-commit leader and is counted in the leader's counter, so with
+    concurrent sessions it is not necessarily counted in the session that
+    issued the statement.
+  - Only threads with a THD are counted. Background threads (compaction,
+    drop index, periodic WAL sync) are never affected.
+  - In release builds the variable exists but has no effect.
+*/
+static MYSQL_THDVAR_UINT(
+    debug_crash_on_nth_durable_write, PLUGIN_VAR_RQCMDARG,
+    "For testing, debug builds only: the N-th durable write made by this "
+    "session's thread (transaction prepare/commit, write batch commit, "
+    "bulk load ingest, WAL flush or checkpoint) aborts the server before it is "
+    "executed, after logging "
+    "which point fired. Every counted write decrements the value; 0 "
+    "disables the hook. A no-op in non-debug builds.",
+    nullptr, nullptr, /* default */ 0, /* min */ 0, /* max */ INT_MAX, 0);
+
+static MYSQL_SYSVAR_BOOL(
+    debug_unsynced_data_loss, rocksdb_debug_unsynced_data_loss,
+    PLUGIN_VAR_RQCMDARG | PLUGIN_VAR_READONLY,
+    "For testing, debug builds only: keep writes to RocksDB files in memory "
+    "until they are synced, so that a crash loses them as a power cut "
+    "would. A crash fired by rocksdb_debug_crash_on_nth_durable_write also "
+    "removes the files whose directory entries were not synced. A no-op in "
+    "non-debug builds.",
+    nullptr, nullptr, false);
+
 static MYSQL_THDVAR_BOOL(master_skip_tx_api,
                          PLUGIN_VAR_RQCMDARG | PLUGIN_VAR_HINTUPDATEABLE,
                          "Skipping holding any lock on row access. "
@@ -2922,6 +2965,8 @@ static struct SYS_VAR *rocksdb_system_variables[] = {
     MYSQL_SYSVAR(checksums_pct),
     MYSQL_SYSVAR(store_row_debug_checksums),
     MYSQL_SYSVAR(verify_row_debug_checksums),
+    MYSQL_SYSVAR(debug_crash_on_nth_durable_write),
+    MYSQL_SYSVAR(debug_unsynced_data_loss),
     MYSQL_SYSVAR(master_skip_tx_api),
 
 #if defined(ROCKSDB_INCLUDE_VALIDATE_TABLES) && ROCKSDB_INCLUDE_VALIDATE_TABLES
@@ -3993,8 +4038,13 @@ class Rdb_transaction {
       const std::vector<rocksdb::IngestExternalFileArg> &args) {
     assert(!is_ac_nl_ro_rc_transaction());
 
+    DBUG_EXECUTE_IF("rocksdb_bulk_load_ingest_fail",
+                    return rocksdb::Status::InvalidArgument(
+                        "Global seqno is required, but disabled"););
+
     auto ctx = get_bulk_load_ctx();
     auto &bulk_load_index_registry = ctx->bulk_load_index_registry();
+    RDB_CRASH_POINT("bulk_load_ingest");
     rocksdb::Status s = rdb->IngestExternalFiles(args);
     if (!s.ok() &&
         bulk_load_index_registry.index_registered_in_sst_partitioner()) {
@@ -4014,6 +4064,7 @@ class Rdb_transaction {
         return s;
       }
       // try again after compaction
+      RDB_CRASH_POINT("bulk_load_ingest_retry");
       s = rdb->IngestExternalFiles(args);
     }
     return s;
@@ -5072,6 +5123,7 @@ class Rdb_transaction_impl : public Rdb_transaction {
       return false;
     }
 
+    RDB_CRASH_POINT("tx_prepare");
     s = m_rocksdb_tx->Prepare();
     if (!s.ok()) {
       std::string msg = "RocksDB error on COMMIT (Prepare): " + s.ToString();
@@ -5105,6 +5157,7 @@ class Rdb_transaction_impl : public Rdb_transaction {
     }
 
     release_snapshot();
+    RDB_CRASH_POINT("tx_commit");
     s = m_rocksdb_tx->Commit();
 #ifndef NDEBUG
     DBUG_EXECUTE_IF("myrocks_commit_io_error",
@@ -5627,6 +5680,7 @@ class Rdb_writebatch_impl : public Rdb_transaction {
 
     release_snapshot();
 
+    RDB_CRASH_POINT("wb_commit");
     s = rdb->Write(write_opts, optimize, m_batch.GetWriteBatch());
     if (!s.ok()) {
       rdb_handle_io_error(s, RDB_IO_ERROR_TX_COMMIT);
@@ -6277,6 +6331,10 @@ static Rdb_transaction *get_or_create_tx(THD *const thd) {
 }
 
 static int rocksdb_close_connection(handlerton *const hton, THD *const thd) {
+  for (auto *local_dict_manager :
+       dict_manager.get_all_dict_manager_selector()) {
+    local_dict_manager->release_reserved_index_ids(thd);
+  }
   Rdb_transaction *tx = get_tx_from_thd(thd);
   if (tx != nullptr) {
     // Finish a pending bulk load as SET rocksdb_bulk_load=0 would. Dumps
@@ -6407,6 +6465,7 @@ static bool rocksdb_flush_wal(handlerton *const hton MY_ATTRIBUTE((__unused__)),
     bool sync = rdb_sync_wal_supported() &&
                 (!binlog_group_flush ||
                  rocksdb_flush_log_at_trx_commit == FLUSH_LOG_SYNC);
+    RDB_CRASH_POINT("flush_wal");
     const rocksdb::Status s = rdb->FlushWAL(sync);
 
     if (!s.ok()) {
@@ -8373,6 +8432,21 @@ static int rocksdb_init_internal(void *const p) {
   DBUG_EXECUTE_IF("rocksdb_init_failure_files_corruption",
                   { DBUG_RETURN(HA_EXIT_FAILURE); });
 
+#ifndef NDEBUG
+  if (rocksdb_debug_unsynced_data_loss) {
+    // Power loss simulation for tests: unsynced appends stay in memory.
+    rdb_unsynced_loss_fs = std::make_shared<rocksdb::FaultInjectionTestFS>(
+        rocksdb_db_options->env->GetFileSystem());
+    rdb_unsynced_loss_fs->SetInjectUnsyncedDataLoss(true);
+    static auto unsynced_loss_env =
+        std::make_shared<rocksdb::CompositeEnvWrapper>(rocksdb_db_options->env,
+                                                       rdb_unsynced_loss_fs);
+    rocksdb_db_options->env = unsynced_loss_env.get();
+    LogPluginErrMsg(INFORMATION_LEVEL, ER_LOG_PRINTF_MSG,
+                    "MyRocks: test: unsynced writes are lost on a crash");
+  }
+#endif
+
   // Validate the assumption about the size of ROCKSDB_SIZEOF_HIDDEN_PK_COLUMN.
   static_assert(sizeof(longlong) == 8, "Assuming that longlong is 8 bytes.");
 
@@ -10331,7 +10405,8 @@ int ha_rocksdb::create_key_defs(
     const TABLE &table_arg, Rdb_tbl_def &tbl_def_arg,
     const std::string &actual_user_table_name, bool is_dd_tbl,
     const TABLE *const old_table_arg /* = nullptr */,
-    const Rdb_tbl_def *const old_tbl_def_arg /* = nullptr */) const {
+    const Rdb_tbl_def *const old_tbl_def_arg /* = nullptr */,
+    bool reserve_index_ids /* = false */) const {
   DBUG_ENTER_FUNC();
 
   assert(table_arg.s != nullptr);
@@ -10411,8 +10486,8 @@ int ha_rocksdb::create_key_defs(
       generate the necessary new key definitions if any.
     */
     if (create_inplace_key_defs(table_arg, tbl_def_arg, *old_table_arg,
-                                *old_tbl_def_arg, cfs, ttl_duration,
-                                ttl_column)) {
+                                *old_tbl_def_arg, cfs, ttl_duration, ttl_column,
+                                reserve_index_ids)) {
       DBUG_RETURN(HA_EXIT_FAILURE);
     }
   }
@@ -10593,7 +10668,8 @@ bool ha_rocksdb::create_inplace_key_defs(
     const TABLE &table_arg, Rdb_tbl_def &tbl_def_arg,
     const TABLE &old_table_arg, const Rdb_tbl_def &old_tbl_def_arg,
     const std::array<key_def_cf_info, MAX_INDEXES + 1> &cfs,
-    uint64 ttl_duration, const std::string &ttl_column) const {
+    uint64 ttl_duration, const std::string &ttl_column,
+    bool reserve_index_ids) const {
   DBUG_TRACE;
 
   std::shared_ptr<Rdb_key_def> *const old_key_descr =
@@ -10648,7 +10724,8 @@ bool ha_rocksdb::create_inplace_key_defs(
               ->get_stats(gl_index_id),
           index_info.m_index_flags, ttl_rec_offset, ttl_duration);
     } else if (create_key_def(table_arg, i, tbl_def_arg, new_key_descr[i],
-                              cfs[i], ttl_duration, ttl_column)) {
+                              cfs[i], ttl_duration, ttl_column,
+                              false /* is_dd_tbl */, reserve_index_ids)) {
       return true;
     }
 
@@ -10812,13 +10889,24 @@ int ha_rocksdb::create_key_def(const TABLE &table_arg, uint i,
                                const struct key_def_cf_info &cf_info,
                                uint64 ttl_duration,
                                const std::string &ttl_column,
-                               bool is_dd_tbl /* = false */) const {
+                               bool is_dd_tbl /* = false */,
+                               bool reserve_index_id /* = false */) const {
   DBUG_ENTER_FUNC();
 
   assert(new_key_def == nullptr);
 
-  const uint index_id = ddl_manager.get_and_update_next_number(
-      cf_info.cf_handle->GetID(), is_dd_tbl);
+  const uint cf_id = cf_info.cf_handle->GetID();
+  const auto allocate = [&]() {
+    return ddl_manager.get_and_update_next_number(cf_id, is_dd_tbl);
+  };
+  // The id of an index that INPLACE ADD INDEX builds is reserved until its
+  // SST files are ingested (see Rdb_dict_manager::allocate_reserved_index_id).
+  const uint index_id =
+      reserve_index_id
+          ? dict_manager.get_dict_manager_selector_non_const(cf_id)
+                ->allocate_reserved_index_id(cf_id, ha_thd(), allocate)
+          : allocate();
+  DEBUG_SYNC(ha_thd(), "rocksdb_create_key_def_after_index_id_allocated");
   const uint16_t index_dict_version = Rdb_key_def::INDEX_INFO_VERSION_LATEST;
   uchar index_type;
   uint16_t kv_version;
@@ -11126,6 +11214,21 @@ int ha_rocksdb::create_table(const std::string &table_name,
   }
 
   m_pk_descr = m_key_descr_arr[pk_index(table_arg, *m_tbl_def)];
+
+  // Rows of the new table must not land between the key ranges of older
+  // indexes and of an INPLACE ADD INDEX that has not ingested its files yet
+  // (PS-11842): wait until such index builds with lower index ids finish.
+  if (!is_dd_tbl) {
+    for (uint i = 0; i < n_keys; i++) {
+      const GL_INDEX_ID gl_index_id = m_key_descr_arr[i]->get_gl_index_id();
+      if (dict_manager.get_dict_manager_selector_non_const(gl_index_id.cf_id)
+              ->wait_for_lower_reserved_index_ids(gl_index_id, ha_thd(),
+                                                  ha_thd())) {
+        err = HA_ERR_QUERY_INTERRUPTED;
+        goto error;
+      }
+    }
+  }
 
   if (auto_increment_value) {
     m_tbl_def->m_auto_incr_val = auto_increment_value;
@@ -14719,6 +14822,16 @@ void Rdb_drop_index_thread::run() {
     // make sure, no program error is returned
     assert(ret == 0 || ret == ETIMEDOUT);
     RDB_MUTEX_UNLOCK_CHECK(m_signal_mutex);
+#ifndef NDEBUG
+    rdb_dbug_pause_while_set("rocksdb_pause_drop_index_thread", "",
+                             [this]() { return m_killed != THD::NOT_KILLED; });
+    if (m_killed) {
+      // Shutdown ended the pause: stop without another drop pass, as the
+      // check after the wait above does. The mutex is held on loop exit.
+      RDB_MUTEX_LOCK_CHECK(m_signal_mutex);
+      break;
+    }
+#endif
     for (Rdb_dict_manager *local_dict_manager : dict_manager_list) {
       std::unordered_set<GL_INDEX_ID> indices;
       local_dict_manager->get_ongoing_drop_indexes(&indices);
@@ -16418,7 +16531,7 @@ bool ha_rocksdb::prepare_inplace_alter_table(
 
     if (create_key_defs(*altered_table, *new_tdef,
                         "" /*actual_user_table_name*/, false /*is_dd_tbl*/,
-                        table, m_tbl_def)) {
+                        table, m_tbl_def, true /* reserve_index_ids */)) {
       /* Delete the new key descriptors */
       delete[] new_key_descr;
 
@@ -16782,6 +16895,13 @@ int ha_rocksdb::inplace_populate_sk(
   });
 
   for (const auto &index : indexes) {
+    const GL_INDEX_ID gl_index_id = index->get_gl_index_id();
+    auto *const index_dict_manager =
+        dict_manager.get_dict_manager_selector_non_const(gl_index_id.cf_id);
+    // The index id reservation ends when the index is written or fails.
+    const auto release_reservation = create_scope_guard(
+        [&]() { index_dict_manager->release_reserved_index_id(gl_index_id); });
+
     // Skip populating partial indexes.
     if (index->is_partial_index() && !THDVAR(thd, bulk_load_partial_index))
       continue;
@@ -16841,6 +16961,15 @@ int ha_rocksdb::inplace_populate_sk(
     }
 
     ha_rnd_end();
+
+    // Index builds with lower index ids ingest first, so that no index
+    // created later has rows next to the key range of theirs (PS-11842).
+    DEBUG_SYNC(thd, "rocksdb_before_wait_for_reserved_index_ids");
+    if (index_dict_manager->wait_for_lower_reserved_index_ids(gl_index_id, thd,
+                                                              thd)) {
+      res = HA_ERR_QUERY_INTERRUPTED;
+      DBUG_RETURN(res);
+    }
 
     // Write this index without completing the bulk-load session, which spans
     // all the indexes and partitions of the ALTER.
@@ -16918,6 +17047,13 @@ bool ha_rocksdb::commit_inplace_alter_table(
       static_cast<Rdb_inplace_alter_ctx *>(ha_alter_info->handler_ctx);
 
   DEBUG_SYNC(ha_thd(), "rocksdb.commit_in_place_alter_table");
+
+  // Index ids reserved in prepare_inplace_alter_table() that were not
+  // released by inplace_populate_sk(), e.g. when the ALTER failed before it.
+  for (auto *local_dict_manager :
+       dict_manager.get_all_dict_manager_selector()) {
+    local_dict_manager->release_reserved_index_ids(ha_thd());
+  }
 
   /*
     A failed commit must report a SQL error before requesting rollback. Any
@@ -17735,7 +17871,8 @@ void Rdb_background_thread::run() {
     // whereas background writes to the wal file, but issues the syncs in a
     // background thread.
     if (rdb && (rocksdb_flush_log_at_trx_commit != FLUSH_LOG_SYNC) &&
-        !rocksdb_db_options->allow_mmap_writes) {
+        !rocksdb_db_options->allow_mmap_writes &&
+        !DBUG_EVALUATE_IF("rocksdb_skip_background_wal_sync", true, false)) {
       bool sync = rdb_sync_wal_supported();
       const rocksdb::Status s = rdb->FlushWAL(sync);
       if (!s.ok()) {
@@ -18522,6 +18659,54 @@ void rdb_handle_io_error(const rocksdb::Status status,
     }
   }
 }
+
+#ifndef NDEBUG
+/*
+  Test infrastructure for crash-point enumeration: decide whether the
+  durable write at site is the one that the session asked to be the last
+  one. Only calls made by a thread with a THD are counted, so background
+  threads are never affected and a test drives the counter
+  deterministically from its own session. The call that brings the
+  counter to zero logs a deterministic line; RDB_CRASH_POINT then aborts
+  the server before the write is executed.
+*/
+static thread_local std::string rdb_crash_detail_text;
+
+Rdb_crash_detail::Rdb_crash_detail(const std::string &detail) {
+  rdb_crash_detail_text = detail;
+}
+
+Rdb_crash_detail::~Rdb_crash_detail() { rdb_crash_detail_text.clear(); }
+
+bool rdb_crash_point(const char *site) {
+  THD *const thd = current_thd;
+  if (thd == nullptr) return false;
+  auto &nth = THDVAR(thd, debug_crash_on_nth_durable_write);
+  if (nth == 0) return false;
+  if (--nth != 0) return false;
+
+  LogPluginErrMsg(INFORMATION_LEVEL, ER_LOG_PRINTF_MSG,
+                  "MyRocks: crash-point hook fired at %s%s%s%s (nth durable "
+                  "write counter reached 0)",
+                  site, rdb_crash_detail_text.empty() ? "" : " [",
+                  rdb_crash_detail_text.c_str(),
+                  rdb_crash_detail_text.empty() ? "" : "]");
+  if (rdb_unsynced_loss_fs) {
+    // Power loss: also forget files whose directory entries were not
+    // synced, then die at once. Unsynced appends are lost with the process
+    // memory. SIGKILL rather than abort(): the fatal signal handler runs
+    // long enough for background threads to sync more data meanwhile.
+    const rocksdb::IOStatus s =
+        rdb_unsynced_loss_fs->DeleteFilesCreatedAfterLastDirSync(
+            rocksdb::IOOptions(), nullptr);
+    LogPluginErrMsg(INFORMATION_LEVEL, ER_LOG_PRINTF_MSG,
+                    "MyRocks: test: unsynced data dropped (%s)",
+                    s.ToString().c_str());
+    kill(getpid(), SIGKILL);
+  }
+  return true;
+}
+#endif  // !NDEBUG
 
 Rdb_dict_manager_selector *rdb_get_dict_manager(void) { return &dict_manager; }
 

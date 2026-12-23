@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <functional>
 #include <map>
 #include <string>
 #include <unordered_map>
@@ -1662,6 +1663,16 @@ class Rdb_dict_manager : public Ensure_initialized {
   uchar m_key_buf_max_dd_index_id[Rdb_key_def::INDEX_NUMBER_SIZE] = {0};
   rocksdb::Slice m_key_slice_max_dd_index_id;
 
+  /*
+    Index ids allocated by INPLACE ADD INDEX whose SST files are not ingested
+    yet, with the session that owns each of them (see
+    allocate_reserved_index_id()). Protected by m_reserved_mutex, which is
+    taken before the index id sequence mutex and never after it.
+  */
+  std::unordered_map<GL_INDEX_ID, const void *> m_reserved_index_ids;
+  mysql_mutex_t m_reserved_mutex;
+  mysql_cond_t m_reserved_cond;
+
   static void dump_index_id(uchar *const netbuf,
                             Rdb_key_def::DATA_DICT_TYPE dict_type,
                             const GL_INDEX_ID &gl_index_id);
@@ -1695,6 +1706,8 @@ class Rdb_dict_manager : public Ensure_initialized {
 
   inline void cleanup() {
     if (!initialized) return;
+    mysql_cond_destroy(&m_reserved_cond);
+    mysql_mutex_destroy(&m_reserved_mutex);
     mysql_mutex_destroy(&m_mutex);
   }
 
@@ -1718,6 +1731,29 @@ class Rdb_dict_manager : public Ensure_initialized {
   void delete_key(rocksdb::WriteBatchBase &batch,
                   const rocksdb::Slice &key) const;
   rocksdb::Iterator *new_iterator() const;
+
+  /*
+    Index id reservations for INPLACE ADD INDEX (PS-11842).
+
+    The SST files of a new index are ingested at the bottommost level only if
+    no file there spans the index's key range. A table or index created after
+    the new index's id was allocated, but before its files are ingested, gets
+    a higher id; once its rows are compacted together with rows of older
+    indexes, a bottommost file spans the new index's range. So the index id is
+    reserved when it is allocated, and until the reservation is released:
+    - CREATE TABLE of a table with a higher index id in the same column
+      family waits before it writes its definition;
+    - another ADD INDEX waits before it ingests an index with a higher id.
+    A session never waits for its own reservations, and waits only for ids
+    lower than its own lowest reserved id, so waits never form a cycle.
+  */
+  uint allocate_reserved_index_id(uint cf_id, const void *owner,
+                                  const std::function<uint()> &allocate);
+  void release_reserved_index_id(const GL_INDEX_ID &gl_index_id);
+  void release_reserved_index_ids(const void *owner);
+  /* Returns true if the wait was killed. */
+  bool wait_for_lower_reserved_index_ids(const GL_INDEX_ID &gl_index_id,
+                                         const void *owner, THD *thd);
 
   /* Internal Index id => CF */
   void add_or_update_index_cf_mapping(

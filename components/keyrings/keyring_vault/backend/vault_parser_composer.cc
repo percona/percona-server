@@ -18,6 +18,7 @@
 #include "vault_parser_composer.h"
 
 #include "components/keyrings/keyring_vault/config/config.h"
+#include "my_inttypes.h"
 #include "vault_base64.h"
 #include "vault_keys_container.h"
 
@@ -42,6 +43,7 @@
 #include <rapidjson/writer.h>
 
 #include <algorithm>
+#include <memory>
 
 namespace {
 const char errors_key[] = "errors";
@@ -403,17 +405,22 @@ ParseStatus Keyring_vault_parser_composer::parse_key_data(
 
   pfs_string value(value_node.GetString());
 
-  std::unique_ptr<char[]> decoded_key_data;
-  uint64 decoded_key_data_length = 0;
+  // An empty key is stored with an empty value
+  Sensitive_data key_data;
+  if (!value.empty()) {
+    std::unique_ptr<char[]> decoded_key_data;
+    uint64 decoded_key_data_length = 0;
 
-  if (Vault_base64::decode(value, decoded_key_data, &decoded_key_data_length)) {
-    LogComponentErr(ERROR_LEVEL, ER_KEYRING_LOGGER_ERROR_MSG,
-                    "Could not decode base64 key's value");
-    return ParseStatus::Fail;
+    if (Vault_base64::decode(value, decoded_key_data,
+                             &decoded_key_data_length)) {
+      LogComponentErr(ERROR_LEVEL, ER_KEYRING_LOGGER_ERROR_MSG,
+                      "Could not decode base64 key's value");
+      return ParseStatus::Fail;
+    }
+    key_data = Sensitive_data{decoded_key_data.get(), decoded_key_data_length};
   }
 
-  data->set_data(
-      Sensitive_data{decoded_key_data.get(), decoded_key_data_length});
+  data->set_data(key_data);
   data->set_type(type);
 
   return ParseStatus::Ok;

@@ -33,6 +33,7 @@ INCLUDE_DIRECTORIES(SYSTEM ${GMOCK_INCLUDE_DIRS})
 # Add tests
 SET(TESTS
   binary_log_funcs
+  event_type_as_string
   gno_intervals
   grow_calculator
   gtids

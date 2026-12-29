@@ -1,0 +1,113 @@
+--source include/have_component_keyring_kmip.inc
+
+# Test: configuration options whose JSON value has the wrong type
+#
+# - 'tls_peer_verification' and 'tls_hostname_verification' must be true or
+#   false, the other options must be strings or integers. An option whose
+#   value has another type makes the configuration invalid: the reload fails
+#   with an error that names the option, and the loaded keyring is kept.
+#
+# Needs the KMIP server of the suite (see ../README.md); KMIP_SERVER_CA must
+# validate its certificate, since one step sets tls_peer_verification to true.
+#
+# Every ALTER INSTANCE RELOAD KEYRING below writes a new configuration with a
+# new object group, so each reload starts with an empty keyring.
+
+--source ../inc/setup_component.inc
+
+CALL mtr.add_suppression("component_keyring_kmip reported: 'The value of option .* must be ");
+CALL mtr.add_suppression("The component is not initialized properly. Error: Failed to initialize or reinitialize keyring");
+
+--disable_query_log
+SET @object_group_before = (SELECT STATUS_VALUE FROM performance_schema.keyring_component_status WHERE STATUS_KEY = 'Object_group');
+--enable_query_log
+
+--echo #
+--echo # A string value of tls_peer_verification is refused
+--let $before = `SELECT MAX(LOGGED) FROM performance_schema.error_log`
+--let KMIP_COMPONENT_EXTRA_JSON = "tls_peer_verification": "true"
+--source ../inc/create_component_config.inc
+--error ER_RELOAD_KEYRING_FAILURE
+ALTER INSTANCE RELOAD KEYRING;
+--disable_query_log
+--eval SELECT PRIO, TRIM(TRAILING "'" FROM SUBSTRING(DATA, LOCATE('The value', DATA))) AS DATA FROM performance_schema.error_log WHERE LOGGED > '$before' AND DATA LIKE '%The value of option%'
+--enable_query_log
+--echo # The loaded keyring is kept
+--disable_query_log
+SELECT STATUS_VALUE = @object_group_before AS object_group_unchanged FROM performance_schema.keyring_component_status WHERE STATUS_KEY = 'Object_group';
+--enable_query_log
+SELECT STATUS_KEY, STATUS_VALUE FROM performance_schema.keyring_component_status
+  WHERE STATUS_KEY IN ('Component_status', 'Tls_peer_verification', 'Tls_hostname_verification');
+
+--echo #
+--echo # A number value of tls_hostname_verification is refused
+--let $before = `SELECT MAX(LOGGED) FROM performance_schema.error_log`
+--let KMIP_COMPONENT_EXTRA_JSON = "tls_peer_verification": false, "tls_hostname_verification": 1
+--source ../inc/create_component_config.inc
+--error ER_RELOAD_KEYRING_FAILURE
+ALTER INSTANCE RELOAD KEYRING;
+--disable_query_log
+--eval SELECT PRIO, TRIM(TRAILING "'" FROM SUBSTRING(DATA, LOCATE('The value', DATA))) AS DATA FROM performance_schema.error_log WHERE LOGGED > '$before' AND DATA LIKE '%The value of option%'
+SELECT STATUS_VALUE = @object_group_before AS object_group_unchanged FROM performance_schema.keyring_component_status WHERE STATUS_KEY = 'Object_group';
+--enable_query_log
+
+--echo #
+--echo # Integer options with values of other types are refused
+--let $before = `SELECT MAX(LOGGED) FROM performance_schema.error_log`
+--let KMIP_COMPONENT_EXTRA_JSON = "kmip_timeout_ms": "1000"
+--source ../inc/create_component_config.inc
+--error ER_RELOAD_KEYRING_FAILURE
+ALTER INSTANCE RELOAD KEYRING;
+--let KMIP_COMPONENT_EXTRA_JSON = "max_objects": -1
+--source ../inc/create_component_config.inc
+--error ER_RELOAD_KEYRING_FAILURE
+ALTER INSTANCE RELOAD KEYRING;
+--disable_query_log
+--eval SELECT PRIO, TRIM(TRAILING "'" FROM SUBSTRING(DATA, LOCATE('The value', DATA))) AS DATA FROM performance_schema.error_log WHERE LOGGED > '$before' AND DATA LIKE '%The value of option%' ORDER BY LOGGED
+SELECT STATUS_VALUE = @object_group_before AS object_group_unchanged FROM performance_schema.keyring_component_status WHERE STATUS_KEY = 'Object_group';
+--enable_query_log
+
+--echo #
+--echo # String options with values of other types are refused
+# create_component_config.inc always writes these options, so their values
+# are replaced in the file it wrote.
+--let $before = `SELECT MAX(LOGGED) FROM performance_schema.error_log`
+--let KMIP_COMPONENT_EXTRA_JSON =
+--let KMIP_COMPONENT_OPTION = object_group
+--let KMIP_COMPONENT_OPTION_JSON = 42
+--source ../inc/create_component_config.inc
+--source ../inc/replace_component_config_value.inc
+--error ER_RELOAD_KEYRING_FAILURE
+ALTER INSTANCE RELOAD KEYRING;
+--let KMIP_COMPONENT_OPTION = server_port
+--let KMIP_COMPONENT_OPTION_JSON = 5696
+--source ../inc/create_component_config.inc
+--source ../inc/replace_component_config_value.inc
+--error ER_RELOAD_KEYRING_FAILURE
+ALTER INSTANCE RELOAD KEYRING;
+--disable_query_log
+--eval SELECT PRIO, TRIM(TRAILING "'" FROM SUBSTRING(DATA, LOCATE('The value', DATA))) AS DATA FROM performance_schema.error_log WHERE LOGGED > '$before' AND DATA LIKE '%The value of option%' ORDER BY LOGGED
+SELECT STATUS_VALUE = @object_group_before AS object_group_unchanged FROM performance_schema.keyring_component_status WHERE STATUS_KEY = 'Object_group';
+--enable_query_log
+
+--echo #
+--echo # Values of the right types are accepted
+--let $before = `SELECT MAX(LOGGED) FROM performance_schema.error_log`
+--let KMIP_COMPONENT_EXTRA_JSON = "tls_peer_verification": true, "tls_hostname_verification": false, "kmip_timeout_ms": 4000, "max_objects": 1000
+--source ../inc/create_component_config.inc
+ALTER INSTANCE RELOAD KEYRING;
+SELECT STATUS_KEY, STATUS_VALUE FROM performance_schema.keyring_component_status
+  WHERE STATUS_KEY IN ('Component_status', 'Tls_peer_verification', 'Tls_hostname_verification', 'Kmip_timeout_ms', 'Max_objects');
+--disable_query_log
+--eval SELECT COUNT(*) AS type_errors FROM performance_schema.error_log WHERE LOGGED > '$before' AND DATA LIKE '%The value of option%'
+--enable_query_log
+
+--echo #
+--echo # Back to the configuration of the setup
+--let KMIP_COMPONENT_EXTRA_JSON =
+--source ../inc/create_component_config.inc
+ALTER INSTANCE RELOAD KEYRING;
+SELECT STATUS_KEY, STATUS_VALUE FROM performance_schema.keyring_component_status
+  WHERE STATUS_KEY = 'Component_status';
+
+--source ../inc/teardown_component.inc

@@ -41,6 +41,7 @@ EOF
 --let KMIP_COMPONENT_CONFIG_FILE = $CURRENT_DATADIR/$COMPONENT_NAME.cnf
 --let KMIP_COMPONENT_NAME_PART =
 --let KMIP_COMPONENT_ID_LENGTH = 24
+--let KMIP_COMPONENT_EXTRA_JSON =
 --source create_component_config.inc
 
 # Create local manifest file for current server instance

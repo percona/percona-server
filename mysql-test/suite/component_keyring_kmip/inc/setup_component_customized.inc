@@ -18,6 +18,7 @@
 --let KMIP_COMPONENT_CONFIG_FILE = $COMPONENT_DIR/$COMPONENT_NAME.cnf
 --let KMIP_COMPONENT_NAME_PART = customized
 --let KMIP_COMPONENT_ID_LENGTH = 16
+--let KMIP_COMPONENT_EXTRA_JSON =
 --source create_component_config.inc
 
 # Restart server with manifest file 

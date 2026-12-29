@@ -47,11 +47,12 @@ constexpr unsigned int max_dimensions = 16383;
 constexpr double prohibitive_cost = 1e100;
 
 enum class Metric {
-  kEuclidean,
-  kEuclideanSquared,
   kCosine,
   kDotProduct,
-  kManhattan
+  kEuclidean,
+  kEuclideanSquared,
+  kHamming,
+  kManhattan,
 };
 
 /** The name each Metric is spelled with in WITH(...). One table, so that
@@ -61,11 +62,12 @@ struct Metric_name {
   Metric metric;
 };
 inline constexpr Metric_name kMetrics[] = {
-    {"euclidean", Metric::kEuclidean},
-    {"euclidean_squared", Metric::kEuclideanSquared},
-    {"cosine", Metric::kCosine},
-    {"dot", Metric::kDotProduct},
-    {"manhattan", Metric::kManhattan},
+    {.name = "cosine", .metric = Metric::kCosine},
+    {.name = "dot", .metric = Metric::kDotProduct},
+    {.name = "euclidean_squared", .metric = Metric::kEuclideanSquared},
+    {.name = "euclidean", .metric = Metric::kEuclidean},
+    {.name = "hamming", .metric = Metric::kHamming},
+    {.name = "manhattan", .metric = Metric::kManhattan},
 };
 
 /** Maps a case-insensitive metric name to a Metric value.

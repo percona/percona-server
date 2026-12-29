@@ -22,29 +22,29 @@ ORDER BY DISTANCE(v, X'0000C07F000000000000000000000000', 'EUCLIDEAN') LIMIT 1;
 id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
 1	SIMPLE	t	NULL	ALL	NULL	NULL	NULL	NULL	#	#	Using filesort
 Warnings:
-Note	1003	/* select#1 */ select `test`.`t`.`id` AS `id` from `test`.`t` order by distance(`test`.`t`.`v`,0x0000c07f000000000000000000000000,'EUCLIDEAN') limit 1
+Note	1003	/* select#1 */ select `test`.`t`.`id` AS `id` from `test`.`t` order by vector_distance(`test`.`t`.`v`,0x0000c07f000000000000000000000000,'EUCLIDEAN') limit 1
 SELECT id FROM t
 ORDER BY DISTANCE(v, X'0000C07F000000000000000000000000', 'EUCLIDEAN') LIMIT 1;
-ERROR 22003: DOUBLE value is out of range in 'distance(`test`.`t`.`v`,0x0000c07f000000000000000000000000,'EUCLIDEAN')'
+ERROR 22003: DOUBLE value is out of range in 'vector_distance(`test`.`t`.`v`,0x0000c07f000000000000000000000000,'EUCLIDEAN')'
 SHOW WARNINGS;
 Level	Code	Message
-Error	1690	DOUBLE value is out of range in 'distance(`test`.`t`.`v`,0x0000c07f000000000000000000000000,'EUCLIDEAN')'
+Error	1690	DOUBLE value is out of range in 'vector_distance(`test`.`t`.`v`,0x0000c07f000000000000000000000000,'EUCLIDEAN')'
 SELECT id FROM t IGNORE INDEX (vk)
 ORDER BY DISTANCE(v, X'0000C07F000000000000000000000000', 'EUCLIDEAN') LIMIT 1;
-ERROR 22003: DOUBLE value is out of range in 'distance(`test`.`t`.`v`,0x0000c07f000000000000000000000000,'EUCLIDEAN')'
+ERROR 22003: DOUBLE value is out of range in 'vector_distance(`test`.`t`.`v`,0x0000c07f000000000000000000000000,'EUCLIDEAN')'
 SELECT id FROM t
 ORDER BY DISTANCE(v, X'000000000000807F0000000000000000', 'EUCLIDEAN') LIMIT 1;
-ERROR 22003: DOUBLE value is out of range in 'distance(`test`.`t`.`v`,0x000000000000807f0000000000000000,'EUCLIDEAN')'
+ERROR 22003: DOUBLE value is out of range in 'vector_distance(`test`.`t`.`v`,0x000000000000807f0000000000000000,'EUCLIDEAN')'
 SELECT id FROM t
 ORDER BY DISTANCE(v, X'000000000000000000000000000080FF', 'EUCLIDEAN') LIMIT 1;
-ERROR 22003: DOUBLE value is out of range in 'distance(`test`.`t`.`v`,0x000000000000000000000000000080ff,'EUCLIDEAN')'
+ERROR 22003: DOUBLE value is out of range in 'vector_distance(`test`.`t`.`v`,0x000000000000000000000000000080ff,'EUCLIDEAN')'
 # Through a user variable and a statement parameter.
 SET @q = X'0000C07F000000000000000000000000';
 SELECT id FROM t ORDER BY DISTANCE(v, @q, 'EUCLIDEAN') LIMIT 1;
-ERROR 22003: DOUBLE value is out of range in 'distance(`test`.`t`.`v`,(@`q`),'EUCLIDEAN')'
+ERROR 22003: DOUBLE value is out of range in 'vector_distance(`test`.`t`.`v`,(@`q`),'EUCLIDEAN')'
 PREPARE s FROM 'SELECT id FROM t ORDER BY DISTANCE(v, ?, ''EUCLIDEAN'') LIMIT 1';
 EXECUTE s USING @q;
-ERROR 22003: DOUBLE value is out of range in 'distance(`test`.`t`.`v`,?,'EUCLIDEAN')'
+ERROR 22003: DOUBLE value is out of range in 'vector_distance(`test`.`t`.`v`,?,'EUCLIDEAN')'
 SET @q = STRING_TO_VECTOR('[2,0,0,0]');
 EXECUTE s USING @q;
 id

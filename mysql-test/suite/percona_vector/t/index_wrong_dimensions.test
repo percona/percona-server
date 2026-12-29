@@ -188,10 +188,10 @@ INSERT INTO t1 (v) VALUES
 
 --echo # In plain projection and table scan scenarios DISTANCE detected
 --echo # mismatch and reported error even before the fix.
---error ER_WRONG_ARGUMENTS
+--error ER_DIMENSION_UNSUPPORTED
 SELECT id, DISTANCE(v, STRING_TO_VECTOR('[1,2,3]'), 'EUCLIDEAN') AS d FROM t1;
 
---error ER_WRONG_ARGUMENTS
+--error ER_DIMENSION_UNSUPPORTED
 SELECT id FROM t1 ORDER BY DISTANCE(v, STRING_TO_VECTOR('[1,2,3]'), 'EUCLIDEAN');
 
 --echo # For ORDER BY ... LIMIT n, which used vector-index path, mismatch

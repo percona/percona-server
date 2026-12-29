@@ -24,7 +24,8 @@ ERROR 42000: Incorrect parameter count in the call to native function 'DISTANCE'
 SELECT DISTANCE(TO_VECTOR("[1]"));
 ERROR 42000: Incorrect parameter count in the call to native function 'DISTANCE'
 SELECT DISTANCE(TO_VECTOR("[1]"), TO_VECTOR("[2]"));
-ERROR 42000: Incorrect parameter count in the call to native function 'DISTANCE'
+DISTANCE(TO_VECTOR("[1]"), TO_VECTOR("[2]"))
+1
 SELECT DISTANCE(TO_VECTOR("[1]"), TO_VECTOR("[2]"), "MANHATTAN");
 DISTANCE(TO_VECTOR("[1]"), TO_VECTOR("[2]"), "MANHATTAN")
 1
@@ -35,7 +36,7 @@ ERROR 42000: Incorrect parameter count in the call to native function 'DISTANCE'
 #
 # Only vectors or binary strings are allowed for first the two arguments.
 SELECT DISTANCE("[1]", TO_VECTOR("[2]"), "MANHATTAN");
-ERROR HY000: Incorrect arguments to distance
+ERROR HY000: Incorrect arguments to vector_distance
 SELECT DISTANCE(X'0000803F', TO_VECTOR("[2]"), "MANHATTAN");
 DISTANCE(X'0000803F', TO_VECTOR("[2]"), "MANHATTAN")
 1
@@ -46,9 +47,9 @@ SELECT DISTANCE(v1, TO_VECTOR("[2]"), "MANHATTAN") FROM t1 WHERE id = 0;
 DISTANCE(v1, TO_VECTOR("[2]"), "MANHATTAN")
 2
 SELECT DISTANCE(id, TO_VECTOR("[2]"), "MANHATTAN") FROM t1 WHERE id = 0;
-ERROR HY000: Incorrect arguments to distance
+ERROR HY000: Incorrect arguments to vector_distance
 SELECT DISTANCE(TO_VECTOR("[1]"), "[2]", "MANHATTAN");
-ERROR HY000: Incorrect arguments to distance
+ERROR HY000: Incorrect arguments to vector_distance
 SELECT DISTANCE(TO_VECTOR("[2]"), X'0000803F', "MANHATTAN");
 DISTANCE(TO_VECTOR("[2]"), X'0000803F', "MANHATTAN")
 1
@@ -56,13 +57,13 @@ SELECT DISTANCE(TO_VECTOR("[3]"), v1, "MANHATTAN") FROM t1 WHERE id = 1;
 DISTANCE(TO_VECTOR("[3]"), v1, "MANHATTAN")
 2
 SELECT DISTANCE(TO_VECTOR("[0]"), id, "MANHATTAN") FROM t1 WHERE id = 1;
-ERROR HY000: Incorrect arguments to distance
+ERROR HY000: Incorrect arguments to vector_distance
 # The third argument must be a string literal with value from the
 # fixed list of metric names.
 SELECT DISTANCE(TO_VECTOR("[1, 0]"), TO_VECTOR("[-1, 0]"), 1);
-ERROR HY000: Incorrect arguments to distance
+ERROR HY000: Incorrect arguments to vector_distance
 SELECT DISTANCE(TO_VECTOR("[1, 1]"), TO_VECTOR("[1, 0]"), CONCAT("EUCLI","DEAN"));
-ERROR HY000: Incorrect arguments to distance
+ERROR HY000: Incorrect arguments to vector_distance
 SELECT DISTANCE(TO_VECTOR("[1, 1]"), TO_VECTOR("[2, 0]"), "euclidean");
 DISTANCE(TO_VECTOR("[1, 1]"), TO_VECTOR("[2, 0]"), "euclidean")
 1.4142135623730951
@@ -70,19 +71,18 @@ SELECT DISTANCE(TO_VECTOR("[1, 1]"), TO_VECTOR("[3, 0]"), "EuClIdEaN");
 DISTANCE(TO_VECTOR("[1, 1]"), TO_VECTOR("[3, 0]"), "EuClIdEaN")
 2.23606797749979
 SELECT DISTANCE(TO_VECTOR("[1, 1]"), TO_VECTOR("[4, 0]"), X'4555434C494445414E');
-DISTANCE(TO_VECTOR("[1, 1]"), TO_VECTOR("[4, 0]"), X'4555434C494445414E')
-3.1622776601683795
+ERROR HY000: Incorrect arguments to vector_distance
 # Metric strings with embedded NUL must be rejected regardless of prefix match.
 SELECT DISTANCE(TO_VECTOR("[0, 0]"), TO_VECTOR("[1, 0]"), X'4555434C494445414E00');
-ERROR HY000: Incorrect arguments to distance
+ERROR HY000: Incorrect arguments to vector_distance
 SELECT DISTANCE(TO_VECTOR("[0, 0]"), TO_VECTOR("[1, 0]"), X'4555434C494445414E004A554E4B');
-ERROR HY000: Incorrect arguments to distance
+ERROR HY000: Incorrect arguments to vector_distance
 SELECT DISTANCE(TO_VECTOR("[0, 0]"), TO_VECTOR("[5, 0]"), "NOSUCHMETRIC");
-ERROR HY000: Incorrect arguments to distance
+ERROR HY000: Incorrect arguments to vector_distance
 SELECT DISTANCE(TO_VECTOR("[0, 0]"), TO_VECTOR("[6, 0]"), name) FROM t_metric_name WHERE id = 1;
-ERROR HY000: Incorrect arguments to distance
+ERROR HY000: Incorrect arguments to vector_distance
 SELECT DISTANCE(TO_VECTOR("[0, 0]"), TO_VECTOR("[7, 0]"), NULL);
-ERROR HY000: Incorrect arguments to distance
+ERROR HY000: Incorrect arguments to vector_distance
 #
 # 1.3) NULL arguments and nullability in metadata for result.
 #
@@ -100,9 +100,9 @@ DISTANCE(TO_VECTOR("[1, 1]"), v2, "MANHATTAN")
 NULL
 # The third argument doesn't allow NULL values in any form.
 SELECT DISTANCE(TO_VECTOR("[0, 0]"), TO_VECTOR("[1, 0]"), NULL);
-ERROR HY000: Incorrect arguments to distance
+ERROR HY000: Incorrect arguments to vector_distance
 SELECT DISTANCE(TO_VECTOR("[0, 0]"), TO_VECTOR("[1, 0]"), name) FROM t_metric_name WHERE id = 99;
-ERROR HY000: Incorrect arguments to distance
+ERROR HY000: Incorrect arguments to vector_distance
 # The result metadata should indicate that it is nullable.
 CREATE TABLE tt SELECT DISTANCE(TO_VECTOR("[1, 0]"), TO_VECTOR("[0, 1]"), "MANHATTAN") AS d;
 SHOW CREATE TABLE tt;
@@ -115,11 +115,11 @@ DROP TABLE tt;
 # 2) Test vector arguments length mismatch.
 #
 SELECT DISTANCE(TO_VECTOR("[1]"), TO_VECTOR("[1, 0]"), "MANHATTAN");
-ERROR HY000: Incorrect arguments to distance
+ERROR HY000: Unsupported number of coordinate dimensions in function vector_distance: Found 1, expected 2
 SELECT DISTANCE(v2, TO_VECTOR("[1]"), "MANHATTAN") FROM t1 WHERE id = 1;
-ERROR HY000: Incorrect arguments to distance
+ERROR HY000: Unsupported number of coordinate dimensions in function vector_distance: Found 2, expected 1
 SELECT DISTANCE(v1, v2, "MANHATTAN") FROM t1 WHERE id = 1;
-ERROR HY000: Incorrect arguments to distance
+ERROR HY000: Unsupported number of coordinate dimensions in function vector_distance: Found 1, expected 2
 #
 # Note that length check happens at runtime. This is well visible
 # when we have value stored in a vector field which is shorter than
@@ -128,14 +128,14 @@ SELECT DISTANCE(v1, v2, "MANHATTAN") FROM t1 WHERE id = 98;
 DISTANCE(v1, v2, "MANHATTAN")
 1
 SELECT DISTANCE(TO_VECTOR("[0, 0]"), v2, "MANHATTAN") FROM t1 WHERE id = 98;
-ERROR HY000: Incorrect arguments to distance
+ERROR HY000: Unsupported number of coordinate dimensions in function vector_distance: Found 2, expected 1
 # Binary-string BLOB arguments exceeding max_dimensions (16383) are rejected.
 # A BLOB column is used so the argument passes the resolve-time binary-charset
 # type check; the max_dimensions guard fires at runtime in val_real().
 CREATE TABLE t_oversized (v MEDIUMBLOB);
 INSERT INTO t_oversized VALUES (REPEAT(X'00000000', 16384));
 SELECT DISTANCE(v, v, "MANHATTAN") FROM t_oversized;
-ERROR HY000: Incorrect arguments to distance
+ERROR HY000: Incorrect arguments to vector_distance
 DROP TABLE t_oversized;
 #
 # 3) Some basic tests for different (from syntax PoV) variants of
@@ -314,11 +314,11 @@ DISTANCE(TO_VECTOR("[4, 5, 6]"), TO_VECTOR("[1, 2, 3]"), "MANHATTAN")
 # Special IEEE 754 float32 values: NaN, +Infinity, -Infinity.
 # NaN/Inf input elements raise ER_DATA_OUT_OF_RANGE for all metrics (POW/EXP convention).
 SELECT DISTANCE(X'0000C07F', X'00000000', "MANHATTAN");
-ERROR 22003: DOUBLE value is out of range in 'distance(0x0000c07f,0x00000000,'MANHATTAN')'
+ERROR 22003: DOUBLE value is out of range in 'vector_distance(0x0000c07f,0x00000000,'MANHATTAN')'
 SELECT DISTANCE(X'0000807F', X'00000000', "MANHATTAN");
-ERROR 22003: DOUBLE value is out of range in 'distance(0x0000807f,0x00000000,'MANHATTAN')'
+ERROR 22003: DOUBLE value is out of range in 'vector_distance(0x0000807f,0x00000000,'MANHATTAN')'
 SELECT DISTANCE(X'000080FF', X'00000000', "MANHATTAN");
-ERROR 22003: DOUBLE value is out of range in 'distance(0x000080ff,0x00000000,'MANHATTAN')'
+ERROR 22003: DOUBLE value is out of range in 'vector_distance(0x000080ff,0x00000000,'MANHATTAN')'
 # Lane layout coverage: elements are summed in 16-lane blocks plus a tail.
 # 16-dim: one block, no tail.
 SELECT DISTANCE(TO_VECTOR("[1,0,1,0,1,0,1,0,1,0,1,0,1,0,1,0]"),
@@ -348,7 +348,7 @@ DISTANCE(v1, TO_VECTOR("[2]"), "MANHATTAN")
 0
 DEALLOCATE PREPARE s1;
 PREPARE stmt FROM 'SELECT DISTANCE(v1, TO_VECTOR("[2]"), "?") FROM t1 WHERE id = 4';
-ERROR HY000: Incorrect arguments to distance
+ERROR HY000: Incorrect arguments to vector_distance
 PREPARE stmt FROM 'SELECT DISTANCE(v1, TO_VECTOR(?), "MANHATTAN") FROM t1 WHERE id = 4';
 SET @met="[2]";
 EXECUTE stmt USING @met;

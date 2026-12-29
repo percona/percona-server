@@ -33,6 +33,7 @@ SET(KEYRING_COMPONENT_COMMON_TESTS
   data_file
   iterator
   json_data_file_operations
+  json_data_parse
   json_data_reader
   json_data_writer
   operations

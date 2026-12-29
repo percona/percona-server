@@ -24,6 +24,7 @@
 #include <components/keyrings/common/data/data.h>
 #include <components/keyrings/common/data/meta.h>
 #include <components/keyrings/common/data/pfs_string.h>
+#include <components/keyrings/common/json_data/json_parse.h>
 
 #include <mysql/components/services/log_builtins.h> /* LogComponentErr */
 #include <mysqld_error.h>
@@ -60,6 +61,7 @@ const char deletion_time_key[] = "deletion_time";
 namespace keyring_vault::backend {
 
 using keyring_common::data::Sensitive_data;
+using keyring_common::json_data::parse_json;
 using keyring_vault::config::Vault_version_type;
 
 bool Keyring_vault_parser_composer::parse_mount_point_config(
@@ -82,13 +84,12 @@ bool Keyring_vault_parser_composer::parse_mount_point_config(
   }
   */
   rapidjson::Document doc;
-  doc.Parse(config_payload.c_str());
-  const rapidjson::Document &cdoc = doc;
-  if (cdoc.HasParseError()) {
+  if (parse_json(doc, config_payload.c_str())) {
     LogComponentErr(ERROR_LEVEL, ER_KEYRING_LOGGER_ERROR_MSG,
                     "Could not parse Vault Server mount config response.");
     return true;
   }
+  const rapidjson::Document &cdoc = doc;
   if (!cdoc.IsObject()) {
     LogComponentErr(ERROR_LEVEL, ER_KEYRING_LOGGER_ERROR_MSG,
                     "Vault Server mount config response is not an Object");
@@ -171,9 +172,8 @@ bool Keyring_vault_parser_composer::parse_mount_point_config(
 bool Keyring_vault_parser_composer::parse_errors(const pfs_string &payload,
                                                  pfs_string *errors) {
   rapidjson::Document doc;
-  doc.Parse(payload.c_str());
+  if (parse_json(doc, payload.c_str())) return true;
   const rapidjson::Document &cdoc = doc;
-  if (cdoc.HasParseError()) return true;
   if (!cdoc.IsObject()) return true;
   rapidjson::Document::ConstMemberIterator it = cdoc.FindMember(errors_key);
   if (it == cdoc.MemberEnd()) return false;
@@ -207,13 +207,12 @@ bool Keyring_vault_parser_composer::parse_keys(const pfs_string &payload,
    * We need to retrieve keys signatures from it
    */
   rapidjson::Document doc;
-  doc.Parse(payload.c_str());
-  const rapidjson::Document &cdoc = doc;
-  if (cdoc.HasParseError()) {
+  if (parse_json(doc, payload.c_str())) {
     LogComponentErr(ERROR_LEVEL, ER_KEYRING_LOGGER_ERROR_MSG,
                     "Could not parse Vault Server response.");
     return true;
   }
+  const rapidjson::Document &cdoc = doc;
   if (!cdoc.IsObject()) {
     LogComponentErr(ERROR_LEVEL, ER_KEYRING_LOGGER_ERROR_MSG,
                     "Vault Server response is not an Object");
@@ -315,13 +314,12 @@ bool Keyring_vault_parser_composer::parse_key_signature(
 ParseStatus Keyring_vault_parser_composer::parse_key_data(
     const pfs_string &payload, Data *data, Vault_version_type vault_version) {
   rapidjson::Document doc;
-  doc.Parse(payload.c_str());
-  const rapidjson::Document &cdoc = doc;
-  if (cdoc.HasParseError()) {
+  if (parse_json(doc, payload.c_str())) {
     LogComponentErr(ERROR_LEVEL, ER_KEYRING_LOGGER_ERROR_MSG,
                     "Could not parse Vault Server response.");
     return ParseStatus::Fail;
   }
+  const rapidjson::Document &cdoc = doc;
   if (!cdoc.IsObject()) {
     LogComponentErr(ERROR_LEVEL, ER_KEYRING_LOGGER_ERROR_MSG,
                     "Vault Server response is not an Object");

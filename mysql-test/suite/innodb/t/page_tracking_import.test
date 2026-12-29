@@ -1,0 +1,24 @@
+--source include/have_debug.inc
+
+# PS-12166: With one archive block, closing a full block and looking up the
+# next write position select the same block under the same mutex. The import
+# must wait for the archiver to flush it before storing the next page ID.
+# One archive block holds 2044 IDs; 128 MiB has at least 2048 pages at every
+# page size.
+INSTALL COMPONENT 'file://component_mysqlbackup';
+SELECT mysqlbackup_page_track_set(1) > 0 AS tracking_started;
+
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=InnoDB AUTOEXTEND_SIZE = 128M;
+INSERT INTO t1 VALUES (1), (2), (3);
+
+--source suite/innodb/include/import.inc
+
+SELECT mysqlbackup_page_track_set(0) > 0 AS tracking_stopped;
+DROP TABLE t1;
+UNINSTALL COMPONENT 'file://component_mysqlbackup';
+
+# Later tests reuse this datadir. The archiver thread still writes to
+# #ib_archive while it finishes the stop, so remove it with the server down.
+--source include/shutdown_mysqld.inc
+--force-rmdir $MYSQLD_DATADIR/#ib_archive
+--source include/start_mysqld.inc

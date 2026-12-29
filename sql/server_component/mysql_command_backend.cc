@@ -307,11 +307,18 @@ bool csi_advanced_command(MYSQL *mysql, enum enum_server_command command,
   }
 
   mysql_handle.mysql = mysql;
+  /*
+    The default consumer owns MYSQL::field_alloc, so we must end it before
+    clearing the client-visible metadata. Clearing field_count here prevents a
+    posterior command with no result from inheriting the previous result shape.
+  */
   if (mcs_extn->consumer_srv_data != nullptr) {
     ((class mysql_command_consumer_refs *)(command_consumer_srv))
         ->factory_srv->end(
             reinterpret_cast<SRV_CTX_H>(mcs_extn->consumer_srv_data));
   }
+  free_old_query(mysql);
+
   if (((class mysql_command_consumer_refs *)(command_consumer_srv))
           ->factory_srv->start(&srv_ctx_h, (MYSQL_H *)&mysql_handle)) {
     sprintf(*err_msg, "Could not create %s service",

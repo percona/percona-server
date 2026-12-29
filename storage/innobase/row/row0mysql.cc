@@ -1182,9 +1182,12 @@ handle_new_error:
         or update */
 
         trx_rollback_to_savepoint(trx, savept);
+
+        /* Undo the FTS operations recorded by this row operation
+        (e.g. by its foreign key cascades), but keep those of the
+        rows processed earlier by the same statement. */
         if (trx->fts_trx != nullptr) {
-          fts_savepoint_rollback_last_stmt(trx);
-          fts_savepoint_laststmt_refresh(trx);
+          fts_trx_row_undo_rollback(trx);
         }
       }
       /* MySQL will roll back the latest SQL statement */
@@ -2084,6 +2087,8 @@ static dberr_t row_insert_for_mysql_using_ins_graph(const byte *mysql_rec,
 
   savept = trx_savept_take(trx);
 
+  fts_trx_row_undo_start_recording(trx);
+
   thr = que_fork_get_first_thr(prebuilt->ins_graph);
 
   if (prebuilt->sql_stat_start) {
@@ -2898,6 +2903,8 @@ static dberr_t row_update_for_mysql_using_upd_graph(const byte *mysql_rec,
   the row id used as the clustered index key */
 
   savept = trx_savept_take(trx);
+
+  fts_trx_row_undo_start_recording(trx);
 
   thr = que_fork_get_first_thr(prebuilt->upd_graph);
 

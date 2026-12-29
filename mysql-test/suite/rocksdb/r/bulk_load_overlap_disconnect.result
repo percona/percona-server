@@ -1,0 +1,39 @@
+CALL mtr.add_suppression("Plugin rocksdb reported: 'Failed to bulk load");
+CALL mtr.add_suppression("finalizing last SST file while disconnecting");
+CREATE TABLE t1 (pk INT PRIMARY KEY, a INT) ENGINE=ROCKSDB;
+CREATE TABLE t2 (pk INT PRIMARY KEY, a INT) ENGINE=ROCKSDB;
+CREATE PROCEDURE bulk_insert(IN tbl VARCHAR(64))
+BEGIN
+DECLARE CONTINUE HANDLER FOR SQLEXCEPTION SET @insert_failed = 1;
+SET @insert_failed = 0;
+SET @stmt = CONCAT('INSERT INTO ', tbl, ' VALUES (5, 5), (20, 20)');
+PREPARE s FROM @stmt;
+EXECUTE s;
+DEALLOCATE PREPARE s;
+END|
+# Load rows 1 and 10 into each table with a finished bulk load
+SET SESSION rocksdb_bulk_load = 1;
+INSERT INTO t1 VALUES (1, 1), (10, 10);
+SET SESSION rocksdb_bulk_load = 0;
+SET SESSION rocksdb_bulk_load = 1;
+INSERT INTO t2 VALUES (1, 1), (10, 10);
+SET SESSION rocksdb_bulk_load = 0;
+# 1. Bulk load 5 and 20 into t1, then disconnect
+SET SESSION rocksdb_bulk_load = 1;
+CALL bulk_insert('t1');
+include/assert.inc [The lost load of t1 is counted]
+# The rows of the failed load are discarded as a whole
+SELECT * FROM t1;
+pk	a
+1	1
+10	10
+# 2. Bulk load 5 and 20 into t2, then shut the server down cleanly
+SET SESSION rocksdb_bulk_load = 1;
+CALL bulk_insert('t2');
+# restart
+SELECT * FROM t2;
+pk	a
+1	1
+10	10
+DROP PROCEDURE bulk_insert;
+DROP TABLE t1, t2;

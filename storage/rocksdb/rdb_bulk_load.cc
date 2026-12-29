@@ -277,6 +277,7 @@ void Rdb_bulk_load_context::clear_current_bulk_load() {
   m_bulk_load_index_registry.clear();
   m_curr_db_name.clear();
   m_curr_table_name.clear();
+  m_curr_num_rows = 0;
 };
 
 void Rdb_bulk_load_context::discard_index(GL_INDEX_ID index_id) {

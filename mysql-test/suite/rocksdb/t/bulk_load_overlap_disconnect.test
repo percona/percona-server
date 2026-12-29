@@ -1,0 +1,92 @@
+#
+# PS-12388: a bulk load whose rows overlap existing rows is discarded
+# silently when the session ends by a disconnect or a clean shutdown.
+#
+# A session with rocksdb_bulk_load=1 inserts rows whose key range overlaps
+# rows already in the table. The INSERTs return OK. At the end of the bulk
+# load the SST file cannot be ingested ("Global seqno is required, but
+# disabled") and the rows are discarded. SET rocksdb_bulk_load=0 reports this
+# with error 8001 (ER_OVERLAPPING_KEYS). When the session ends without that
+# SET, by a disconnect (e.g. a mysql client restoring a dump, PS-11921) or by
+# a clean shutdown, rocksdb_close_connection() finishes the bulk load and
+# nobody can be told with an error.
+#
+# Expected: such a lost load is reported in the error log with the table and
+# the number of rows lost, and counted in the status variable
+# rocksdb_bulk_load_failed_on_disconnect. The loaded rows are still discarded
+# as a whole; the test records that too.
+#
+# Related: PS-11791 (the same refusal hidden by FLUSH TABLES closing the
+# handler), PS-11921 (mysqldump restores end with the bulk load still on).
+#
+--source include/have_rocksdb.inc
+
+CALL mtr.add_suppression("Plugin rocksdb reported: 'Failed to bulk load");
+CALL mtr.add_suppression("finalizing last SST file while disconnecting");
+
+CREATE TABLE t1 (pk INT PRIMARY KEY, a INT) ENGINE=ROCKSDB;
+CREATE TABLE t2 (pk INT PRIMARY KEY, a INT) ENGINE=ROCKSDB;
+
+DELIMITER |;
+CREATE PROCEDURE bulk_insert(IN tbl VARCHAR(64))
+BEGIN
+  DECLARE CONTINUE HANDLER FOR SQLEXCEPTION SET @insert_failed = 1;
+  SET @insert_failed = 0;
+  SET @stmt = CONCAT('INSERT INTO ', tbl, ' VALUES (5, 5), (20, 20)');
+  PREPARE s FROM @stmt;
+  EXECUTE s;
+  DEALLOCATE PREPARE s;
+END|
+DELIMITER ;|
+
+--echo # Load rows 1 and 10 into each table with a finished bulk load
+SET SESSION rocksdb_bulk_load = 1;
+INSERT INTO t1 VALUES (1, 1), (10, 10);
+SET SESSION rocksdb_bulk_load = 0;
+SET SESSION rocksdb_bulk_load = 1;
+INSERT INTO t2 VALUES (1, 1), (10, 10);
+SET SESSION rocksdb_bulk_load = 0;
+
+--let $failed_before = query_get_value(SHOW GLOBAL STATUS LIKE 'rocksdb_bulk_load_failed_on_disconnect', Value, 1)
+
+--echo # 1. Bulk load 5 and 20 into t1, then disconnect
+--connect (con1, localhost, root,,)
+--let $con1_id = `SELECT CONNECTION_ID()`
+SET SESSION rocksdb_bulk_load = 1;
+CALL bulk_insert('t1');
+--disconnect con1
+--connection default
+# The thread instrument goes away only after THD::release_resources() has
+# closed the connection in the engine (rocksdb_close_connection()); the
+# processlist entry can go away earlier.
+let $wait_condition =
+  SELECT COUNT(*) = 0 FROM performance_schema.threads
+  WHERE processlist_id = $con1_id;
+--source include/wait_condition.inc
+
+--let $assert_text = The lost load of t1 is counted
+--let $assert_cond = [SHOW GLOBAL STATUS LIKE "rocksdb_bulk_load_failed_on_disconnect", Value, 1] = $failed_before + 1
+--source include/assert.inc
+
+--let SEARCH_FILE = $MYSQLTEST_VARDIR/log/mysqld.1.err
+--let SEARCH_PATTERN = finalizing last SST file while disconnecting: the bulk load of table `test`.`t1` with 2 rows is lost
+--source include/search_pattern_in_file.inc
+
+--echo # The rows of the failed load are discarded as a whole
+SELECT * FROM t1;
+
+--echo # 2. Bulk load 5 and 20 into t2, then shut the server down cleanly
+--connect (con2, localhost, root,,)
+SET SESSION rocksdb_bulk_load = 1;
+CALL bulk_insert('t2');
+--connection default
+--source include/restart_mysqld.inc
+--disconnect con2
+
+--let SEARCH_PATTERN = finalizing last SST file while disconnecting: the bulk load of table `test`.`t2` with 2 rows is lost
+--source include/search_pattern_in_file.inc
+
+SELECT * FROM t2;
+
+DROP PROCEDURE bulk_insert;
+DROP TABLE t1, t2;

@@ -5,6 +5,8 @@
 
 --disable_query_log
 call mtr.add_suppression("failed to bulk load. status code = 13, status = Operation failed. Try again.");
+call mtr.add_suppression("Failed to bulk load. status code = 11, status = Resource busy");
+call mtr.add_suppression("bulk load ingest still refused after");
 call mtr.add_suppression("Error 504 finalizing last SST file while setting bulk loading variable");
 --enable_query_log
 

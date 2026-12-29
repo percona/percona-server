@@ -1,0 +1,63 @@
+#
+# PS-11984 Deeply nested InnoDB FTS boolean sub-expressions overflow
+# the thread stack
+#
+CREATE TABLE t1 (a VARCHAR(200), FULLTEXT KEY (a)) ENGINE=InnoDB;
+INSERT INTO t1 VALUES ('gamma delta'), ('epsilon');
+CREATE TABLE t2 (a VARCHAR(200), FULLTEXT KEY (a) WITH PARSER ngram)
+ENGINE=InnoDB;
+INSERT INTO t2 VALUES ('gamma delta'), ('epsilon');
+# 32 nested sub-expressions are within the limit (FTS_MAX_NESTED_EXP).
+SET @q = CONCAT(REPEAT('(', 32), 'gamma', REPEAT(')', 32));
+SELECT a FROM t1 WHERE MATCH a AGAINST (@q IN BOOLEAN MODE);
+a
+gamma delta
+SELECT a FROM t1 WHERE MATCH a AGAINST (@q IN BOOLEAN MODE) LIMIT 1;
+a
+gamma delta
+SELECT a FROM t2 WHERE MATCH a AGAINST (@q IN BOOLEAN MODE);
+a
+gamma delta
+SET @q = CONCAT(REPEAT('+(', 32), 'gamma', REPEAT(')', 32));
+SELECT a FROM t1 WHERE MATCH a AGAINST (@q IN BOOLEAN MODE);
+a
+gamma delta
+# Deeper nesting is rejected by the limit. It must not overflow the
+# stack while the parse tree is checked, printed or freed.
+SET @q = CONCAT(REPEAT('(', 33), 'gamma', REPEAT(')', 33));
+SELECT a FROM t1 WHERE MATCH a AGAINST (@q IN BOOLEAN MODE);
+ERROR HY000: Too many nested sub-expressions in a full-text search
+SELECT a FROM t2 WHERE MATCH a AGAINST (@q IN BOOLEAN MODE);
+ERROR HY000: Too many nested sub-expressions in a full-text search
+# The default parser accepts up to about 5000 nesting levels.
+SET @q = CONCAT(REPEAT('(', 4000), 'gamma', REPEAT(')', 4000));
+SELECT a FROM t1 WHERE MATCH a AGAINST (@q IN BOOLEAN MODE);
+ERROR HY000: Too many nested sub-expressions in a full-text search
+SELECT a FROM t1 WHERE MATCH a AGAINST (@q IN BOOLEAN MODE) LIMIT 1;
+ERROR HY000: Too many nested sub-expressions in a full-text search
+SET @q = CONCAT(REPEAT('+(', 3000), 'gamma', REPEAT(')', 3000));
+SELECT a FROM t1 WHERE MATCH a AGAINST (@q IN BOOLEAN MODE);
+ERROR HY000: Too many nested sub-expressions in a full-text search
+SET @q = CONCAT('epsilon ', REPEAT('-(', 3000), 'gamma', REPEAT(')', 3000));
+SELECT a FROM t1 WHERE MATCH a AGAINST (@q IN BOOLEAN MODE);
+ERROR HY000: Too many nested sub-expressions in a full-text search
+# Deeper nesting is a parse error ("memory exhausted").
+SET @q = CONCAT(REPEAT('(', 20000), 'gamma', REPEAT(')', 20000));
+SELECT a FROM t1 WHERE MATCH a AGAINST (@q IN BOOLEAN MODE);
+ERROR 42000: memory exhausted
+# A plugin parser has no nesting limit of its own.
+SELECT a FROM t2 WHERE MATCH a AGAINST (@q IN BOOLEAN MODE);
+ERROR HY000: Too many nested sub-expressions in a full-text search
+SELECT a FROM t2 WHERE MATCH a AGAINST (@q IN BOOLEAN MODE) LIMIT 1;
+ERROR HY000: Too many nested sub-expressions in a full-text search
+SET @q = CONCAT(REPEAT('+(', 20000), 'gamma', REPEAT(')', 20000));
+SELECT a FROM t2 WHERE MATCH a AGAINST (@q IN BOOLEAN MODE);
+ERROR HY000: Too many nested sub-expressions in a full-text search
+SET @q = CONCAT('epsilon ', REPEAT('-(', 20000), 'gamma', REPEAT(')', 20000));
+SELECT a FROM t2 WHERE MATCH a AGAINST (@q IN BOOLEAN MODE);
+ERROR HY000: Too many nested sub-expressions in a full-text search
+# The server is still up.
+SELECT a FROM t1 WHERE MATCH a AGAINST ('+gamma' IN BOOLEAN MODE);
+a
+gamma delta
+DROP TABLE t1, t2;

@@ -32,6 +32,9 @@ this program; if not, write to the Free Software Foundation, Inc.,
  ***********************************************************************/
 
 #include <stdlib.h>
+#include <utility>
+#include <vector>
+
 #include "row0sel.h"
 
 #include "fts0ast.h"
@@ -274,58 +277,68 @@ fts_ast_node_t *fts_ast_create_node_subexp_list(
   return (node);
 }
 
-/** Free an expr list node elements. */
-static void fts_ast_free_list(fts_ast_node_t *node) /*!< in: ast node to free */
-{
-  ut_a(node->type == FTS_AST_LIST || node->type == FTS_AST_SUBEXP_LIST ||
-       node->type == FTS_AST_PARSER_PHRASE_LIST);
-
-  for (node = node->list.head; node != nullptr;
-       node = fts_ast_free_node(node)) {
-    /*!< No op */
-  }
-}
-
-/** Free a fts_ast_node_t instance.
+/** Free a fts_ast_node_t instance and all nodes below it.
  @return next node to free */
 fts_ast_node_t *fts_ast_free_node(
     fts_ast_node_t *node) /*!< in: the node to free */
 {
-  fts_ast_node_t *next_node;
+  /* Get the next node before freeing the node itself */
+  fts_ast_node_t *next_node = node->next;
 
-  switch (node->type) {
-    case FTS_AST_TEXT:
-      if (node->text.ptr) {
-        fts_ast_string_free(node->text.ptr);
-        node->text.ptr = nullptr;
-      }
-      break;
+  node->next = nullptr;
 
-    case FTS_AST_TERM:
-      if (node->term.ptr) {
-        fts_ast_string_free(node->term.ptr);
-        node->term.ptr = nullptr;
-      }
-      break;
+  /* The tree can be nested much deeper than FTS_MAX_NESTED_EXP, because
+  that limit is checked only when the query is executed, so free it
+  without recursion. The nodes still to be freed form one chain linked
+  through their next pointers, starting at node. */
+  while (node != nullptr) {
+    fts_ast_node_t *next = node->next;
 
-    case FTS_AST_LIST:
-    case FTS_AST_SUBEXP_LIST:
-    case FTS_AST_PARSER_PHRASE_LIST:
-      fts_ast_free_list(node);
-      node->list.head = node->list.tail = nullptr;
-      break;
+    switch (node->type) {
+      case FTS_AST_TEXT:
+        if (node->text.ptr) {
+          fts_ast_string_free(node->text.ptr);
+          node->text.ptr = nullptr;
+        }
+        break;
 
-    case FTS_AST_OPER:
-      break;
+      case FTS_AST_TERM:
+        if (node->term.ptr) {
+          fts_ast_string_free(node->term.ptr);
+          node->term.ptr = nullptr;
+        }
+        break;
 
-    default:
-      ut_error;
+      case FTS_AST_LIST:
+      case FTS_AST_SUBEXP_LIST:
+      case FTS_AST_PARSER_PHRASE_LIST:
+        /* Instead of freeing the children recursively, splice them into
+        the chain of nodes still to be freed, in front of the rest of it.
+        This needs no extra memory, and the same nodes are freed. */
+        if (node->list.head != nullptr) {
+          fts_ast_node_t *last = node->list.head;
+
+          while (last->next != nullptr) {
+            last = last->next;
+          }
+
+          last->next = next;
+          next = node->list.head;
+        }
+
+        node->list.head = node->list.tail = nullptr;
+        break;
+
+      case FTS_AST_OPER:
+        break;
+
+      default:
+        ut_error;
+    }
+
+    ut::free(node);
+    node = next;
   }
-
-  /*!< Get next node before freeing the node itself */
-  next_node = node->next;
-
-  ut::free(node);
 
   return (next_node);
 }
@@ -428,87 +441,108 @@ static void fts_ast_string_print(const fts_ast_string_t *ast_str) {
   printf("\n");
 }
 
-/** Print an ast node recursively. */
-static void fts_ast_node_print_recursive(
-    fts_ast_node_t *node, /*!< in: ast node to print */
-    ulint level)          /*!< in: recursive level */
-{
-  /* Print alignment blank */
-  for (ulint i = 0; i < level; i++) {
-    printf("  ");
-  }
-
-  switch (node->type) {
-    case FTS_AST_TEXT:
-      printf("TEXT: ");
-      fts_ast_string_print(node->text.ptr);
-      break;
-
-    case FTS_AST_TERM:
-      printf("TERM: ");
-      fts_ast_string_print(node->term.ptr);
-      break;
-
-    case FTS_AST_LIST:
-      printf("LIST: \n");
-
-      for (node = node->list.head; node; node = node->next) {
-        fts_ast_node_print_recursive(node, level + 1);
-      }
-      break;
-
-    case FTS_AST_SUBEXP_LIST:
-      printf("SUBEXP_LIST: \n");
-
-      for (node = node->list.head; node; node = node->next) {
-        fts_ast_node_print_recursive(node, level + 1);
-      }
-      break;
-
-    case FTS_AST_OPER:
-      printf("OPER: %d\n", node->oper);
-      break;
-
-    case FTS_AST_PARSER_PHRASE_LIST:
-      printf("PARSER_PHRASE_LIST: \n");
-
-      for (node = node->list.head; node; node = node->next) {
-        fts_ast_node_print_recursive(node, level + 1);
-      }
-      break;
-
-    default:
-      ut_error;
-  }
-}
-
-/** Print an ast node */
+/** Print an ast node and all nodes below it. */
 void fts_ast_node_print(fts_ast_node_t *node) /*!< in: ast node to print */
 {
-  fts_ast_node_print_recursive(node, 0);
+  using node_level_t = std::pair<fts_ast_node_t *, size_t>;
+
+  /* The tree can be nested much deeper than FTS_MAX_NESTED_EXP, so print
+  it without recursion. Nodes still to print, with their level; the next
+  one is at the back. */
+  std::vector<node_level_t> stack;
+  std::vector<fts_ast_node_t *> children;
+
+  stack.push_back(node_level_t(node, 0));
+
+  while (!stack.empty()) {
+    const size_t level = stack.back().second;
+
+    node = stack.back().first;
+    stack.pop_back();
+
+    /* Print alignment blank */
+    for (size_t i = 0; i < level; i++) {
+      printf("  ");
+    }
+
+    switch (node->type) {
+      case FTS_AST_TEXT:
+        printf("TEXT: ");
+        fts_ast_string_print(node->text.ptr);
+        break;
+
+      case FTS_AST_TERM:
+        printf("TERM: ");
+        fts_ast_string_print(node->term.ptr);
+        break;
+
+      case FTS_AST_LIST:
+      case FTS_AST_SUBEXP_LIST:
+      case FTS_AST_PARSER_PHRASE_LIST:
+        if (node->type == FTS_AST_LIST) {
+          printf("LIST: \n");
+        } else if (node->type == FTS_AST_SUBEXP_LIST) {
+          printf("SUBEXP_LIST: \n");
+        } else {
+          printf("PARSER_PHRASE_LIST: \n");
+        }
+
+        /* Push the children in reverse order, so that they are printed
+        in list order. */
+        children.clear();
+
+        for (fts_ast_node_t *child = node->list.head; child != nullptr;
+             child = child->next) {
+          children.push_back(child);
+        }
+
+        while (!children.empty()) {
+          stack.push_back(node_level_t(children.back(), level + 1));
+          children.pop_back();
+        }
+        break;
+
+      case FTS_AST_OPER:
+        printf("OPER: %d\n", node->oper);
+        break;
+
+      default:
+        ut_error;
+    }
+  }
 }
 
-/** Check only union operation involved in the node
+/** Check only union operation involved in the node.
 @param[in]      node    ast node to check
 @return true if the node contains only union else false. */
 bool fts_ast_node_check_union(fts_ast_node_t *node) {
-  if (node->type == FTS_AST_LIST || node->type == FTS_AST_SUBEXP_LIST) {
-    for (node = node->list.head; node; node = node->next) {
-      if (!fts_ast_node_check_union(node)) {
-        return (false);
-      }
-    }
+  /* This is called before FTS_MAX_NESTED_EXP is checked, and the tree can
+  be nested much deeper, so check it without recursion. Nodes still to
+  check: */
+  std::vector<fts_ast_node_t *> stack;
 
-  } else if (node->type == FTS_AST_PARSER_PHRASE_LIST) {
-    /* Phrase search for plugin parser */
-    return (false);
-  } else if (node->type == FTS_AST_OPER &&
-             (node->oper == FTS_IGNORE || node->oper == FTS_EXIST)) {
-    return (false);
-  } else if (node->type == FTS_AST_TEXT ||
-             node->type == FTS_AST_PARSER_PHRASE_LIST) {
-    /* Distance or phrase search query. */
-    return (false);
+  stack.push_back(node);
+
+  while (!stack.empty()) {
+    node = stack.back();
+    stack.pop_back();
+
+    if (node->type == FTS_AST_LIST || node->type == FTS_AST_SUBEXP_LIST) {
+      for (node = node->list.head; node; node = node->next) {
+        stack.push_back(node);
+      }
+
+    } else if (node->type == FTS_AST_PARSER_PHRASE_LIST) {
+      /* Phrase search for plugin parser */
+      return (false);
+    } else if (node->type == FTS_AST_OPER &&
+               (node->oper == FTS_IGNORE || node->oper == FTS_EXIST)) {
+      return (false);
+    } else if (node->type == FTS_AST_TEXT ||
+               node->type == FTS_AST_PARSER_PHRASE_LIST) {
+      /* Distance or phrase search query. */
+      return (false);
+    }
   }
 
   return (true);

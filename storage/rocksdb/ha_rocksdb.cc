@@ -33,6 +33,8 @@
 
 /* C++ standard header files */
 #include <inttypes.h>
+#include <signal.h>
+#include <unistd.h>
 #include <algorithm>
 #include <cassert>
 #include <deque>
@@ -334,6 +336,7 @@ static int rocksdb_create_checkpoint(const char *checkpoint_dir_raw) {
   rocksdb::Checkpoint *checkpoint;
   auto status = rocksdb::Checkpoint::Create(rdb, &checkpoint);
   if (status.ok()) {
+    RDB_CRASH_POINT("checkpoint");
     status = checkpoint->CreateCheckpoint(checkpoint_dir.c_str());
     delete checkpoint;
     if (status.ok()) {
@@ -761,6 +764,11 @@ static bool rocksdb_collect_sst_properties = true;
 static bool rocksdb_force_flush_memtable_now_var = true;
 static bool rocksdb_force_flush_memtable_and_lzero_now_var = false;
 static bool rocksdb_compact_lzero_now_var = false;
+static bool rocksdb_debug_unsynced_data_loss = false;
+#ifndef NDEBUG
+/* Set when rocksdb_debug_unsynced_data_loss wrapped the file system. */
+static std::shared_ptr<rocksdb::FaultInjectionTestFS> rdb_unsynced_loss_fs;
+#endif
 static bool rocksdb_cancel_manual_compactions_var = false;
 static bool rocksdb_enable_ttl = true;
 static bool rocksdb_enable_ttl_read_filtering = true;
@@ -2472,6 +2480,41 @@ static MYSQL_THDVAR_BOOL(verify_row_debug_checksums,
                          "Verify checksums when reading index/table records",
                          nullptr, nullptr, false /* default value */);
 
+/*
+  Crash-point enumeration hook (see rdb_crash_point()). It models a process
+  crash (abort), not a power loss: data already handed to the OS survives.
+  Caveats for test writers:
+  - The counter is a session variable, so SET GLOBAL arms every session
+    created afterwards, including replication applier and event threads,
+    not only the test connection. Use SET SESSION.
+  - A WAL flush ("flush_wal") that belongs to a binlog group commit runs on
+    the group-commit leader and is counted in the leader's counter, so with
+    concurrent sessions it is not necessarily counted in the session that
+    issued the statement.
+  - Only threads with a THD are counted. Background threads (compaction,
+    drop index, periodic WAL sync) are never affected.
+  - In release builds the variable exists but has no effect.
+*/
+static MYSQL_THDVAR_UINT(
+    debug_crash_on_nth_durable_write, PLUGIN_VAR_RQCMDARG,
+    "For testing, debug builds only: the N-th durable write made by this "
+    "session's thread (transaction prepare/commit, write batch commit, "
+    "bulk load ingest, WAL flush or checkpoint) aborts the server before it is "
+    "executed, after logging "
+    "which point fired. Every counted write decrements the value; 0 "
+    "disables the hook. A no-op in non-debug builds.",
+    nullptr, nullptr, /* default */ 0, /* min */ 0, /* max */ INT_MAX, 0);
+
+static MYSQL_SYSVAR_BOOL(
+    debug_unsynced_data_loss, rocksdb_debug_unsynced_data_loss,
+    PLUGIN_VAR_RQCMDARG | PLUGIN_VAR_READONLY,
+    "For testing, debug builds only: keep writes to RocksDB files in memory "
+    "until they are synced, so that a crash loses them as a power cut "
+    "would. A crash fired by rocksdb_debug_crash_on_nth_durable_write also "
+    "removes the files whose directory entries were not synced. A no-op in "
+    "non-debug builds.",
+    nullptr, nullptr, false);
+
 static MYSQL_THDVAR_BOOL(master_skip_tx_api,
                          PLUGIN_VAR_RQCMDARG | PLUGIN_VAR_HINTUPDATEABLE,
                          "Skipping holding any lock on row access. "
@@ -2922,6 +2965,8 @@ static struct SYS_VAR *rocksdb_system_variables[] = {
     MYSQL_SYSVAR(checksums_pct),
     MYSQL_SYSVAR(store_row_debug_checksums),
     MYSQL_SYSVAR(verify_row_debug_checksums),
+    MYSQL_SYSVAR(debug_crash_on_nth_durable_write),
+    MYSQL_SYSVAR(debug_unsynced_data_loss),
     MYSQL_SYSVAR(master_skip_tx_api),
 
 #if defined(ROCKSDB_INCLUDE_VALIDATE_TABLES) && ROCKSDB_INCLUDE_VALIDATE_TABLES
@@ -3995,6 +4040,7 @@ class Rdb_transaction {
 
     auto ctx = get_bulk_load_ctx();
     auto &bulk_load_index_registry = ctx->bulk_load_index_registry();
+    RDB_CRASH_POINT("bulk_load_ingest");
     rocksdb::Status s = rdb->IngestExternalFiles(args);
     if (!s.ok() &&
         bulk_load_index_registry.index_registered_in_sst_partitioner()) {
@@ -4014,6 +4060,7 @@ class Rdb_transaction {
         return s;
       }
       // try again after compaction
+      RDB_CRASH_POINT("bulk_load_ingest_retry");
       s = rdb->IngestExternalFiles(args);
     }
     return s;
@@ -4067,6 +4114,67 @@ class Rdb_transaction {
     }
     m_num_ongoing_bulk_load.store(ctx->num_bulk_load(),
                                   std::memory_order_relaxed);
+  }
+
+  enum class Partial_group_state { NEW, MATERIALIZED, LAZY };
+
+  /*
+    Find out whether a group of a partial index that a bulk load adds keys to
+    is materialized (it has a sentinel), has rows that are read lazily from
+    the primary key, or had no rows before the load. Readers do not
+    materialize a group of a table that is being bulk loaded, and the shared
+    lock on the sentinel waits for a reader that started to materialize it
+    before the load.
+  */
+  int get_partial_group_state(const Rdb_key_def &kd,
+                              const std::string &table_name,
+                              const rocksdb::Slice &prefix,
+                              Partial_group_state *state) {
+    std::string full_name;
+    if (rdb_normalize_tablename(table_name, &full_name) != HA_EXIT_SUCCESS)
+      return HA_ERR_KEY_NOT_FOUND;
+    const Rdb_tbl_def *const tbl_def = ddl_manager.find(full_name);
+    if (tbl_def == nullptr) return HA_ERR_KEY_NOT_FOUND;
+
+    // This session's transaction may not be started here, so lock the
+    // sentinel in a transaction of its own, which only reads.
+    rocksdb::TransactionOptions tx_opts;
+    tx_opts.lock_timeout = rdb_convert_sec_to_ms(get_timeout_sec());
+    const std::unique_ptr<rocksdb::Transaction> lock_tx(
+        rdb->BeginTransaction(rocksdb::WriteOptions(), tx_opts));
+    rocksdb::PinnableSlice value;
+    const rocksdb::Status s =
+        lock_tx->GetForUpdate(rocksdb::ReadOptions(), kd.get_cf(), prefix,
+                              &value, false /* exclusive */);
+    lock_tx->Rollback();
+    if (s.ok()) {
+      *state = Partial_group_state::MATERIALIZED;
+      return HA_EXIT_SUCCESS;
+    }
+    if (!s.IsNotFound()) return set_status_error(m_thd, s, kd, tbl_def);
+
+    // The partial group key parts are a prefix of the primary key.
+    const Rdb_key_def &pkd = *tbl_def->get_pk_def();
+    std::string pk_prefix = prefix.ToString();
+    uint tmp;
+    pkd.get_infimum_key(reinterpret_cast<uchar *>(pk_prefix.data()), &tmp);
+    const rocksdb::Slice pk_prefix_slice(pk_prefix);
+    rocksdb::ReadOptions read_opts;
+    read_opts.total_order_seek = true;
+    const std::unique_ptr<rocksdb::Iterator> it(
+        rdb->NewIterator(read_opts, pkd.get_cf()));
+    // In a reverse column family the keys of the prefix sort before it.
+    if (pkd.m_is_reverse_cf) {
+      it->SeekForPrev(pk_prefix_slice);
+    } else {
+      it->Seek(pk_prefix_slice);
+    }
+    if (!it->status().ok())
+      return set_status_error(m_thd, it->status(), pkd, tbl_def);
+    *state = it->Valid() && it->key().starts_with(pk_prefix_slice)
+                 ? Partial_group_state::LAZY
+                 : Partial_group_state::NEW;
+    return HA_EXIT_SUCCESS;
   }
 
   /* Finish bulk loading for all table handlers belongs to one connection */
@@ -4214,13 +4322,21 @@ class Rdb_transaction {
             THDVAR(m_thd, bulk_load_enable_unique_key_check);
 
         if (keydef->is_partial_index()) {
-          if (!THDVAR(m_thd, bulk_load_partial_index)) continue;
           // For partial indexes, we only want to materialize groups that reach
           // the materialization threshold. The idea is to buffer the rows up to
           // the threshold, and only actually insert the keys once we break the
           // threshold.
+          //
+          // An index build (table_arg) sees every row of a new index. A bulk
+          // load sees only its own rows: it adds its keys to a group that is
+          // already materialized, and writes none for a group that already
+          // has rows but no sentinel, which stays lazy (PS-12352).
+          // With bulk_load_partial_index=OFF, neither materializes a group.
+          const bool materialize_new = THDVAR(m_thd, bulk_load_partial_index);
+          if (table_arg && !materialize_new) continue;
           assert(!keydef->is_unique_sk());
           bool materialized = false;
+          auto group_state = Partial_group_state::NEW;
           rocksdb::Slice cur_prefix;
           std::vector<std::pair<rocksdb::Slice, rocksdb::Slice>> keys;
           MEM_ROOT mem_root;
@@ -4269,6 +4385,21 @@ class Rdb_transaction {
 
               // Set the current prefix.
               cur_prefix = rocksdb::Slice(key, cur_prefix_len);
+
+              if (!table_arg) {
+                rc2 = get_partial_group_state(*keydef, table_name, cur_prefix,
+                                              &group_state);
+                if (rc2) break;
+                if (group_state == Partial_group_state::NEW && !materialize_new)
+                  group_state = Partial_group_state::LAZY;
+              }
+            }
+
+            if (group_state == Partial_group_state::LAZY) continue;
+            if (group_state == Partial_group_state::MATERIALIZED) {
+              rc2 = sst_info->put(merge_key, merge_val);
+              if (rc2 != 0) break;
+              continue;
             }
 
             if (!materialized) {
@@ -5072,6 +5203,7 @@ class Rdb_transaction_impl : public Rdb_transaction {
       return false;
     }
 
+    RDB_CRASH_POINT("tx_prepare");
     s = m_rocksdb_tx->Prepare();
     if (!s.ok()) {
       std::string msg = "RocksDB error on COMMIT (Prepare): " + s.ToString();
@@ -5105,6 +5237,7 @@ class Rdb_transaction_impl : public Rdb_transaction {
     }
 
     release_snapshot();
+    RDB_CRASH_POINT("tx_commit");
     s = m_rocksdb_tx->Commit();
 #ifndef NDEBUG
     DBUG_EXECUTE_IF("myrocks_commit_io_error",
@@ -5627,6 +5760,7 @@ class Rdb_writebatch_impl : public Rdb_transaction {
 
     release_snapshot();
 
+    RDB_CRASH_POINT("wb_commit");
     s = rdb->Write(write_opts, optimize, m_batch.GetWriteBatch());
     if (!s.ok()) {
       rdb_handle_io_error(s, RDB_IO_ERROR_TX_COMMIT);
@@ -6407,6 +6541,7 @@ static bool rocksdb_flush_wal(handlerton *const hton MY_ATTRIBUTE((__unused__)),
     bool sync = rdb_sync_wal_supported() &&
                 (!binlog_group_flush ||
                  rocksdb_flush_log_at_trx_commit == FLUSH_LOG_SYNC);
+    RDB_CRASH_POINT("flush_wal");
     const rocksdb::Status s = rdb->FlushWAL(sync);
 
     if (!s.ok()) {
@@ -8372,6 +8507,21 @@ static int rocksdb_init_internal(void *const p) {
 
   DBUG_EXECUTE_IF("rocksdb_init_failure_files_corruption",
                   { DBUG_RETURN(HA_EXIT_FAILURE); });
+
+#ifndef NDEBUG
+  if (rocksdb_debug_unsynced_data_loss) {
+    // Power loss simulation for tests: unsynced appends stay in memory.
+    rdb_unsynced_loss_fs = std::make_shared<rocksdb::FaultInjectionTestFS>(
+        rocksdb_db_options->env->GetFileSystem());
+    rdb_unsynced_loss_fs->SetInjectUnsyncedDataLoss(true);
+    static auto unsynced_loss_env =
+        std::make_shared<rocksdb::CompositeEnvWrapper>(rocksdb_db_options->env,
+                                                       rdb_unsynced_loss_fs);
+    rocksdb_db_options->env = unsynced_loss_env.get();
+    LogPluginErrMsg(INFORMATION_LEVEL, ER_LOG_PRINTF_MSG,
+                    "MyRocks: test: unsynced writes are lost on a crash");
+  }
+#endif
 
   // Validate the assumption about the size of ROCKSDB_SIZEOF_HIDDEN_PK_COLUMN.
   static_assert(sizeof(longlong) == 8, "Assuming that longlong is 8 bytes.");
@@ -14719,6 +14869,16 @@ void Rdb_drop_index_thread::run() {
     // make sure, no program error is returned
     assert(ret == 0 || ret == ETIMEDOUT);
     RDB_MUTEX_UNLOCK_CHECK(m_signal_mutex);
+#ifndef NDEBUG
+    rdb_dbug_pause_while_set("rocksdb_pause_drop_index_thread", "",
+                             [this]() { return m_killed != THD::NOT_KILLED; });
+    if (m_killed) {
+      // Shutdown ended the pause: stop without another drop pass, as the
+      // check after the wait above does. The mutex is held on loop exit.
+      RDB_MUTEX_LOCK_CHECK(m_signal_mutex);
+      break;
+    }
+#endif
     for (Rdb_dict_manager *local_dict_manager : dict_manager_list) {
       std::unordered_set<GL_INDEX_ID> indices;
       local_dict_manager->get_ongoing_drop_indexes(&indices);
@@ -17735,7 +17895,8 @@ void Rdb_background_thread::run() {
     // whereas background writes to the wal file, but issues the syncs in a
     // background thread.
     if (rdb && (rocksdb_flush_log_at_trx_commit != FLUSH_LOG_SYNC) &&
-        !rocksdb_db_options->allow_mmap_writes) {
+        !rocksdb_db_options->allow_mmap_writes &&
+        !DBUG_EVALUATE_IF("rocksdb_skip_background_wal_sync", true, false)) {
       bool sync = rdb_sync_wal_supported();
       const rocksdb::Status s = rdb->FlushWAL(sync);
       if (!s.ok()) {
@@ -18522,6 +18683,54 @@ void rdb_handle_io_error(const rocksdb::Status status,
     }
   }
 }
+
+#ifndef NDEBUG
+/*
+  Test infrastructure for crash-point enumeration: decide whether the
+  durable write at site is the one that the session asked to be the last
+  one. Only calls made by a thread with a THD are counted, so background
+  threads are never affected and a test drives the counter
+  deterministically from its own session. The call that brings the
+  counter to zero logs a deterministic line; RDB_CRASH_POINT then aborts
+  the server before the write is executed.
+*/
+static thread_local std::string rdb_crash_detail_text;
+
+Rdb_crash_detail::Rdb_crash_detail(const std::string &detail) {
+  rdb_crash_detail_text = detail;
+}
+
+Rdb_crash_detail::~Rdb_crash_detail() { rdb_crash_detail_text.clear(); }
+
+bool rdb_crash_point(const char *site) {
+  THD *const thd = current_thd;
+  if (thd == nullptr) return false;
+  auto &nth = THDVAR(thd, debug_crash_on_nth_durable_write);
+  if (nth == 0) return false;
+  if (--nth != 0) return false;
+
+  LogPluginErrMsg(INFORMATION_LEVEL, ER_LOG_PRINTF_MSG,
+                  "MyRocks: crash-point hook fired at %s%s%s%s (nth durable "
+                  "write counter reached 0)",
+                  site, rdb_crash_detail_text.empty() ? "" : " [",
+                  rdb_crash_detail_text.c_str(),
+                  rdb_crash_detail_text.empty() ? "" : "]");
+  if (rdb_unsynced_loss_fs) {
+    // Power loss: also forget files whose directory entries were not
+    // synced, then die at once. Unsynced appends are lost with the process
+    // memory. SIGKILL rather than abort(): the fatal signal handler runs
+    // long enough for background threads to sync more data meanwhile.
+    const rocksdb::IOStatus s =
+        rdb_unsynced_loss_fs->DeleteFilesCreatedAfterLastDirSync(
+            rocksdb::IOOptions(), nullptr);
+    LogPluginErrMsg(INFORMATION_LEVEL, ER_LOG_PRINTF_MSG,
+                    "MyRocks: test: unsynced data dropped (%s)",
+                    s.ToString().c_str());
+    kill(getpid(), SIGKILL);
+  }
+  return true;
+}
+#endif  // !NDEBUG
 
 Rdb_dict_manager_selector *rdb_get_dict_manager(void) { return &dict_manager; }
 

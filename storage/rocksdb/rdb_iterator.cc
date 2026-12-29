@@ -23,6 +23,9 @@
 #include "sql/sql_class.h"
 #include "sql/thr_malloc.h"
 
+/* MyRocks includes */
+#include "./rdb_bulk_load.h"
+
 namespace myrocks {
 
 Rdb_iterator::~Rdb_iterator() {}
@@ -716,6 +719,17 @@ int Rdb_iterator_partial::materialize_prefix() {
   } else if (!s.IsNotFound()) {
     thd_proc_info(m_thd, old_proc_info);
     return rdb_tx_set_status_error(*tx, s, m_kd, m_tbl_def);
+  }
+
+  // The primary key does not have the rows of an unfinished bulk load of
+  // this table yet. Leave the group lazy: the end of the load does not write
+  // keys for a group without a sentinel (PS-12354). Checked under the lock, so
+  // a load that starts later waits for this group to be materialized.
+  if (rdb_is_table_bulk_loading(to_string_view(m_table->s->db),
+                                to_string_view(m_table->s->table_name))) {
+    rdb_tx_release_lock(tx, m_kd, cur_prefix_key, true /* force */);
+    thd_proc_info(m_thd, old_proc_info);
+    return HA_EXIT_SUCCESS;
   }
 
   rocksdb::WriteOptions options;

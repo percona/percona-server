@@ -18,6 +18,7 @@ status_key	status_value
 Component_name	component_keyring_vault
 Implementation_name	component_keyring_vault
 Component_status	Active
+vault_namespace	<NONE>
 SET GLOBAL innodb_redo_log_encrypt = 1;
 SELECT @@global.innodb_redo_log_encrypt ;
 @@global.innodb_redo_log_encrypt

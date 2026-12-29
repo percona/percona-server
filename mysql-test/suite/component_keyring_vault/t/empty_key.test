@@ -1,0 +1,54 @@
+--source include/have_component_keyring_vault.inc
+--source include/have_keyring_udf_plugin.inc
+# Test: a key stored with an empty value in Vault is loaded back as an empty
+# key, and the other keys are loaded with it.
+
+--let $vault_conf_mount_point_uuid = `SELECT UUID()`
+--source ../inc/parse_combination.inc
+
+# Create mount points
+--let $vault_conf_mount_point_suffix =
+--let $mount_point_service_op = CREATE
+--source ../inc/mount_point_service.inc
+
+--source ../inc/setup_component.inc
+
+--replace_regex /\.dll/.so/
+--eval INSTALL PLUGIN keyring_udf SONAME '$KEYRING_UDF'
+--replace_regex /\.dll/.so/
+--eval CREATE FUNCTION keyring_key_store RETURNS INTEGER SONAME '$KEYRING_UDF'
+--replace_regex /\.dll/.so/
+--eval CREATE FUNCTION keyring_key_fetch RETURNS STRING SONAME '$KEYRING_UDF'
+--replace_regex /\.dll/.so/
+--eval CREATE FUNCTION keyring_key_remove RETURNS INTEGER SONAME '$KEYRING_UDF'
+
+CREATE TABLE t1 (a INT) ENCRYPTION = 'Y';
+INSERT INTO t1 VALUES (1);
+
+--echo #
+--echo # An empty key is loaded back as an empty key
+SELECT keyring_key_store('empty_key', 'AES', '');
+SELECT keyring_key_store('good_key', 'AES', '0123456789ABCDEF');
+ALTER INSTANCE RELOAD KEYRING;
+SELECT STATUS_VALUE FROM performance_schema.keyring_component_status
+  WHERE STATUS_KEY = 'Component_status';
+SELECT KEY_ID, KEY_OWNER FROM performance_schema.keyring_keys
+  WHERE KEY_ID LIKE '%\\_key' ORDER BY KEY_ID;
+SELECT HEX(keyring_key_fetch('good_key')) AS good_key;
+SELECT * FROM t1;
+
+--echo #
+--echo # Cleanup
+SELECT keyring_key_remove('empty_key');
+SELECT keyring_key_remove('good_key');
+DROP TABLE t1;
+DROP FUNCTION keyring_key_store;
+DROP FUNCTION keyring_key_fetch;
+DROP FUNCTION keyring_key_remove;
+UNINSTALL PLUGIN keyring_udf;
+
+--source ../inc/teardown_component.inc
+
+# Delete mount points
+--let $mount_point_service_op = DELETE
+--source ../inc/mount_point_service.inc

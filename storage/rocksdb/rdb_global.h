@@ -400,6 +400,8 @@ struct st_global_stats {
       table_index_stats_result[TABLE_INDEX_STATS_RESULT_MAX];
 
   ib_counter_t<ulonglong, 64, RDB_INDEXER> covered_secondary_key_lookups;
+
+  ib_counter_t<ulonglong, 64, RDB_INDEXER> rows_skipped_missing_pk;
 };
 
 /* Struct used for exporting status to MySQL */
@@ -426,6 +428,8 @@ struct st_export_stats {
   ulonglong table_index_stats_req_queue_length;
 
   ulonglong covered_secondary_key_lookups;
+
+  ulonglong rows_skipped_missing_pk;
 };
 
 /* Struct used for exporting RocksDB memory status */

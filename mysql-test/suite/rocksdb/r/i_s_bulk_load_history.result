@@ -54,7 +54,7 @@ select TYPE, STATUS, RETURN_CODE, TABLE_COUNT, TABLES, SST_FILES from informatio
 TYPE	STATUS	RETURN_CODE	TABLE_COUNT	TABLES	SST_FILES
 SST_FILE_WRITER	COMPLETED	0	3	test.t1,test.t2,test.t3	6
 SST_FILE_WRITER	FAILED	504	1	test.t1	0
-SST_FILE_WRITER	COMPLETED	0	1	test.t2	2
+SST_FILE_WRITER	COMPLETED	0	1	test.t2	1
 
 set bulk load history size
 should remove old records when record count exceeds history size
@@ -62,7 +62,7 @@ set global rocksdb_bulk_load_history_size=2;
 select TYPE, STATUS, RETURN_CODE, TABLE_COUNT, TABLES, SST_FILES from information_schema.rocksdb_bulk_load_history;
 TYPE	STATUS	RETURN_CODE	TABLE_COUNT	TABLES	SST_FILES
 SST_FILE_WRITER	FAILED	504	1	test.t1	0
-SST_FILE_WRITER	COMPLETED	0	1	test.t2	2
+SST_FILE_WRITER	COMPLETED	0	1	test.t2	1
 
 set bulk load history size 0 should clear all completed records
 SET rocksdb_bulk_load_allow_sk=1;

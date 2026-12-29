@@ -33,6 +33,8 @@
 
 /* C++ standard header files */
 #include <inttypes.h>
+#include <signal.h>
+#include <unistd.h>
 #include <algorithm>
 #include <cassert>
 #include <deque>
@@ -334,6 +336,7 @@ static int rocksdb_create_checkpoint(const char *checkpoint_dir_raw) {
   rocksdb::Checkpoint *checkpoint;
   auto status = rocksdb::Checkpoint::Create(rdb, &checkpoint);
   if (status.ok()) {
+    RDB_CRASH_POINT("checkpoint");
     status = checkpoint->CreateCheckpoint(checkpoint_dir.c_str());
     delete checkpoint;
     if (status.ok()) {
@@ -761,6 +764,11 @@ static bool rocksdb_collect_sst_properties = true;
 static bool rocksdb_force_flush_memtable_now_var = true;
 static bool rocksdb_force_flush_memtable_and_lzero_now_var = false;
 static bool rocksdb_compact_lzero_now_var = false;
+static bool rocksdb_debug_unsynced_data_loss = false;
+#ifndef NDEBUG
+/* Set when rocksdb_debug_unsynced_data_loss wrapped the file system. */
+static std::shared_ptr<rocksdb::FaultInjectionTestFS> rdb_unsynced_loss_fs;
+#endif
 static bool rocksdb_cancel_manual_compactions_var = false;
 static bool rocksdb_enable_ttl = true;
 static bool rocksdb_enable_ttl_read_filtering = true;
@@ -1284,8 +1292,10 @@ static MYSQL_THDVAR_BOOL(
     rocksdb_check_bulk_load, nullptr, false);
 
 static MYSQL_THDVAR_BOOL(bulk_load_allow_sk, PLUGIN_VAR_RQCMDARG,
-                         "Allow bulk loading of sk keys during bulk-load. "
-                         "Can be changed only when bulk load is disabled.",
+                         "Deprecated, has no effect. A bulk load always "
+                         "loads the secondary keys of a table with a "
+                         "primary key, and never those of a table without "
+                         "one.",
                          /* Intentionally reuse unsorted's check function */
                          rocksdb_check_bulk_load_allow_unsorted, nullptr,
                          false);
@@ -2472,6 +2482,41 @@ static MYSQL_THDVAR_BOOL(verify_row_debug_checksums,
                          "Verify checksums when reading index/table records",
                          nullptr, nullptr, false /* default value */);
 
+/*
+  Crash-point enumeration hook (see rdb_crash_point()). It models a process
+  crash (abort), not a power loss: data already handed to the OS survives.
+  Caveats for test writers:
+  - The counter is a session variable, so SET GLOBAL arms every session
+    created afterwards, including replication applier and event threads,
+    not only the test connection. Use SET SESSION.
+  - A WAL flush ("flush_wal") that belongs to a binlog group commit runs on
+    the group-commit leader and is counted in the leader's counter, so with
+    concurrent sessions it is not necessarily counted in the session that
+    issued the statement.
+  - Only threads with a THD are counted. Background threads (compaction,
+    drop index, periodic WAL sync) are never affected.
+  - In release builds the variable exists but has no effect.
+*/
+static MYSQL_THDVAR_UINT(
+    debug_crash_on_nth_durable_write, PLUGIN_VAR_RQCMDARG,
+    "For testing, debug builds only: the N-th durable write made by this "
+    "session's thread (transaction prepare/commit, write batch commit, "
+    "bulk load ingest, WAL flush or checkpoint) aborts the server before it is "
+    "executed, after logging "
+    "which point fired. Every counted write decrements the value; 0 "
+    "disables the hook. A no-op in non-debug builds.",
+    nullptr, nullptr, /* default */ 0, /* min */ 0, /* max */ INT_MAX, 0);
+
+static MYSQL_SYSVAR_BOOL(
+    debug_unsynced_data_loss, rocksdb_debug_unsynced_data_loss,
+    PLUGIN_VAR_RQCMDARG | PLUGIN_VAR_READONLY,
+    "For testing, debug builds only: keep writes to RocksDB files in memory "
+    "until they are synced, so that a crash loses them as a power cut "
+    "would. A crash fired by rocksdb_debug_crash_on_nth_durable_write also "
+    "removes the files whose directory entries were not synced. A no-op in "
+    "non-debug builds.",
+    nullptr, nullptr, false);
+
 static MYSQL_THDVAR_BOOL(master_skip_tx_api,
                          PLUGIN_VAR_RQCMDARG | PLUGIN_VAR_HINTUPDATEABLE,
                          "Skipping holding any lock on row access. "
@@ -2922,6 +2967,8 @@ static struct SYS_VAR *rocksdb_system_variables[] = {
     MYSQL_SYSVAR(checksums_pct),
     MYSQL_SYSVAR(store_row_debug_checksums),
     MYSQL_SYSVAR(verify_row_debug_checksums),
+    MYSQL_SYSVAR(debug_crash_on_nth_durable_write),
+    MYSQL_SYSVAR(debug_unsynced_data_loss),
     MYSQL_SYSVAR(master_skip_tx_api),
 
 #if defined(ROCKSDB_INCLUDE_VALIDATE_TABLES) && ROCKSDB_INCLUDE_VALIDATE_TABLES
@@ -3995,6 +4042,7 @@ class Rdb_transaction {
 
     auto ctx = get_bulk_load_ctx();
     auto &bulk_load_index_registry = ctx->bulk_load_index_registry();
+    RDB_CRASH_POINT("bulk_load_ingest");
     rocksdb::Status s = rdb->IngestExternalFiles(args);
     if (!s.ok() &&
         bulk_load_index_registry.index_registered_in_sst_partitioner()) {
@@ -4014,6 +4062,7 @@ class Rdb_transaction {
         return s;
       }
       // try again after compaction
+      RDB_CRASH_POINT("bulk_load_ingest_retry");
       s = rdb->IngestExternalFiles(args);
     }
     return s;
@@ -4037,6 +4086,67 @@ class Rdb_transaction {
         table_handler->m_table_name, kd, get_rocksdb_tmpdir(),
         THDVAR(thd, merge_buf_size), THDVAR(thd, merge_combine_read_size),
         THDVAR(thd, merge_tmp_file_removal_delay_ms), key_merge);
+  }
+
+  /*
+    Whether this bulk load can write the keys of a secondary index of a table
+    with a primary key. The ingest of the load is refused if its files overlap
+    keys that the index already has, so only an index without data takes the
+    bulk load path, together with the primary key. An index that has data
+    keeps the write batch for the whole load (PS-11899). Decided at the first
+    key of the index in this load.
+  */
+  [[nodiscard]] int bulk_load_sk_allowed(const Rdb_key_def &kd,
+                                         const Rdb_tbl_def *tbl_def,
+                                         bool *allowed) {
+    auto *const ctx = get_bulk_load_ctx();
+    const GL_INDEX_ID id = kd.get_gl_index_id();
+    if (ctx->find_sk_path(id, allowed)) return HA_EXIT_SUCCESS;
+
+    uchar lo_buf[Rdb_key_def::INDEX_NUMBER_SIZE];
+    uchar hi_buf[Rdb_key_def::INDEX_NUMBER_SIZE];
+    uint size;
+    kd.get_infimum_key(lo_buf, &size);
+    kd.get_supremum_key(hi_buf, &size);
+    const rocksdb::Slice lo(reinterpret_cast<const char *>(lo_buf), size);
+    const rocksdb::Slice hi(reinterpret_cast<const char *>(hi_buf), size);
+
+    // Only keys of the index count, not SST files whose range merely spans
+    // it: the ingest of all indexes of the load is atomic, so an overlap with
+    // such a file fails the whole load and leaves the indexes consistent,
+    // while the write batch would commit the secondary keys without the rows.
+    bool has_data = false;
+
+    // Keys that are still in the memtables. The ingest also sees deleted keys
+    // there, which an iterator skips: count the memtable entries of the range.
+    {
+      // The range in the order of the column family.
+      const rocksdb::Range range =
+          kd.m_is_reverse_cf ? rocksdb::Range(hi, lo) : rocksdb::Range(lo, hi);
+      uint64_t count = 0;
+      uint64_t bytes = 0;
+      rdb->GetApproximateMemTableStats(kd.get_cf(), range, &count, &bytes);
+      has_data = count > 0;
+    }
+    if (!has_data) {
+      rocksdb::ReadOptions read_opts;
+      read_opts.total_order_seek = true;
+      const std::unique_ptr<rocksdb::Iterator> it(
+          rdb->NewIterator(read_opts, kd.get_cf()));
+      // In a reverse column family the keys of the index sort before it.
+      if (kd.m_is_reverse_cf) {
+        it->SeekForPrev(lo);
+      } else {
+        it->Seek(lo);
+      }
+      if (!it->status().ok())
+        return set_status_error(m_thd, it->status(), kd, tbl_def);
+      has_data = it->Valid() && it->key().starts_with(lo);
+    }
+
+    *allowed = !has_data;
+    ctx->set_sk_path(id, *allowed);
+    return HA_EXIT_SUCCESS;
   }
 
   int finish_bulk_load(bool *is_critical_error = nullptr,
@@ -4067,6 +4177,67 @@ class Rdb_transaction {
     }
     m_num_ongoing_bulk_load.store(ctx->num_bulk_load(),
                                   std::memory_order_relaxed);
+  }
+
+  enum class Partial_group_state { NEW, MATERIALIZED, LAZY };
+
+  /*
+    Find out whether a group of a partial index that a bulk load adds keys to
+    is materialized (it has a sentinel), has rows that are read lazily from
+    the primary key, or had no rows before the load. Readers do not
+    materialize a group of a table that is being bulk loaded, and the shared
+    lock on the sentinel waits for a reader that started to materialize it
+    before the load.
+  */
+  int get_partial_group_state(const Rdb_key_def &kd,
+                              const std::string &table_name,
+                              const rocksdb::Slice &prefix,
+                              Partial_group_state *state) {
+    std::string full_name;
+    if (rdb_normalize_tablename(table_name, &full_name) != HA_EXIT_SUCCESS)
+      return HA_ERR_KEY_NOT_FOUND;
+    const Rdb_tbl_def *const tbl_def = ddl_manager.find(full_name);
+    if (tbl_def == nullptr) return HA_ERR_KEY_NOT_FOUND;
+
+    // This session's transaction may not be started here, so lock the
+    // sentinel in a transaction of its own, which only reads.
+    rocksdb::TransactionOptions tx_opts;
+    tx_opts.lock_timeout = rdb_convert_sec_to_ms(get_timeout_sec());
+    const std::unique_ptr<rocksdb::Transaction> lock_tx(
+        rdb->BeginTransaction(rocksdb::WriteOptions(), tx_opts));
+    rocksdb::PinnableSlice value;
+    const rocksdb::Status s =
+        lock_tx->GetForUpdate(rocksdb::ReadOptions(), kd.get_cf(), prefix,
+                              &value, false /* exclusive */);
+    lock_tx->Rollback();
+    if (s.ok()) {
+      *state = Partial_group_state::MATERIALIZED;
+      return HA_EXIT_SUCCESS;
+    }
+    if (!s.IsNotFound()) return set_status_error(m_thd, s, kd, tbl_def);
+
+    // The partial group key parts are a prefix of the primary key.
+    const Rdb_key_def &pkd = *tbl_def->get_pk_def();
+    std::string pk_prefix = prefix.ToString();
+    uint tmp;
+    pkd.get_infimum_key(reinterpret_cast<uchar *>(pk_prefix.data()), &tmp);
+    const rocksdb::Slice pk_prefix_slice(pk_prefix);
+    rocksdb::ReadOptions read_opts;
+    read_opts.total_order_seek = true;
+    const std::unique_ptr<rocksdb::Iterator> it(
+        rdb->NewIterator(read_opts, pkd.get_cf()));
+    // In a reverse column family the keys of the prefix sort before it.
+    if (pkd.m_is_reverse_cf) {
+      it->SeekForPrev(pk_prefix_slice);
+    } else {
+      it->Seek(pk_prefix_slice);
+    }
+    if (!it->status().ok())
+      return set_status_error(m_thd, it->status(), pkd, tbl_def);
+    *state = it->Valid() && it->key().starts_with(pk_prefix_slice)
+                 ? Partial_group_state::LAZY
+                 : Partial_group_state::NEW;
+    return HA_EXIT_SUCCESS;
   }
 
   /* Finish bulk loading for all table handlers belongs to one connection */
@@ -4214,13 +4385,21 @@ class Rdb_transaction {
             THDVAR(m_thd, bulk_load_enable_unique_key_check);
 
         if (keydef->is_partial_index()) {
-          if (!THDVAR(m_thd, bulk_load_partial_index)) continue;
           // For partial indexes, we only want to materialize groups that reach
           // the materialization threshold. The idea is to buffer the rows up to
           // the threshold, and only actually insert the keys once we break the
           // threshold.
+          //
+          // An index build (table_arg) sees every row of a new index. A bulk
+          // load sees only its own rows: it adds its keys to a group that is
+          // already materialized, and writes none for a group that already
+          // has rows but no sentinel, which stays lazy (PS-12352).
+          // With bulk_load_partial_index=OFF, neither materializes a group.
+          const bool materialize_new = THDVAR(m_thd, bulk_load_partial_index);
+          if (table_arg && !materialize_new) continue;
           assert(!keydef->is_unique_sk());
           bool materialized = false;
+          auto group_state = Partial_group_state::NEW;
           rocksdb::Slice cur_prefix;
           std::vector<std::pair<rocksdb::Slice, rocksdb::Slice>> keys;
           MEM_ROOT mem_root;
@@ -4269,6 +4448,21 @@ class Rdb_transaction {
 
               // Set the current prefix.
               cur_prefix = rocksdb::Slice(key, cur_prefix_len);
+
+              if (!table_arg) {
+                rc2 = get_partial_group_state(*keydef, table_name, cur_prefix,
+                                              &group_state);
+                if (rc2) break;
+                if (group_state == Partial_group_state::NEW && !materialize_new)
+                  group_state = Partial_group_state::LAZY;
+              }
+            }
+
+            if (group_state == Partial_group_state::LAZY) continue;
+            if (group_state == Partial_group_state::MATERIALIZED) {
+              rc2 = sst_info->put(merge_key, merge_val);
+              if (rc2 != 0) break;
+              continue;
             }
 
             if (!materialized) {
@@ -4476,6 +4670,8 @@ class Rdb_transaction {
           "SST Tracing: Calling IngestExternalFile with '%zu' files",
           file_count);
     }
+
+    DEBUG_SYNC(m_thd, "rocksdb.bulk_load_before_ingest");
 
     const rocksdb::Status s = ingest_bulk_load_files(args);
     if (trace_sst_api) {
@@ -5072,6 +5268,7 @@ class Rdb_transaction_impl : public Rdb_transaction {
       return false;
     }
 
+    RDB_CRASH_POINT("tx_prepare");
     s = m_rocksdb_tx->Prepare();
     if (!s.ok()) {
       std::string msg = "RocksDB error on COMMIT (Prepare): " + s.ToString();
@@ -5105,6 +5302,7 @@ class Rdb_transaction_impl : public Rdb_transaction {
     }
 
     release_snapshot();
+    RDB_CRASH_POINT("tx_commit");
     s = m_rocksdb_tx->Commit();
 #ifndef NDEBUG
     DBUG_EXECUTE_IF("myrocks_commit_io_error",
@@ -5627,6 +5825,7 @@ class Rdb_writebatch_impl : public Rdb_transaction {
 
     release_snapshot();
 
+    RDB_CRASH_POINT("wb_commit");
     s = rdb->Write(write_opts, optimize, m_batch.GetWriteBatch());
     if (!s.ok()) {
       rdb_handle_io_error(s, RDB_IO_ERROR_TX_COMMIT);
@@ -6280,10 +6479,7 @@ static int rocksdb_close_connection(handlerton *const hton, THD *const thd) {
   Rdb_transaction *tx = get_tx_from_thd(thd);
   if (tx != nullptr) {
     // Finish a pending bulk load as SET rocksdb_bulk_load=0 would. Dumps
-    // restored by the mysql client rely on it, and with
-    // rocksdb_bulk_load_allow_sk=OFF the secondary keys of the loaded rows are
-    // already committed, so discarding the primary key data would leave the
-    // table inconsistent.
+    // restored by the mysql client rely on it.
     bool is_critical_error;
     const int rc = tx->finish_bulk_load(&is_critical_error, false);
     if (rc != 0 && is_critical_error) {
@@ -6407,6 +6603,7 @@ static bool rocksdb_flush_wal(handlerton *const hton MY_ATTRIBUTE((__unused__)),
     bool sync = rdb_sync_wal_supported() &&
                 (!binlog_group_flush ||
                  rocksdb_flush_log_at_trx_commit == FLUSH_LOG_SYNC);
+    RDB_CRASH_POINT("flush_wal");
     const rocksdb::Status s = rdb->FlushWAL(sync);
 
     if (!s.ok()) {
@@ -8372,6 +8569,21 @@ static int rocksdb_init_internal(void *const p) {
 
   DBUG_EXECUTE_IF("rocksdb_init_failure_files_corruption",
                   { DBUG_RETURN(HA_EXIT_FAILURE); });
+
+#ifndef NDEBUG
+  if (rocksdb_debug_unsynced_data_loss) {
+    // Power loss simulation for tests: unsynced appends stay in memory.
+    rdb_unsynced_loss_fs = std::make_shared<rocksdb::FaultInjectionTestFS>(
+        rocksdb_db_options->env->GetFileSystem());
+    rdb_unsynced_loss_fs->SetInjectUnsyncedDataLoss(true);
+    static auto unsynced_loss_env =
+        std::make_shared<rocksdb::CompositeEnvWrapper>(rocksdb_db_options->env,
+                                                       rdb_unsynced_loss_fs);
+    rocksdb_db_options->env = unsynced_loss_env.get();
+    LogPluginErrMsg(INFORMATION_LEVEL, ER_LOG_PRINTF_MSG,
+                    "MyRocks: test: unsynced writes are lost on a crash");
+  }
+#endif
 
   // Validate the assumption about the size of ROCKSDB_SIZEOF_HIDDEN_PK_COLUMN.
   static_assert(sizeof(longlong) == 8, "Assuming that longlong is 8 bytes.");
@@ -13433,7 +13645,15 @@ int ha_rocksdb::update_write_sk(const TABLE *const table_arg,
     }
   }
 
-  if (kd.is_partial_index() && !bulk_load_sk) {
+  // A secondary key of an INSERT takes the bulk load path only if its index
+  // has no data yet.
+  bool bulk_load = bulk_load_sk;
+  if (bulk_load && row_info.old_data == nullptr) {
+    rc = row_info.tx->bulk_load_sk_allowed(kd, m_tbl_def, &bulk_load);
+    if (rc != HA_EXIT_SUCCESS) return rc;
+  }
+
+  if (kd.is_partial_index() && !bulk_load) {
     rc = check_partial_index_prefix(table_arg, kd, row_info.tx,
                                     row_info.new_data);
     if (rc == HA_ERR_KEY_NOT_FOUND) {
@@ -13450,7 +13670,7 @@ int ha_rocksdb::update_write_sk(const TABLE *const table_arg,
       rocksdb::Slice(reinterpret_cast<const char *>(m_sk_tails.ptr()),
                      m_sk_tails.get_current_pos());
 
-  if (bulk_load_sk && row_info.old_data == nullptr) {
+  if (bulk_load && row_info.old_data == nullptr) {
     rc = bulk_load_key(row_info.tx, kd, new_key_slice, new_value_slice, true);
   } else {
     row_info.tx->get_indexed_write_batch().Put(kd.get_cf(), new_key_slice,
@@ -13480,11 +13700,15 @@ int ha_rocksdb::update_write_indexes(const struct update_row_info &row_info,
     return rc;
   }
 
-  // Update the remaining indexes. Allow bulk loading only if
-  // allow_sk is enabled
+  // All keys of a row take the same path as its primary key: a bulk load
+  // writes the secondary keys of a table with an explicit primary key to the
+  // load as well, and with a hidden primary key, which is not bulk loaded,
+  // all keys go through the write batch. Otherwise a rollback, a failed
+  // ingest or a crash leaves the indexes inconsistent (PS-11899, PS-12218).
+  // A secondary index that already has data cannot be ingested and keeps the
+  // write batch (update_write_sk()). rocksdb_bulk_load_allow_sk is not read.
   bulk_load_sk = rocksdb_enable_bulk_load_api &&
-                 THDVAR(table->in_use, bulk_load) &&
-                 THDVAR(table->in_use, bulk_load_allow_sk);
+                 THDVAR(table->in_use, bulk_load) && !has_hidden_pk(*table);
   for (uint key_id = 0; key_id < m_tbl_def->m_key_count; key_id++) {
     if (is_pk(key_id, *table, *m_tbl_def)) {
       continue;
@@ -14719,6 +14943,16 @@ void Rdb_drop_index_thread::run() {
     // make sure, no program error is returned
     assert(ret == 0 || ret == ETIMEDOUT);
     RDB_MUTEX_UNLOCK_CHECK(m_signal_mutex);
+#ifndef NDEBUG
+    rdb_dbug_pause_while_set("rocksdb_pause_drop_index_thread", "",
+                             [this]() { return m_killed != THD::NOT_KILLED; });
+    if (m_killed) {
+      // Shutdown ended the pause: stop without another drop pass, as the
+      // check after the wait above does. The mutex is held on loop exit.
+      RDB_MUTEX_LOCK_CHECK(m_signal_mutex);
+      break;
+    }
+#endif
     for (Rdb_dict_manager *local_dict_manager : dict_manager_list) {
       std::unordered_set<GL_INDEX_ID> indices;
       local_dict_manager->get_ongoing_drop_indexes(&indices);
@@ -17735,7 +17969,8 @@ void Rdb_background_thread::run() {
     // whereas background writes to the wal file, but issues the syncs in a
     // background thread.
     if (rdb && (rocksdb_flush_log_at_trx_commit != FLUSH_LOG_SYNC) &&
-        !rocksdb_db_options->allow_mmap_writes) {
+        !rocksdb_db_options->allow_mmap_writes &&
+        !DBUG_EVALUATE_IF("rocksdb_skip_background_wal_sync", true, false)) {
       bool sync = rdb_sync_wal_supported();
       const rocksdb::Status s = rdb->FlushWAL(sync);
       if (!s.ok()) {
@@ -18522,6 +18757,54 @@ void rdb_handle_io_error(const rocksdb::Status status,
     }
   }
 }
+
+#ifndef NDEBUG
+/*
+  Test infrastructure for crash-point enumeration: decide whether the
+  durable write at site is the one that the session asked to be the last
+  one. Only calls made by a thread with a THD are counted, so background
+  threads are never affected and a test drives the counter
+  deterministically from its own session. The call that brings the
+  counter to zero logs a deterministic line; RDB_CRASH_POINT then aborts
+  the server before the write is executed.
+*/
+static thread_local std::string rdb_crash_detail_text;
+
+Rdb_crash_detail::Rdb_crash_detail(const std::string &detail) {
+  rdb_crash_detail_text = detail;
+}
+
+Rdb_crash_detail::~Rdb_crash_detail() { rdb_crash_detail_text.clear(); }
+
+bool rdb_crash_point(const char *site) {
+  THD *const thd = current_thd;
+  if (thd == nullptr) return false;
+  auto &nth = THDVAR(thd, debug_crash_on_nth_durable_write);
+  if (nth == 0) return false;
+  if (--nth != 0) return false;
+
+  LogPluginErrMsg(INFORMATION_LEVEL, ER_LOG_PRINTF_MSG,
+                  "MyRocks: crash-point hook fired at %s%s%s%s (nth durable "
+                  "write counter reached 0)",
+                  site, rdb_crash_detail_text.empty() ? "" : " [",
+                  rdb_crash_detail_text.c_str(),
+                  rdb_crash_detail_text.empty() ? "" : "]");
+  if (rdb_unsynced_loss_fs) {
+    // Power loss: also forget files whose directory entries were not
+    // synced, then die at once. Unsynced appends are lost with the process
+    // memory. SIGKILL rather than abort(): the fatal signal handler runs
+    // long enough for background threads to sync more data meanwhile.
+    const rocksdb::IOStatus s =
+        rdb_unsynced_loss_fs->DeleteFilesCreatedAfterLastDirSync(
+            rocksdb::IOOptions(), nullptr);
+    LogPluginErrMsg(INFORMATION_LEVEL, ER_LOG_PRINTF_MSG,
+                    "MyRocks: test: unsynced data dropped (%s)",
+                    s.ToString().c_str());
+    kill(getpid(), SIGKILL);
+  }
+  return true;
+}
+#endif  // !NDEBUG
 
 Rdb_dict_manager_selector *rdb_get_dict_manager(void) { return &dict_manager; }
 

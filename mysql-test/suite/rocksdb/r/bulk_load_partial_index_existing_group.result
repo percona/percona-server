@@ -1,0 +1,148 @@
+SET SESSION transaction_isolation = 'READ-COMMITTED';
+CREATE TABLE t1 (i INT, j INT, k INT, l INT,
+PRIMARY KEY (i, j),
+KEY ik1 (i, k) COMMENT 'cfname=cf_pi;partial_group_keyparts=1;partial_group_threshold=5',
+KEY ik2 (i, k) COMMENT 'cfname=cf_pi') ENGINE=ROCKSDB;
+Warnings:
+Warning	1831	Duplicate index 'ik2' defined on the table 'test.t1'. This is deprecated and will be disallowed in a future release.
+CREATE TABLE t2 (i INT, j INT, k INT, l INT,
+PRIMARY KEY (i, j),
+KEY ik1 (i, k) COMMENT 'cfname=cf_pi;partial_group_keyparts=1;partial_group_threshold=5',
+KEY ik2 (i, k) COMMENT 'cfname=cf_pi') ENGINE=ROCKSDB;
+Warnings:
+Warning	1831	Duplicate index 'ik2' defined on the table 'test.t2'. This is deprecated and will be disallowed in a future release.
+CREATE TABLE t3 (i INT, j INT, k INT, l INT,
+PRIMARY KEY (i, j),
+KEY ik1 (i, k) COMMENT 'cfname=cf_pi;partial_group_keyparts=1;partial_group_threshold=5',
+KEY ik2 (i, k) COMMENT 'cfname=cf_pi') ENGINE=ROCKSDB;
+Warnings:
+Warning	1831	Duplicate index 'ik2' defined on the table 'test.t3'. This is deprecated and will be disallowed in a future release.
+CREATE TABLE t4 (i INT, j INT, k INT, l INT,
+PRIMARY KEY (i, j),
+KEY ik1 (i, k) COMMENT 'cfname=cf_pi;partial_group_keyparts=1;partial_group_threshold=5')
+ENGINE=ROCKSDB;
+# Rows that exist before the bulk load (plain INSERTs).
+INSERT INTO t1 VALUES (1,1,1,11),(1,2,2,12),(1,3,3,13),(1,4,4,14),(1,5,5,15),
+(1,6,6,16),(1,7,7,17);
+INSERT INTO t2 VALUES (1,1,1,11),(1,2,2,12),(1,3,3,13);
+INSERT INTO t3 SELECT * FROM t1;
+INSERT INTO t4 SELECT * FROM t2;
+# Materialize group i=1 of t1 and t3 (7 rows, threshold 5) by a read.
+SELECT i, j, k FROM t1 FORCE INDEX(ik1) WHERE i = 1 ORDER BY k;
+i	j	k
+1	1	1
+1	2	2
+1	3	3
+1	4	4
+1	5	5
+1	6	6
+1	7	7
+SELECT i, j, k FROM t3 FORCE INDEX(ik1) WHERE i = 1 ORDER BY k;
+i	j	k
+1	1	1
+1	2	2
+1	3	3
+1	4	4
+1	5	5
+1	6	6
+1	7	7
+# Bulk loads that add rows to group i=1.
+SET rocksdb_bulk_load_allow_sk = 1;
+SET rocksdb_bulk_load = 1;
+INSERT INTO t1 VALUES (1,101,101,201),(1,102,102,202);
+SET rocksdb_bulk_load = 0;
+SET rocksdb_bulk_load = 1;
+INSERT INTO t2 VALUES (1,101,101,201),(1,102,102,202),(1,103,103,203),
+(1,104,104,204),(1,105,105,205),(1,106,106,206);
+SET rocksdb_bulk_load = 0;
+SET rocksdb_bulk_load = 1;
+INSERT INTO t4 VALUES (1,101,101,201),(1,102,102,202),(1,103,103,203),
+(1,104,104,204),(1,105,105,205),(1,106,106,206);
+SET rocksdb_bulk_load = 0;
+SET rocksdb_bulk_load_partial_index = 0;
+SET rocksdb_bulk_load = 1;
+INSERT INTO t3 VALUES (1,101,101,201),(1,102,102,202);
+SET rocksdb_bulk_load = 0;
+SET rocksdb_bulk_load_partial_index = DEFAULT;
+SET rocksdb_bulk_load_allow_sk = DEFAULT;
+# Every index must return every row of group i=1.
+# t1
+SELECT COUNT(*) AS pk_rows FROM t1 FORCE INDEX(PRIMARY) WHERE i = 1;
+pk_rows
+9
+SELECT COUNT(*) AS ik2_rows FROM t1 FORCE INDEX(ik2) WHERE i = 1;
+ik2_rows
+9
+SELECT COUNT(*) AS ik1_rows FROM t1 FORCE INDEX(ik1) WHERE i = 1;
+ik1_rows
+9
+SELECT * FROM t1 FORCE INDEX(ik1) WHERE i = 1 ORDER BY k;
+i	j	k	l
+1	1	1	11
+1	2	2	12
+1	3	3	13
+1	4	4	14
+1	5	5	15
+1	6	6	16
+1	7	7	17
+1	101	101	201
+1	102	102	202
+# t2
+SELECT COUNT(*) AS pk_rows FROM t2 FORCE INDEX(PRIMARY) WHERE i = 1;
+pk_rows
+9
+SELECT COUNT(*) AS ik2_rows FROM t2 FORCE INDEX(ik2) WHERE i = 1;
+ik2_rows
+9
+SELECT COUNT(*) AS ik1_rows FROM t2 FORCE INDEX(ik1) WHERE i = 1;
+ik1_rows
+9
+SELECT * FROM t2 FORCE INDEX(ik1) WHERE i = 1 ORDER BY k;
+i	j	k	l
+1	1	1	11
+1	2	2	12
+1	3	3	13
+1	101	101	201
+1	102	102	202
+1	103	103	203
+1	104	104	204
+1	105	105	205
+1	106	106	206
+# t3
+SELECT COUNT(*) AS pk_rows FROM t3 FORCE INDEX(PRIMARY) WHERE i = 1;
+pk_rows
+9
+SELECT COUNT(*) AS ik2_rows FROM t3 FORCE INDEX(ik2) WHERE i = 1;
+ik2_rows
+9
+SELECT COUNT(*) AS ik1_rows FROM t3 FORCE INDEX(ik1) WHERE i = 1;
+ik1_rows
+9
+SELECT * FROM t3 FORCE INDEX(ik1) WHERE i = 1 ORDER BY k;
+i	j	k	l
+1	1	1	11
+1	2	2	12
+1	3	3	13
+1	4	4	14
+1	5	5	15
+1	6	6	16
+1	7	7	17
+1	101	101	201
+1	102	102	202
+# t4: a query without index hints must return every row too.
+SELECT COUNT(*) AS pk_rows FROM t4 FORCE INDEX(PRIMARY) WHERE i = 1;
+pk_rows
+9
+SELECT j, k FROM t4 WHERE i = 1 ORDER BY k;
+j	k
+1	1
+2	2
+3	3
+101	101
+102	102
+103	103
+104	104
+105	105
+106	106
+DROP TABLE t1, t2, t3, t4;
+SET SESSION transaction_isolation = DEFAULT;

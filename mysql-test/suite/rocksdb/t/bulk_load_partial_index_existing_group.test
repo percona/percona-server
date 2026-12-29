@@ -1,0 +1,97 @@
+#
+# A bulk load with rocksdb_bulk_load_allow_sk=ON must keep a partial
+# secondary index (COMMENT 'partial_group_keyparts=..;partial_group_threshold=..')
+# consistent with the primary key when it adds rows to a group that already
+# has rows (PS-12352).
+#
+# The end of the bulk load decides from the rows of this load alone whether a
+# group of the partial index is materialized: it drops the group's keys when
+# the load brings at most threshold rows, and it writes a new sentinel
+# with only the load's keys otherwise. The rows the group had before the load
+# are not looked at. Reads through the partial index then miss rows:
+#   t1: group materialized before the load, the load adds 2 rows (at most the
+#       threshold): the 2 new rows are missing from ik1.
+#   t2: group below the threshold before the load (3 rows), the load adds 6:
+#       the load writes a sentinel and its own 6 rows only; the 3 earlier
+#       rows are missing from ik1, because the group is no longer read from
+#       the primary key.
+#   t3: as t1 with rocksdb_bulk_load_partial_index=OFF: the load does not
+#       write ik1 at all.
+#   t4: as t2 without ik2, read by a query without index hints (the
+#       optimizer picks ik1 for its ORDER BY): the 3 earlier rows are missing.
+# ik2 is a full index on the same columns: ik1, ik2 and the primary key must
+# return the same rows.
+#
+# READ COMMITTED: under REPEATABLE READ a read that materializes a group can
+# fail with ER_LOCK_DEADLOCK (PS-12184), which is not what this test is about.
+#
+# Disabled until PS-12352 is fixed (mysql-test/collections/disabled.def).
+#
+--source include/have_rocksdb.inc
+
+SET SESSION transaction_isolation = 'READ-COMMITTED';
+
+let $t = 1;
+while ($t <= 3) {
+  eval CREATE TABLE t$t (i INT, j INT, k INT, l INT,
+    PRIMARY KEY (i, j),
+    KEY ik1 (i, k) COMMENT 'cfname=cf_pi;partial_group_keyparts=1;partial_group_threshold=5',
+    KEY ik2 (i, k) COMMENT 'cfname=cf_pi') ENGINE=ROCKSDB;
+  inc $t;
+}
+CREATE TABLE t4 (i INT, j INT, k INT, l INT,
+  PRIMARY KEY (i, j),
+  KEY ik1 (i, k) COMMENT 'cfname=cf_pi;partial_group_keyparts=1;partial_group_threshold=5')
+  ENGINE=ROCKSDB;
+
+--echo # Rows that exist before the bulk load (plain INSERTs).
+INSERT INTO t1 VALUES (1,1,1,11),(1,2,2,12),(1,3,3,13),(1,4,4,14),(1,5,5,15),
+  (1,6,6,16),(1,7,7,17);
+INSERT INTO t2 VALUES (1,1,1,11),(1,2,2,12),(1,3,3,13);
+INSERT INTO t3 SELECT * FROM t1;
+INSERT INTO t4 SELECT * FROM t2;
+
+--echo # Materialize group i=1 of t1 and t3 (7 rows, threshold 5) by a read.
+SELECT i, j, k FROM t1 FORCE INDEX(ik1) WHERE i = 1 ORDER BY k;
+SELECT i, j, k FROM t3 FORCE INDEX(ik1) WHERE i = 1 ORDER BY k;
+
+--echo # Bulk loads that add rows to group i=1.
+SET rocksdb_bulk_load_allow_sk = 1;
+SET rocksdb_bulk_load = 1;
+INSERT INTO t1 VALUES (1,101,101,201),(1,102,102,202);
+SET rocksdb_bulk_load = 0;
+
+SET rocksdb_bulk_load = 1;
+INSERT INTO t2 VALUES (1,101,101,201),(1,102,102,202),(1,103,103,203),
+  (1,104,104,204),(1,105,105,205),(1,106,106,206);
+SET rocksdb_bulk_load = 0;
+
+SET rocksdb_bulk_load = 1;
+INSERT INTO t4 VALUES (1,101,101,201),(1,102,102,202),(1,103,103,203),
+  (1,104,104,204),(1,105,105,205),(1,106,106,206);
+SET rocksdb_bulk_load = 0;
+
+SET rocksdb_bulk_load_partial_index = 0;
+SET rocksdb_bulk_load = 1;
+INSERT INTO t3 VALUES (1,101,101,201),(1,102,102,202);
+SET rocksdb_bulk_load = 0;
+SET rocksdb_bulk_load_partial_index = DEFAULT;
+SET rocksdb_bulk_load_allow_sk = DEFAULT;
+
+--echo # Every index must return every row of group i=1.
+let $t = 1;
+while ($t <= 3) {
+  --echo # t$t
+  eval SELECT COUNT(*) AS pk_rows FROM t$t FORCE INDEX(PRIMARY) WHERE i = 1;
+  eval SELECT COUNT(*) AS ik2_rows FROM t$t FORCE INDEX(ik2) WHERE i = 1;
+  eval SELECT COUNT(*) AS ik1_rows FROM t$t FORCE INDEX(ik1) WHERE i = 1;
+  eval SELECT * FROM t$t FORCE INDEX(ik1) WHERE i = 1 ORDER BY k;
+  inc $t;
+}
+
+--echo # t4: a query without index hints must return every row too.
+SELECT COUNT(*) AS pk_rows FROM t4 FORCE INDEX(PRIMARY) WHERE i = 1;
+SELECT j, k FROM t4 WHERE i = 1 ORDER BY k;
+
+DROP TABLE t1, t2, t3, t4;
+SET SESSION transaction_isolation = DEFAULT;

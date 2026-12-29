@@ -235,6 +235,22 @@ class Rdb_bulk_load_context {
 
   std::map<GL_INDEX_ID, Rdb_index_merge> &key_merge() { return m_key_merge; }
 
+  /**
+    whether this load writes the keys of a secondary index (true) or sends
+    them to the write batch (false), as decided at its first key.
+    returns false if not decided yet.
+  */
+  bool find_sk_path(GL_INDEX_ID index_id, bool *bulk) const {
+    const auto it = m_sk_path.find(index_id);
+    if (it == m_sk_path.end()) return false;
+    *bulk = it->second;
+    return true;
+  }
+
+  void set_sk_path(GL_INDEX_ID index_id, bool bulk) {
+    m_sk_path[index_id] = bulk;
+  }
+
   Rdb_bulk_load_index_registry &bulk_load_index_registry() {
     return m_bulk_load_index_registry;
   }
@@ -258,6 +274,9 @@ class Rdb_bulk_load_context {
 
   /* External merge sorts for bulk load: key ID -> merge sort instance */
   std::map<GL_INDEX_ID, Rdb_index_merge> m_key_merge;
+
+  /* Secondary key ID -> whether its keys take the bulk load path */
+  std::map<GL_INDEX_ID, bool> m_sk_path;
 
   // register indexes used in bulk load to Rdb_sst_partitioner_factory, see
   // comments in Rdb_sst_partitioner_factory for details

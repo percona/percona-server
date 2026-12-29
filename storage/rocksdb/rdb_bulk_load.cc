@@ -274,6 +274,7 @@ void Rdb_bulk_load_context::clear_current_bulk_load() {
   if (m_active) bulk_load_manger->clear_curr_table(m_bulk_load_session_id);
   m_curr_bulk_load.clear();
   m_key_merge.clear();
+  m_sk_path.clear();
   m_bulk_load_index_registry.clear();
   m_curr_db_name.clear();
   m_curr_table_name.clear();

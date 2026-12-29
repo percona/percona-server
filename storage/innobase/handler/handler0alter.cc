@@ -1047,6 +1047,56 @@ secondary indexes.
   return (!!(ha_alter_info->handler_flags & INNOBASE_ALTER_REBUILD));
 }
 
+/** Determine whether a column enlarged without a rebuild would need a longer
+length in the records. A column of up to 255 bytes is stored with a 1-byte
+length; a longer one needs 2 bytes. The SQL layer checks this barrier with the
+declared lengths, but a COLUMN_FORMAT COMPRESSED column is stored with a
+header (ZIP_COLUMN_HEADER_LENGTH), so for instance an ASCII VARCHAR(253)
+column has a 1-byte length while VARCHAR(254) needs 2 bytes. Changing only the
+column length in the data dictionary would make the existing records
+unreadable.
+@param[in]      ha_alter_info   The DDL operation
+@param[in]      old_table       MySQL table as it is before the ALTER
+@param[in]      user_table      InnoDB table as it is before the ALTER
+@return whether some enlarged column would need a longer record length */
+[[nodiscard]] static bool innobase_enlarged_column_needs_big_length(
+    const Alter_inplace_info *ha_alter_info, const TABLE *old_table,
+    const dict_table_t *user_table) {
+  if (!(ha_alter_info->handler_flags &
+        Alter_inplace_info::ALTER_COLUMN_EQUAL_PACK_LENGTH)) {
+    return false;
+  }
+
+  List_iterator_fast<Create_field> cf_it(
+      ha_alter_info->alter_info->create_list);
+  ulint n_stored = 0;
+
+  for (Field **fp = old_table->field; *fp; fp++) {
+    if (innobase_is_v_fld(*fp)) {
+      /* Virtual columns are not stored in the records. */
+      continue;
+    }
+
+    const dict_col_t *col = user_table->get_col(n_stored++);
+
+    cf_it.rewind();
+    while (const Create_field *cf = cf_it++) {
+      if (cf->field != *fp) {
+        continue;
+      }
+
+      if ((*fp)->is_equal(cf) == IS_EQUAL_PACK_LENGTH && !DATA_BIG_COL(col) &&
+          DATA_BIG_LEN_MTYPE(cf->max_display_width_in_bytes(), col->mtype,
+                             prtype_get_compression_extra(col->prtype))) {
+        return true;
+      }
+      break;
+    }
+  }
+
+  return false;
+}
+
 /** Check if InnoDB supports a particular alter table in-place
 @param altered_table TABLE object for new version of table.
 @param ha_alter_info Structure describing changes to be done
@@ -1143,6 +1193,19 @@ enum_alter_inplace_result ha_innobase::check_if_supported_inplace_alter(
   if (altered_table->file->ht != ht) {
     /* Non-native partitioning table engine. No longer supported, due to
     implementation of native InnoDB partitioning. */
+    return HA_ALTER_INPLACE_NOT_SUPPORTED;
+  }
+
+  if (innobase_enlarged_column_needs_big_length(ha_alter_info, this->table,
+                                                m_prebuilt->table)) {
+    if (ha_alter_info->alter_info->requested_algorithm ==
+        Alter_info::ALTER_TABLE_ALGORITHM_INSTANT) {
+      ha_alter_info->unsupported_reason = innobase_get_err_msg(
+          ER_ALTER_OPERATION_NOT_SUPPORTED_REASON_COLUMN_TYPE_INSTANT);
+    } else {
+      ha_alter_info->unsupported_reason = innobase_get_err_msg(
+          ER_ALTER_OPERATION_NOT_SUPPORTED_REASON_COLUMN_TYPE);
+    }
     return HA_ALTER_INPLACE_NOT_SUPPORTED;
   }
 

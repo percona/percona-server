@@ -1713,7 +1713,8 @@ void THD::awake(THD::killed_state state_to_set) {
 
     /* Send an event to the scheduler that a thread should be killed. */
     if (!slave_thread)
-      MYSQL_CALLBACK(this->scheduler, post_kill_notification, (this));
+      MYSQL_CALLBACK(Connection_handler_manager::event_functions_for(this),
+                     post_kill_notification, (this));
   }
 
   /* Interrupt target waiting inside a storage engine. */

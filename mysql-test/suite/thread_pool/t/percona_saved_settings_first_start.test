@@ -1,0 +1,80 @@
+# Percona Server: without mysqld-auto-thread-pool.cnf, which is the first start
+# with it or after an upgrade, a saved thread_pool_* setting is taken for a
+# setting of the thread pool that has a variable of that name.
+# thread_pool_size and thread_pool_stall_limit, which both thread pools have,
+# go with the other saved settings, and with the built-in thread pool if there
+# are none.
+# --thread-handling=pool, a prefix of pool-of-threads, is read like the server
+# reads it.
+
+--source include/have_thread_pool.inc
+
+CALL mtr.add_suppression("Plugin 'thread_pool' cannot be used with the built-in thread pool");
+CALL mtr.add_suppression("Duplicate variable name 'thread_pool_");
+CALL mtr.add_suppression("Plugin 'thread_pool' has conflicting system variables");
+CALL mtr.add_suppression("Plugin 'thread_pool' registration as a DAEMON failed");
+
+--let $MYSQLD_DATADIR = `SELECT @@datadir`
+--let $saved_file = $MYSQLD_DATADIR/mysqld-auto-thread-pool.cnf
+--let $time_regex = /# saved [0-9-]+ [0-9:.]+ UTC by /# saved <time> UTC by /
+--let $error_log = $MYSQLTEST_VARDIR/log/mysqld.1.err
+
+--echo # 1. Settings of the plugin, as after an upgrade from MySQL
+SET PERSIST thread_pool_max_unused_threads = 8;
+SET PERSIST_ONLY thread_pool_size = 6;
+--exec echo "wait" > $MYSQLTEST_VARDIR/tmp/mysqld.1.expect
+--shutdown_server
+--source include/wait_until_disconnected.inc
+--remove_file $saved_file
+--let $restart_parameters = restart:
+--exec echo "$restart_parameters" > $MYSQLTEST_VARDIR/tmp/mysqld.1.expect
+--source include/wait_until_connected_again.inc
+--let $assert_file = $error_log
+--let $assert_text = Both settings are taken for settings of the plugin
+--let $assert_select = Of the 2 saved thread_pool_. setting.s., 0 are taken for settings of the built-in thread pool and 2 for settings of the thread_pool plugin
+--let $assert_count = 1
+--source include/assert_grep.inc
+SELECT @@global.thread_pool_max_unused_threads, @@global.thread_pool_size;
+--replace_regex $time_regex
+--cat_file $saved_file
+
+--echo
+--echo # 2. --thread-handling=pool starts the built-in thread pool, and the
+--echo #    settings of the plugin are moved out
+--let $restart_parameters = restart: --thread-handling=pool
+--source include/restart_mysqld.inc
+SELECT @@global.thread_handling;
+--let $assert_file = $error_log
+--let $assert_text = The settings of the plugin are moved out
+--let $assert_select = The built-in thread pool is in use now. Moved 2 saved thread_pool_. setting
+--let $assert_count = 1
+--source include/assert_grep.inc
+--replace_regex $time_regex
+--cat_file $saved_file
+
+--echo
+--echo # 3. Only a name that both thread pools have: taken for a setting of the
+--echo #    built-in thread pool, as in earlier versions
+SET PERSIST thread_pool_stall_limit = 100;
+--exec echo "wait" > $MYSQLTEST_VARDIR/tmp/mysqld.1.expect
+--shutdown_server
+--source include/wait_until_disconnected.inc
+--remove_file $saved_file
+--let $restart_parameters = restart:
+--exec echo "$restart_parameters" > $MYSQLTEST_VARDIR/tmp/mysqld.1.expect
+--source include/wait_until_connected_again.inc
+--let $assert_file = $error_log
+--let $assert_text = The setting is taken for a setting of the built-in thread pool
+--let $assert_select = Of the 1 saved thread_pool_. setting.s., 1 are taken for settings of the built-in thread pool and 0 for settings of the thread_pool plugin
+--let $assert_count = 1
+--source include/assert_grep.inc
+--echo # The plugin does not get it
+SELECT @@global.thread_pool_stall_limit;
+--replace_regex $time_regex
+--cat_file $saved_file
+
+--echo
+--echo # Clean up
+--remove_file $saved_file
+--let $restart_parameters = restart:
+--source include/restart_mysqld.inc

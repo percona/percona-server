@@ -1,0 +1,206 @@
+# Percona Server: with dedicated listeners, a worker thread that has no query
+# to run and is not needed as a reserve thread must end. The plugin ignored
+# that result, so the thread looped while holding the group mutex: the group
+# used a full CPU and served no more queries. Here 12 connections wait in
+# SLEEP() together, so the group creates extra threads; once they are idle,
+# all but the allowed reserve must end and the group must still answer.
+
+--source include/have_thread_pool.inc
+--source include/count_sessions.inc
+
+SELECT @@global.thread_pool_size, @@global.thread_pool_dedicated_listeners,
+       @@global.thread_pool_max_unused_threads;
+
+connect (c1, localhost, root,,);
+connect (c2, localhost, root,,);
+connect (c3, localhost, root,,);
+connect (c4, localhost, root,,);
+connect (c5, localhost, root,,);
+connect (c6, localhost, root,,);
+connect (c7, localhost, root,,);
+connect (c8, localhost, root,,);
+connect (c9, localhost, root,,);
+connect (c10, localhost, root,,);
+connect (c11, localhost, root,,);
+connect (c12, localhost, root,,);
+
+--echo # Round 1: 12 connections wait in SLEEP() together
+--connection c1
+--send SELECT SLEEP(0.5)
+--connection c2
+--send SELECT SLEEP(0.5)
+--connection c3
+--send SELECT SLEEP(0.5)
+--connection c4
+--send SELECT SLEEP(0.5)
+--connection c5
+--send SELECT SLEEP(0.5)
+--connection c6
+--send SELECT SLEEP(0.5)
+--connection c7
+--send SELECT SLEEP(0.5)
+--connection c8
+--send SELECT SLEEP(0.5)
+--connection c9
+--send SELECT SLEEP(0.5)
+--connection c10
+--send SELECT SLEEP(0.5)
+--connection c11
+--send SELECT SLEEP(0.5)
+--connection c12
+--send SELECT SLEEP(0.5)
+--connection c1
+--disable_result_log
+--reap
+--enable_result_log
+--connection c2
+--disable_result_log
+--reap
+--enable_result_log
+--connection c3
+--disable_result_log
+--reap
+--enable_result_log
+--connection c4
+--disable_result_log
+--reap
+--enable_result_log
+--connection c5
+--disable_result_log
+--reap
+--enable_result_log
+--connection c6
+--disable_result_log
+--reap
+--enable_result_log
+--connection c7
+--disable_result_log
+--reap
+--enable_result_log
+--connection c8
+--disable_result_log
+--reap
+--enable_result_log
+--connection c9
+--disable_result_log
+--reap
+--enable_result_log
+--connection c10
+--disable_result_log
+--reap
+--enable_result_log
+--connection c11
+--disable_result_log
+--reap
+--enable_result_log
+--connection c12
+--disable_result_log
+--reap
+--enable_result_log
+--connection default
+--sleep 1
+SELECT RESERVE_THREADS < @@global.thread_pool_max_unused_threads
+  AS reserve_threads_within_limit
+  FROM performance_schema.tp_thread_group_state;
+connect (new1, localhost, root,,);
+SELECT 1 AS new_connection_served;
+disconnect new1;
+--connection default
+
+--echo # Round 2: 12 connections wait in SLEEP() together
+--connection c1
+--send SELECT SLEEP(0.5)
+--connection c2
+--send SELECT SLEEP(0.5)
+--connection c3
+--send SELECT SLEEP(0.5)
+--connection c4
+--send SELECT SLEEP(0.5)
+--connection c5
+--send SELECT SLEEP(0.5)
+--connection c6
+--send SELECT SLEEP(0.5)
+--connection c7
+--send SELECT SLEEP(0.5)
+--connection c8
+--send SELECT SLEEP(0.5)
+--connection c9
+--send SELECT SLEEP(0.5)
+--connection c10
+--send SELECT SLEEP(0.5)
+--connection c11
+--send SELECT SLEEP(0.5)
+--connection c12
+--send SELECT SLEEP(0.5)
+--connection c1
+--disable_result_log
+--reap
+--enable_result_log
+--connection c2
+--disable_result_log
+--reap
+--enable_result_log
+--connection c3
+--disable_result_log
+--reap
+--enable_result_log
+--connection c4
+--disable_result_log
+--reap
+--enable_result_log
+--connection c5
+--disable_result_log
+--reap
+--enable_result_log
+--connection c6
+--disable_result_log
+--reap
+--enable_result_log
+--connection c7
+--disable_result_log
+--reap
+--enable_result_log
+--connection c8
+--disable_result_log
+--reap
+--enable_result_log
+--connection c9
+--disable_result_log
+--reap
+--enable_result_log
+--connection c10
+--disable_result_log
+--reap
+--enable_result_log
+--connection c11
+--disable_result_log
+--reap
+--enable_result_log
+--connection c12
+--disable_result_log
+--reap
+--enable_result_log
+--connection default
+--sleep 1
+SELECT RESERVE_THREADS < @@global.thread_pool_max_unused_threads
+  AS reserve_threads_within_limit
+  FROM performance_schema.tp_thread_group_state;
+connect (new2, localhost, root,,);
+SELECT 1 AS new_connection_served;
+disconnect new2;
+--connection default
+
+disconnect c1;
+disconnect c2;
+disconnect c3;
+disconnect c4;
+disconnect c5;
+disconnect c6;
+disconnect c7;
+disconnect c8;
+disconnect c9;
+disconnect c10;
+disconnect c11;
+disconnect c12;
+--connection default
+--source include/wait_until_count_sessions.inc

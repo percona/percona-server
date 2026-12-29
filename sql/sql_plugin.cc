@@ -114,6 +114,7 @@
 #include "sql/table.h"
 #include "sql/thd_raii.h"
 #include "sql/thr_malloc.h"
+#include "sql/threadpool.h"  // threadpool_report_conflicting_plugin
 #include "sql/transaction.h"  // trans_rollback_stmt
 #include "sql_string.h"
 #include "string_with_len.h"
@@ -3482,6 +3483,9 @@ static int test_plugin_options(
     if (add_dynamic_system_variable_chain(chain.first)) {
       LogErr(ERROR_LEVEL, ER_PLUGIN_HAS_CONFLICTING_SYSTEM_VARIABLES,
              tmp->name.str);
+#ifdef HAVE_POOL_OF_THREADS
+      threadpool_report_conflicting_plugin(tmp->name.str, chain.first);
+#endif
       goto err;
     }
     tmp->system_vars = chain.first;

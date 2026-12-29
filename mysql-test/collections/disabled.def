@@ -100,6 +100,13 @@ max_parts.partition_max_sub_parts_list_innodb @windows      : BUG#27681900 Disab
 max_parts.partition_max_sub_parts_range_innodb @windows     : BUG#27681900 Disabling max_parts tests on windows.
 max_parts.innodb_partition_open_files_limit                 : BUG#27423163 Test times out consistently on Hudson.
 
+# thread_pool suite tests: Oracle's tests that expect Oracle's server; each has
+# a percona_thread_pool_* copy (plugin/thread_pool/percona/README.percona)
+thread_pool.thread_pool_kill_mtl : BUG#0000 PS-11572 PROCESSLIST has more columns, see percona_ copy
+thread_pool.thread_pool_connect : BUG#0000 PS-11572 main.connect differs, see percona_ copy
+thread_pool.thread_pool_connection_handler : BUG#0000 PS-11572 refused connections are logged, see percona_ copy
+thread_pool.thread_pool_func6 : BUG#0000 PS-11572 refused connections are logged, see percona_ copy
+thread_pool.thread_pool_wrong_persisted_system_variables : BUG#0000 PS-11572 PERSIST_ONLY checks values (PS-7291), see percona_ copy
 # percona suite test
 percona.bug100352 : BUG#100352 https://bugs.mysql.com/bug.php?id=100352
 percona.backup_safe_binlog_info : BUG#0000 - PS-8897 Test for broken and unused functionality.

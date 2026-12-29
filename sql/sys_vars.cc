@@ -4111,6 +4111,15 @@ static const char *thread_handling_names[] = {"one-thread-per-connection",
                                               "no-threads",
 #ifdef HAVE_POOL_OF_THREADS
                                               "pool-of-threads",
+                                              /*
+                                                SCHEDULER_TYPES_COUNT: shown
+                                                when a plugin such as
+                                                thread_pool handles the
+                                                connections, as in MySQL.
+                                                Not a value to set: see
+                                                handle_threadpool_options().
+                                              */
+                                              "loaded-dynamically",
 #endif
                                               nullptr};
 
@@ -4120,6 +4129,10 @@ static const char *thread_handling_names[] = {"one-thread-per-connection",
 #else
 #define DEFAULT_THREAD_HANDLING 0
 #endif
+
+TYPELIB thread_handling_typelib = {array_elements(thread_handling_names) - 1,
+                                   "", thread_handling_names, nullptr};
+const unsigned long thread_handling_default = DEFAULT_THREAD_HANDLING;
 
 static Sys_var_enum Sys_thread_handling(
     "thread_handling",
@@ -5309,6 +5322,93 @@ static Sys_var_uint Sys_threadpool_max_threads(
     VALID_RANGE(1, MAX_CONNECTIONS), DEFAULT(MAX_CONNECTIONS), BLOCK_SIZE(1),
     NO_MUTEX_GUARD, NOT_IN_BINLOG, ON_CHECK(nullptr),
     ON_UPDATE(fix_tp_max_threads));
+
+/*
+  The variables of the built-in thread pool exist only when the thread pool
+  is enabled (--thread-handling=pool-of-threads). Otherwise their names are
+  free for the thread_pool plugin of upstream MySQL, which has variables with
+  the same names and different meanings.
+*/
+static sys_var *const threadpool_sys_vars[] = {
+#ifdef _WIN32
+    &Sys_threadpool_min_threads,
+#else
+    &Sys_threadpool_idle_thread_timeout,
+    &Sys_threadpool_oversubscribe,
+    &Sys_threadpool_size,
+    &Sys_threadpool_stall_limit,
+    &Sys_threadpool_high_prio_tickets,
+    &Sys_threadpool_high_prio_mode,
+#endif
+    &Sys_threadpool_max_threads};
+
+static sys_var_chain threadpool_sys_var_chain = {nullptr, nullptr};
+
+static bool is_threadpool_sys_var(const sys_var *var) {
+  return std::find(std::begin(threadpool_sys_vars),
+                   std::end(threadpool_sys_vars),
+                   var) != std::end(threadpool_sys_vars);
+}
+
+sys_var *threadpool_detach_sys_vars() {
+  if (threadpool_sys_var_chain.first != nullptr)
+    return threadpool_sys_var_chain.first;
+
+  sys_var *prev = nullptr;
+  for (sys_var *var = all_sys_vars.first; var != nullptr;) {
+    sys_var *const next = var->next;
+    if (is_threadpool_sys_var(var)) {
+      if (prev == nullptr)
+        all_sys_vars.first = next;
+      else
+        prev->next = next;
+      if (all_sys_vars.last == var) all_sys_vars.last = prev;
+
+      var->next = nullptr;
+      if (threadpool_sys_var_chain.last == nullptr)
+        threadpool_sys_var_chain.first = var;
+      else
+        threadpool_sys_var_chain.last->next = var;
+      threadpool_sys_var_chain.last = var;
+    } else {
+      prev = var;
+    }
+    var = next;
+  }
+  return threadpool_sys_var_chain.first;
+}
+
+sys_var *threadpool_detached_sys_vars() {
+  return threadpool_sys_var_chain.first;
+}
+
+bool threadpool_enabled() {
+  return Connection_handler_manager::thread_handling ==
+         Connection_handler_manager::SCHEDULER_THREAD_POOL;
+}
+
+void threadpool_unregister_sys_vars() {
+  auto *hash = get_static_system_variable_hash();
+  for (sys_var *var = threadpool_sys_var_chain.first; var != nullptr;
+       var = var->next)
+    hash->erase(to_string(var->name));
+}
+
+void threadpool_report_conflicting_plugin(const char *plugin_name,
+                                          const sys_var *plugin_vars) {
+  if (!threadpool_enabled()) return;
+  for (const sys_var *var = plugin_vars; var != nullptr; var = var->next) {
+    for (const sys_var *own = threadpool_sys_var_chain.first; own != nullptr;
+         own = own->next) {
+      if (my_strcasecmp(system_charset_info, var->name.str, own->name.str) ==
+          0) {
+        LogErr(ERROR_LEVEL, ER_THREADPOOL_PLUGIN_CONFLICT, plugin_name,
+               var->name.str);
+        return;
+      }
+    }
+  }
+}
 #endif /* HAVE_POOL_OF_THREADS */
 
 /**

@@ -1,0 +1,236 @@
+# Percona Server: moving the saved thread_pool_* settings between the thread
+# pools survives a failed write or a stop at any step. A failed step stops the
+# startup, so no client can change a saved setting before the move is done:
+# 1. mysqld-auto-thread-pool.cnf cannot be written: the server does not start,
+#    and nothing changes on disk.
+# 2. mysqld-auto.cnf cannot be written: the server does not start, and the
+#    next start removes the moved setting from mysqld-auto.cnf.
+# 3. The server stops after writing mysqld-auto-thread-pool.cnf: the next
+#    start finishes the move.
+# 4. The server stops after writing mysqld-auto.cnf: the next start removes the
+#    settings moved back from mysqld-auto-thread-pool.cnf.
+# 5. mysqld-auto-thread-pool.cnf cannot be written the second time: the server
+#    does not start, and the next start finishes the move.
+# 6. mysqld-auto-thread-pool.cnf cannot be read: the server does not start,
+#    but --help, --version and --validate-config only warn.
+# 7. mysqld-auto-thread-pool.cnf is world-writable: like mysqld-auto.cnf, it
+#    is not used, and the server does not start.
+
+--source include/have_debug.inc
+--source include/have_thread_pool.inc
+
+CALL mtr.add_suppression("Plugin 'thread_pool' cannot be used with the built-in thread pool");
+CALL mtr.add_suppression("Duplicate variable name 'thread_pool_");
+CALL mtr.add_suppression("Plugin 'thread_pool' has conflicting system variables");
+CALL mtr.add_suppression("Plugin 'thread_pool' registration as a DAEMON failed");
+
+--let $MYSQLD_DATADIR = `SELECT @@datadir`
+--let $saved_file = $MYSQLD_DATADIR/mysqld-auto-thread-pool.cnf
+--let $persist_file = $MYSQLD_DATADIR/mysqld-auto.cnf
+--let $time_regex = /# saved [0-9-]+ [0-9:.]+ UTC by /# saved <time> UTC by /
+--let $start_log = $MYSQLTEST_VARDIR/tmp/tp_saved_settings_start.log
+--let $error_log = $MYSQLTEST_VARDIR/log/mysqld.1.err
+
+--echo # Save a setting for the built-in thread pool
+--let $restart_parameters = restart: --thread-handling=pool-of-threads
+--source include/restart_mysqld.inc
+SET PERSIST thread_pool_stall_limit = 100;
+
+--echo
+--echo # 1. The saved settings file cannot be written: the server does not start
+--exec echo "wait" > $MYSQLTEST_VARDIR/tmp/mysqld.1.expect
+--shutdown_server
+--source include/wait_until_disconnected.inc
+--error 1
+--exec $MYSQLD_CMD --console --debug=+d,threadpool_saved_settings_write_fails > $start_log 2>&1
+--let SEARCH_FILE = $start_log
+--let SEARCH_PATTERN = Cannot write '.*mysqld-auto-thread-pool.cnf' .errno: 5., which keeps the thread_pool_. settings saved
+--source include/search_pattern.inc
+--echo # Nothing changed on disk
+--let SEARCH_FILE = $saved_file
+--let SEARCH_PATTERN = built-in thread pool = in use
+--source include/search_pattern.inc
+--let SEARCH_FILE = $persist_file
+--let SEARCH_PATTERN = thread_pool_stall_limit
+--source include/search_pattern.inc
+--remove_file $start_log
+
+--echo
+--echo # 2. mysqld-auto.cnf cannot be written: the server does not start
+--error 1
+--exec $MYSQLD_CMD --console --debug=+d,threadpool_saved_settings_persist_write_fails > $start_log 2>&1
+--let SEARCH_FILE = $start_log
+--let SEARCH_PATTERN = Cannot write mysqld-auto.cnf after moving saved thread_pool_. settings
+--source include/search_pattern.inc
+--remove_file $start_log
+--echo # The saved settings file has the setting already
+--replace_regex $time_regex
+--cat_file $saved_file
+--echo # mysqld-auto.cnf still has it
+--let SEARCH_FILE = $persist_file
+--let SEARCH_PATTERN = thread_pool_stall_limit
+--source include/search_pattern.inc
+
+--echo # The next start removes it from mysqld-auto.cnf
+--let $restart_parameters = restart:
+--exec echo "$restart_parameters" > $MYSQLTEST_VARDIR/tmp/mysqld.1.expect
+--source include/wait_until_connected_again.inc
+--let $assert_file = $error_log
+--let $assert_text = The next start finished the move
+--let $assert_select = earlier start did not finish: removed 1 setting.s. kept in .* from mysqld-auto.cnf and restored 0 setting
+--let $assert_count = 1
+--source include/assert_grep.inc
+SELECT @@global.thread_pool_stall_limit;
+--let $assert_file = $persist_file
+--let $assert_text = mysqld-auto.cnf has no thread pool setting
+--let $assert_select = thread_pool_
+--let $assert_count = 0
+--source include/assert_grep.inc
+
+--echo # Save a setting for the plugin
+SET PERSIST thread_pool_stall_limit = 7;
+
+--echo
+--echo # 3. The server stops after writing the saved settings file
+--exec echo "wait" > $MYSQLTEST_VARDIR/tmp/mysqld.1.expect
+--shutdown_server
+--source include/wait_until_disconnected.inc
+--exec $MYSQLD_CMD --console --thread-handling=pool-of-threads --debug=+d,threadpool_saved_settings_crash_after_saved_file > $start_log 2>&1 || true
+--remove_file $start_log
+--echo # The file says that the built-in thread pool is in use, and still lists
+--echo # the setting moved back
+--replace_regex $time_regex
+--cat_file $saved_file
+--echo # mysqld-auto.cnf still has the setting of the plugin
+--let SEARCH_FILE = $persist_file
+--let SEARCH_PATTERN = thread_pool_stall_limit
+--source include/search_pattern.inc
+
+--echo # The next start finishes the move
+--let $restart_parameters = restart: --thread-handling=pool-of-threads
+--exec echo "$restart_parameters" > $MYSQLTEST_VARDIR/tmp/mysqld.1.expect
+--source include/wait_until_connected_again.inc
+--let $assert_file = $error_log
+--let $assert_text = The next start finished the move
+--let $assert_select = earlier start did not finish: removed 1 setting.s. kept in .* from mysqld-auto.cnf and restored 1 setting
+--let $assert_count = 1
+--source include/assert_grep.inc
+SELECT @@global.thread_pool_stall_limit;
+--replace_regex $time_regex
+--cat_file $saved_file
+--let $assert_file = $persist_file
+--let $assert_text = mysqld-auto.cnf has the setting of the built-in thread pool
+--let $assert_select = thread_pool_stall_limit
+--let $assert_count = 1
+--source include/assert_grep.inc
+
+--echo
+--echo # 4. The server stops after writing mysqld-auto.cnf
+--exec echo "wait" > $MYSQLTEST_VARDIR/tmp/mysqld.1.expect
+--shutdown_server
+--source include/wait_until_disconnected.inc
+--exec $MYSQLD_CMD --console --debug=+d,threadpool_saved_settings_crash_after_persist_file > $start_log 2>&1 || true
+--remove_file $start_log
+--echo # The file still lists the setting moved back
+--replace_regex $time_regex
+--cat_file $saved_file
+
+--echo # The next start removes it from the file
+--let $restart_parameters = restart:
+--exec echo "$restart_parameters" > $MYSQLTEST_VARDIR/tmp/mysqld.1.expect
+--source include/wait_until_connected_again.inc
+--let $assert_file = $error_log
+--let $assert_text = The next start finished the move
+--let $assert_select = earlier start did not finish: removed 0 setting.s. kept in .* from mysqld-auto.cnf and restored 0 setting
+--let $assert_count = 1
+--source include/assert_grep.inc
+SELECT @@global.thread_pool_stall_limit;
+--replace_regex $time_regex
+--cat_file $saved_file
+
+--echo
+--echo # 5. The saved settings file cannot be written the second time
+--exec echo "wait" > $MYSQLTEST_VARDIR/tmp/mysqld.1.expect
+--shutdown_server
+--source include/wait_until_disconnected.inc
+--error 1
+--exec $MYSQLD_CMD --console --thread-handling=pool-of-threads --debug=+d,threadpool_saved_settings_second_write_fails > $start_log 2>&1
+--let SEARCH_FILE = $start_log
+--let SEARCH_PATTERN = Cannot write '.*mysqld-auto-thread-pool.cnf' .errno: 5., which keeps the thread_pool_. settings saved
+--source include/search_pattern.inc
+--remove_file $start_log
+--echo # The file still lists the setting moved back
+--replace_regex $time_regex
+--cat_file $saved_file
+
+--echo # The next start removes it from the file
+--let $restart_parameters = restart: --thread-handling=pool-of-threads
+--exec echo "$restart_parameters" > $MYSQLTEST_VARDIR/tmp/mysqld.1.expect
+--source include/wait_until_connected_again.inc
+--let $assert_file = $error_log
+--let $assert_text = The next start finished the move
+--let $assert_select = earlier start did not finish: removed 0 setting.s. kept in .* from mysqld-auto.cnf and restored 0 setting
+--let $assert_count = 2
+--source include/assert_grep.inc
+SELECT @@global.thread_pool_stall_limit;
+--replace_regex $time_regex
+--cat_file $saved_file
+
+--echo
+--echo # 6. The saved settings file cannot be read: the server does not start
+--exec echo "wait" > $MYSQLTEST_VARDIR/tmp/mysqld.1.expect
+--shutdown_server
+--source include/wait_until_disconnected.inc
+--move_file $saved_file $saved_file.saved
+--mkdir $saved_file
+--error 1
+--exec $MYSQLD_CMD --console --thread-handling=pool-of-threads > $start_log 2>&1
+--let SEARCH_FILE = $start_log
+--let SEARCH_PATTERN = Cannot read '.*mysqld-auto-thread-pool.cnf' .errno: [0-9]+., which keeps the thread_pool_. settings saved
+--source include/search_pattern.inc
+--remove_file $start_log
+--echo # --help, --version and --validate-config only warn (--version stops
+--echo # before the warning is printed)
+--exec $MYSQLD_CMD --help --verbose --thread-handling=pool-of-threads > $start_log 2>&1
+--source include/search_pattern.inc
+--remove_file $start_log
+--exec $MYSQLD_CMD --version > $start_log 2>&1
+--remove_file $start_log
+--exec $MYSQLD_CMD --validate-config --thread-handling=pool-of-threads > $start_log 2>&1
+--source include/search_pattern.inc
+--remove_file $start_log
+--rmdir $saved_file
+--move_file $saved_file.saved $saved_file
+--echo # mysqld-auto.cnf still has the setting
+--let SEARCH_FILE = $persist_file
+--let SEARCH_PATTERN = thread_pool_stall_limit
+--source include/search_pattern.inc
+--let $restart_parameters = restart: --thread-handling=pool-of-threads
+--exec echo "$restart_parameters" > $MYSQLTEST_VARDIR/tmp/mysqld.1.expect
+--source include/wait_until_connected_again.inc
+SELECT @@global.thread_pool_stall_limit;
+
+--echo
+--echo # 7. The saved settings file is world-writable: the server does not start
+--exec echo "wait" > $MYSQLTEST_VARDIR/tmp/mysqld.1.expect
+--shutdown_server
+--source include/wait_until_disconnected.inc
+--chmod 0666 $saved_file
+--error 1
+--exec $MYSQLD_CMD --console --thread-handling=pool-of-threads > $start_log 2>&1
+--let SEARCH_FILE = $start_log
+--let SEARCH_PATTERN = Cannot read '.*mysqld-auto-thread-pool.cnf' .errno: 13., which keeps the thread_pool_. settings saved
+--source include/search_pattern.inc
+--remove_file $start_log
+--chmod 0640 $saved_file
+--let $restart_parameters = restart: --thread-handling=pool-of-threads
+--exec echo "$restart_parameters" > $MYSQLTEST_VARDIR/tmp/mysqld.1.expect
+--source include/wait_until_connected_again.inc
+SELECT @@global.thread_pool_stall_limit;
+
+--echo
+--echo # Clean up
+RESET PERSIST thread_pool_stall_limit;
+--remove_file $saved_file
+--let $restart_parameters = restart:
+--source include/restart_mysqld.inc

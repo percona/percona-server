@@ -805,6 +805,7 @@ IF(WIN32)
 ELSE()
   LIST(APPEND SQL_SHARED_SOURCES threadpool_unix.cc)
 ENDIF()
+LIST(APPEND SQL_SHARED_SOURCES threadpool_saved_settings.cc)
 
 
 SET(SQL_SOURCE

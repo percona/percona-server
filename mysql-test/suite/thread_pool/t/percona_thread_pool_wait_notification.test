@@ -1,0 +1,61 @@
+# Percona Server: the thread_pool plugin is told when a query waits
+# (thd_wait_begin), so that it gives the group another thread for its other
+# connections. With a single thread group, a query that waits for SLEEP() or a
+# row lock must not hold up a query of another connection, and the plugin
+# counts the waits.
+
+--source include/have_thread_pool.inc
+--source include/count_sessions.inc
+
+SELECT @@global.thread_pool_size;
+CREATE TABLE t_start (ts DATETIME(6));
+CREATE TABLE t1 (id INT PRIMARY KEY, v INT) ENGINE = InnoDB;
+INSERT INTO t1 VALUES (1, 1);
+
+connect (con_wait, localhost, root,,);
+connect (con_lock, localhost, root,,);
+connect (con_other, localhost, root,,);
+
+--echo # 1. A query waits in SLEEP()
+--connection con_wait
+DELETE FROM t_start;
+INSERT INTO t_start VALUES (NOW(6));
+--send SELECT SLEEP(10)
+--sleep 1
+--connection con_other
+SELECT TIMESTAMPDIFF(MICROSECOND, (SELECT ts FROM t_start), NOW(6)) < 5000000
+  AS served_while_sleep_waits;
+--connection con_wait
+--reap
+
+--echo # 2. A query waits for a row lock
+--connection default
+BEGIN;
+SELECT * FROM t1 WHERE id = 1 FOR UPDATE;
+--connection con_lock
+SET SESSION innodb_lock_wait_timeout = 10;
+DELETE FROM t_start;
+INSERT INTO t_start VALUES (NOW(6));
+--send UPDATE t1 SET v = 2 WHERE id = 1
+--sleep 1
+--connection con_other
+SELECT TIMESTAMPDIFF(MICROSECOND, (SELECT ts FROM t_start), NOW(6)) < 5000000
+  AS served_while_row_lock_waits;
+--connection default
+COMMIT;
+--connection con_lock
+--reap
+
+--echo # The plugin counted both waits
+--connection default
+SELECT SUM(SLEEP_WAITS) > 0 AS sleep_waits_counted,
+       SUM(ROW_LOCK_WAITS) > 0 AS row_lock_waits_counted
+  FROM performance_schema.tp_thread_group_stats;
+
+--echo # Clean up
+--connection default
+--disconnect con_wait
+--disconnect con_lock
+--disconnect con_other
+DROP TABLE t1, t_start;
+--source include/wait_until_count_sessions.inc

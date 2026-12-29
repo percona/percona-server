@@ -1,0 +1,83 @@
+# The system variables of the built-in thread pool exist only when the thread
+# pool is enabled (--thread-handling=pool-of-threads). Without it, their
+# options are ignored with a warning. --help and --validate-config follow the
+# same rule.
+
+--source include/not_windows.inc
+
+CALL mtr.add_suppression("Ignoring option 'thread_pool_[a-z_]*': the built-in thread pool is not enabled");
+
+--let $assert_file = $MYSQLTEST_VARDIR/log/mysqld.1.err
+--let $assert_select = Ignoring option 'thread_pool_[a-z_]*': the built-in thread pool is not enabled
+
+--echo # Without the built-in thread pool the variables do not exist
+--error ER_UNKNOWN_SYSTEM_VARIABLE
+SELECT @@global.thread_pool_size;
+SELECT COUNT(*) FROM performance_schema.global_variables
+  WHERE VARIABLE_NAME LIKE 'thread\_pool\_%';
+
+--echo # and their options are ignored with a warning
+--let $restart_parameters = restart: --thread-pool-size=4 --loose-thread_pool_oversubscribe=5 --thread_pool_high_prio_mode=statements
+--source include/restart_mysqld.inc
+
+--let $assert_text = Three thread pool options are ignored
+--let $assert_count = 3
+--source include/assert_grep.inc
+
+--error ER_UNKNOWN_SYSTEM_VARIABLE
+SELECT @@global.thread_pool_oversubscribe;
+SELECT COUNT(*) FROM performance_schema.global_variables
+  WHERE VARIABLE_NAME LIKE 'thread\_pool\_%';
+
+--echo # With the built-in thread pool the variables exist and get the options
+--let $restart_parameters = restart: --thread-handling=pool-of-threads --thread-pool-size=4 --loose-thread_pool_oversubscribe=5 --thread_pool_high_prio_mode=statements
+--source include/restart_mysqld.inc
+
+SELECT @@global.thread_handling, @@global.thread_pool_size,
+       @@global.thread_pool_oversubscribe, @@global.thread_pool_high_prio_mode;
+SELECT VARIABLE_NAME, VARIABLE_SOURCE FROM performance_schema.variables_info
+  WHERE VARIABLE_NAME LIKE 'thread\_pool\_%' ORDER BY VARIABLE_NAME;
+
+SET GLOBAL thread_pool_stall_limit = 100;
+SELECT @@global.thread_pool_stall_limit;
+SET GLOBAL thread_pool_stall_limit = DEFAULT;
+SELECT @@global.thread_pool_stall_limit;
+
+--let $assert_text = No more thread pool options are ignored
+--let $assert_count = 3
+--source include/assert_grep.inc
+
+--let $restart_parameters = restart:
+--source include/restart_mysqld.inc
+
+--echo # --help --verbose lists the options only with the built-in thread pool
+--let $help_out = $MYSQL_TMP_DIR/tp_help.txt
+--exec $MYSQLD --no-defaults --help --verbose > $help_out 2>&1
+--let SEARCH_FILE = $help_out
+--let SEARCH_PATTERN = --thread-pool-size
+--source include/search_pattern.inc
+--exec $MYSQLD --no-defaults --help --verbose --thread-handling=pool-of-threads > $help_out 2>&1
+--source include/search_pattern.inc
+--let SEARCH_PATTERN = thread-pool-stall-limit +500
+--source include/search_pattern.inc
+--remove_file $help_out
+
+--echo # --validate-config ignores them with a warning, like a start does
+--let $validate_log = $MYSQL_TMP_DIR/tp_validate.log
+--exec $MYSQLD --no-defaults --secure-file-priv="" --validate-config --thread-pool-size=4 > $validate_log 2>&1
+--let SEARCH_FILE = $validate_log
+--let SEARCH_PATTERN = Ignoring option 'thread_pool_size': the built-in thread pool is not enabled
+--source include/search_pattern.inc
+--remove_file $validate_log
+--exec $MYSQLD --no-defaults --secure-file-priv="" --validate-config --thread-handling=pool-of-threads --thread-pool-size=4 > $validate_log 2>&1
+--let SEARCH_PATTERN = Ignoring option
+--source include/search_pattern.inc
+--remove_file $validate_log
+
+--echo # loaded-dynamically is shown while a plugin handles the connections; it
+--echo # cannot be set
+--error 1
+--exec $MYSQLD --no-defaults --secure-file-priv="" --validate-config --thread-handling=loaded-dynamically > $validate_log 2>&1
+--let SEARCH_PATTERN = thread_handling cannot be set to 'loaded-dynamically'
+--source include/search_pattern.inc
+--remove_file $validate_log

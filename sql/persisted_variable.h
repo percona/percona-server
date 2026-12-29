@@ -127,6 +127,8 @@ class Persisted_variables_cache final {
     Driver: Flush in-memory copy to persistent file
   */
   bool flush_to_file();
+  /** Path of the persisted variables file (Percona Server). */
+  const std::string &get_persist_filename() const { return m_persist_filename; }
   /**
     Write v2 persistent file
   */

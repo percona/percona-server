@@ -1,0 +1,61 @@
+Oracle's thread pool plugin in Percona Server
+=============================================
+
+plugin/thread_pool and its test suites (mysql-test/suite/thread_pool,
+thread_pool_noload, thread_pool_rpl) come from Oracle's MySQL. Keep them as
+Oracle ships them, so that every upstream refresh merges them cleanly.
+
+Percona's changes to Oracle's plugin code (keep the list short; report each
+one to Oracle and drop it once Oracle's release has the fix):
+
+- query_worker_thread_loop(): with dedicated listeners, a worker that is not
+  needed as a reserve thread ends, as in the other algorithms. Oracle's code
+  ignored the result of handle_worker_thread_sleep(), so the worker looped
+  while holding LOCK_group and the group stopped serving queries
+  (test thread_pool.percona_thread_pool_reserve_exit).
+
+What Percona Server does around the plugin, in Percona's own code:
+
+- The built-in thread pool (--thread-handling=pool-of-threads) and the plugin
+  have system variables with the same names (thread_pool_size,
+  thread_pool_stall_limit) and different meanings. The built-in thread pool
+  registers its variables only when it is enabled; otherwise the names belong
+  to the plugin. Options of the built-in thread pool are ignored with a
+  warning when it is not enabled (sql/sys_vars.cc, sql/mysqld.cc).
+  --help --verbose and --validate-config follow the same rule: to list the
+  options of the built-in thread pool, add --thread-handling=pool-of-threads.
+- With the plugin loaded, @@thread_handling is loaded-dynamically, as in
+  Oracle's MySQL. That value cannot be set with --thread-handling.
+- With --thread-handling=pool-of-threads, the plugin is refused and logs
+  ER_THREADPOOL_PLUGIN_CONFLICT (sql/sql_plugin.cc).
+- Settings saved with SET PERSIST for the thread pool that is not in use are
+  kept in mysqld-auto-thread-pool.cnf (sql/threadpool_saved_settings.cc).
+  Settings are moved also with --persisted-globals-load=OFF. If that file or
+  mysqld-auto.cnf cannot be read or written while settings are moved, the
+  server does not start (--help, --version and --validate-config only
+  warn). Like mysqld-auto.cnf, a world-writable file is not used.
+  RESET PERSIST without a name also clears the file; to forget one setting
+  kept there, edit the file while the server is stopped.
+- Waits and kill notifications of a session go to the built-in thread pool
+  when it is enabled, otherwise to the plugin, as in Oracle's MySQL
+  (Connection_handler_manager::event_functions_for()).
+
+Tests
+-----
+
+Do not edit Oracle's tests. Percona's tests in these suites are named
+percona_*. An Oracle test that expects Oracle's server behaviour is listed in
+mysql-test/collections/disabled.def and has a percona_thread_pool_* copy that
+expects Percona Server's behaviour.
+
+Upstream refresh
+----------------
+
+1. Merge Oracle's release as usual.
+2. For conflicts in plugin/thread_pool and in the three suites, take Oracle's
+   version, then reapply each Percona change listed above that Oracle's
+   release does not fix yet.
+3. For each thread_pool test in collections/disabled.def, compare Oracle's
+   new version with the old one and apply the change to its
+   percona_thread_pool_* copy.
+4. Run the three suites.

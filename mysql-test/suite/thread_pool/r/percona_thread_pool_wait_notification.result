@@ -1,0 +1,38 @@
+SELECT @@global.thread_pool_size;
+@@global.thread_pool_size
+1
+CREATE TABLE t_start (ts DATETIME(6));
+CREATE TABLE t1 (id INT PRIMARY KEY, v INT) ENGINE = InnoDB;
+INSERT INTO t1 VALUES (1, 1);
+# 1. A query waits in SLEEP()
+DELETE FROM t_start;
+INSERT INTO t_start VALUES (NOW(6));
+SELECT SLEEP(10);
+SELECT TIMESTAMPDIFF(MICROSECOND, (SELECT ts FROM t_start), NOW(6)) < 5000000
+AS served_while_sleep_waits;
+served_while_sleep_waits
+1
+SLEEP(10)
+0
+# 2. A query waits for a row lock
+BEGIN;
+SELECT * FROM t1 WHERE id = 1 FOR UPDATE;
+id	v
+1	1
+SET SESSION innodb_lock_wait_timeout = 10;
+DELETE FROM t_start;
+INSERT INTO t_start VALUES (NOW(6));
+UPDATE t1 SET v = 2 WHERE id = 1;
+SELECT TIMESTAMPDIFF(MICROSECOND, (SELECT ts FROM t_start), NOW(6)) < 5000000
+AS served_while_row_lock_waits;
+served_while_row_lock_waits
+1
+COMMIT;
+# The plugin counted both waits
+SELECT SUM(SLEEP_WAITS) > 0 AS sleep_waits_counted,
+SUM(ROW_LOCK_WAITS) > 0 AS row_lock_waits_counted
+FROM performance_schema.tp_thread_group_stats;
+sleep_waits_counted	row_lock_waits_counted
+1	1
+# Clean up
+DROP TABLE t1, t_start;

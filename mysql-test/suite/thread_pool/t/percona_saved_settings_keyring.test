@@ -1,0 +1,124 @@
+# Percona Server: moving the saved thread pool settings keeps the encrypted
+# SENSITIVE variables of mysqld-auto.cnf, with and without the keyring.
+
+--source include/have_thread_pool.inc
+--source include/have_component_keyring_file.inc
+
+CALL mtr.add_suppression("Plugin 'thread_pool' cannot be used with the built-in thread pool");
+CALL mtr.add_suppression("Duplicate variable name 'thread_pool_");
+CALL mtr.add_suppression("Plugin 'thread_pool' has conflicting system variables");
+CALL mtr.add_suppression("Plugin 'thread_pool' registration as a DAEMON failed");
+CALL mtr.add_suppression("Persisting SENSITIVE variables in encrypted form requires keyring component loaded through manifest file");
+CALL mtr.add_suppression("Cannot interpret persisted SENSITIVE system variables");
+CALL mtr.add_suppression("Currently unknown variable 'test_component");
+
+--let $MYSQLD_DATADIR = `SELECT @@datadir`
+--let $saved_file = $MYSQLD_DATADIR/mysqld-auto-thread-pool.cnf
+--let $persist_file = $MYSQLD_DATADIR/mysqld-auto.cnf
+--let $time_regex = /# saved [0-9-]+ [0-9:.]+ UTC by /# saved <time> UTC by /
+
+--source ../../component_keyring_file/inc/setup_component.inc
+
+--echo # 1. Save SENSITIVE variables, encrypted with the keyring
+INSTALL COMPONENT "file://component_test_sensitive_system_variables";
+SET PERSIST test_component.sensitive_string_1 = 'haha';
+SET PERSIST_ONLY test_component.sensitive_ro_string_1 = 'haha';
+
+--echo # 2. Start with the built-in thread pool, save a setting for it
+--let $restart_parameters = restart: --thread-handling=pool-of-threads $PLUGIN_DIR_OPT
+--source include/restart_mysqld_no_echo.inc
+SET PERSIST thread_pool_stall_limit = 100;
+SELECT VARIABLE_NAME, VARIABLE_VALUE FROM performance_schema.global_variables
+  WHERE VARIABLE_NAME LIKE 'test_component.sensitive%' ORDER BY VARIABLE_NAME;
+
+--echo # 3. Start with the plugin: the setting is moved, mysqld-auto.cnf is
+--echo #    written with the SENSITIVE variables still encrypted
+--let $restart_parameters = restart: $PLUGIN_DIR_OPT
+--source include/restart_mysqld_no_echo.inc
+--let $assert_file = $MYSQLTEST_VARDIR/log/mysqld.1.err
+--let $assert_text = The setting of the built-in thread pool is moved
+--let $assert_select = The built-in thread pool is not in use now. Moved 1 saved thread_pool_. setting
+--let $assert_count = 1
+--source include/assert_grep.inc
+SELECT @@global.thread_pool_stall_limit;
+SELECT VARIABLE_NAME, VARIABLE_VALUE FROM performance_schema.global_variables
+  WHERE VARIABLE_NAME LIKE 'test_component.sensitive%' ORDER BY VARIABLE_NAME;
+--let $assert_file = $persist_file
+--let $assert_text = mysqld-auto.cnf has no plain text SENSITIVE value
+--let $assert_select = haha
+--let $assert_count = 0
+--source include/assert_grep.inc
+--let $assert_text = mysqld-auto.cnf has the encrypted SENSITIVE variables
+--let $assert_select = mysql_sensitive_variables_blob
+--let $assert_count = 1
+--source include/assert_grep.inc
+--let $assert_text = mysqld-auto.cnf has no thread pool setting
+--let $assert_select = thread_pool_
+--let $assert_count = 0
+--source include/assert_grep.inc
+
+--echo # 4. Without the keyring and with
+--echo #    --persist-sensitive-variables-in-plaintext=OFF, the server does not
+--echo #    start: nothing changes on disk
+--source include/keyring_tests/helper/instance_remove_manifest.inc
+--let $assert_file = $saved_file
+--let $assert_text = Before: the built-in thread pool is not in use
+--let $assert_select = built-in thread pool = not in use
+--let $assert_count = 1
+--source include/assert_grep.inc
+--exec echo "wait" > $MYSQLTEST_VARDIR/tmp/mysqld.1.expect
+--shutdown_server
+--source include/wait_until_disconnected.inc
+--let $start_log = $MYSQLTEST_VARDIR/tmp/tp_keyring_failed_start.log
+--error 1
+--exec $MYSQLD_CMD --console --thread-handling=pool-of-threads --persist-sensitive-variables-in-plaintext=OFF > $start_log 2>&1
+--echo # The server stopped because of the SENSITIVE variables
+--let SEARCH_FILE = $start_log
+--let SEARCH_PATTERN = Cannot interpret persisted SENSITIVE system variables
+--source include/search_pattern.inc
+--echo # The saved settings file still says the built-in pool is not in use
+--let SEARCH_FILE = $saved_file
+--let SEARCH_PATTERN = built-in thread pool = not in use
+--source include/search_pattern.inc
+--echo # mysqld-auto.cnf still has no thread pool setting
+--let SEARCH_FILE = $persist_file
+--let SEARCH_PATTERN = thread_pool_
+--source include/search_pattern.inc
+--remove_file $start_log
+
+--echo # 5. Without the keyring and with
+--echo #    --persist-sensitive-variables-in-plaintext=ON (the default): the
+--echo #    setting comes back, the encrypted SENSITIVE variables are kept as
+--echo #    they are
+--let $restart_parameters = restart: --thread-handling=pool-of-threads
+--exec echo "$restart_parameters" > $MYSQLTEST_VARDIR/tmp/mysqld.1.expect
+--source include/wait_until_connected_again.inc
+SELECT @@global.thread_pool_stall_limit;
+--let $assert_file = $persist_file
+--let $assert_text = mysqld-auto.cnf has the setting of the built-in thread pool
+--let $assert_select = thread_pool_stall_limit
+--let $assert_count = 1
+--source include/assert_grep.inc
+--let $assert_text = mysqld-auto.cnf still has the encrypted SENSITIVE variables
+--let $assert_select = mysql_sensitive_variables_blob
+--source include/assert_grep.inc
+--let $assert_text = mysqld-auto.cnf has no plain text SENSITIVE value
+--let $assert_select = haha
+--let $assert_count = 0
+--source include/assert_grep.inc
+
+--echo # 6. With the keyring again: the SENSITIVE variables are still readable
+--source include/keyring_tests/helper/instance_create_manifest.inc
+--let $restart_parameters = restart: $PLUGIN_DIR_OPT
+--source include/restart_mysqld_no_echo.inc
+SELECT @@global.thread_pool_stall_limit;
+SELECT VARIABLE_NAME, VARIABLE_VALUE FROM performance_schema.global_variables
+  WHERE VARIABLE_NAME LIKE 'test_component.sensitive%' ORDER BY VARIABLE_NAME;
+--replace_regex $time_regex
+--cat_file $saved_file
+
+--echo # Clean up
+RESET PERSIST;
+UNINSTALL COMPONENT "file://component_test_sensitive_system_variables";
+--remove_file $saved_file
+--source ../../component_keyring_file/inc/teardown_component.inc

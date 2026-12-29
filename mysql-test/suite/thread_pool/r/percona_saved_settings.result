@@ -1,0 +1,277 @@
+CALL mtr.add_suppression("Plugin 'thread_pool' cannot be used with the built-in thread pool");
+CALL mtr.add_suppression("Duplicate variable name 'thread_pool_");
+CALL mtr.add_suppression("Plugin 'thread_pool' has conflicting system variables");
+CALL mtr.add_suppression("Plugin 'thread_pool' registration as a DAEMON failed");
+CALL mtr.add_suppression("Currently unknown variable 'thread_pool_");
+CALL mtr.add_suppression("unknown variable 'loose_thread_pool_");
+# 1. The plugin is in use: the file records that the built-in thread
+#    pool is not in use
+# Saved settings of the thread pool that is not in use.
+#
+# The built-in thread pool (--thread-handling=pool-of-threads) and the
+# thread_pool plugin have system variables with the same names and
+# different meanings. When the server starts with the built-in thread pool
+# after a start without it, or the other way round, it moves the
+# thread_pool_* settings saved with SET PERSIST or SET PERSIST_ONLY from
+# mysqld-auto.cnf to this file, and moves back the settings saved for the
+# thread pool that is now in use.
+#
+# RESET PERSIST without a name also removes the settings in this file.
+#
+# Written by the server. Do not edit it while the server runs.
+
+[in use]
+built-in thread pool = not in use
+# 2. Save settings for the built-in thread pool
+# restart: --thread-handling=pool-of-threads
+SET PERSIST thread_pool_stall_limit = 100;
+SET PERSIST_ONLY thread_pool_size = 5;
+# Saved settings of the thread pool that is not in use.
+#
+# The built-in thread pool (--thread-handling=pool-of-threads) and the
+# thread_pool plugin have system variables with the same names and
+# different meanings. When the server starts with the built-in thread pool
+# after a start without it, or the other way round, it moves the
+# thread_pool_* settings saved with SET PERSIST or SET PERSIST_ONLY from
+# mysqld-auto.cnf to this file, and moves back the settings saved for the
+# thread pool that is now in use.
+#
+# RESET PERSIST without a name also removes the settings in this file.
+#
+# Written by the server. Do not edit it while the server runs.
+
+[in use]
+built-in thread pool = in use
+# 3. Start with the plugin: the built-in settings are set aside
+# restart:
+include/assert_grep.inc [The settings of the built-in thread pool are set aside]
+SELECT @@global.thread_pool_size <> 5 AS plugin_size,
+@@global.thread_pool_stall_limit;
+plugin_size	@@global.thread_pool_stall_limit
+1	6
+SELECT VARIABLE_NAME FROM performance_schema.persisted_variables
+WHERE VARIABLE_NAME LIKE 'thread\_pool\_%' ORDER BY VARIABLE_NAME;
+VARIABLE_NAME
+SET PERSIST thread_pool_max_unused_threads = 8;
+SET PERSIST_ONLY thread_pool_size = 6;
+# Saved settings of the thread pool that is not in use.
+#
+# The built-in thread pool (--thread-handling=pool-of-threads) and the
+# thread_pool plugin have system variables with the same names and
+# different meanings. When the server starts with the built-in thread pool
+# after a start without it, or the other way round, it moves the
+# thread_pool_* settings saved with SET PERSIST or SET PERSIST_ONLY from
+# mysqld-auto.cnf to this file, and moves back the settings saved for the
+# thread pool that is now in use.
+#
+# RESET PERSIST without a name also removes the settings in this file.
+#
+# Written by the server. Do not edit it while the server runs.
+
+[in use]
+built-in thread pool = not in use
+
+[built-in: dynamic]
+thread_pool_size = 5    # saved <time> UTC by root@localhost
+thread_pool_stall_limit = 100    # saved <time> UTC by root@localhost
+# 4. Start with the built-in thread pool: its settings come back, with
+#    who saved them
+# restart: --thread-handling=pool-of-threads
+include/assert_grep.inc [The settings of the built-in thread pool come back]
+SELECT @@global.thread_pool_size, @@global.thread_pool_stall_limit;
+@@global.thread_pool_size	@@global.thread_pool_stall_limit
+5	100
+SELECT VARIABLE_NAME, VARIABLE_VALUE FROM performance_schema.persisted_variables
+WHERE VARIABLE_NAME LIKE 'thread\_pool\_%' ORDER BY VARIABLE_NAME;
+VARIABLE_NAME	VARIABLE_VALUE
+thread_pool_size	5
+thread_pool_stall_limit	100
+SELECT VARIABLE_NAME, VARIABLE_SOURCE, SET_USER, SET_HOST,
+SET_TIME < NOW() - INTERVAL 1 SECOND AS saved_before_restart
+FROM performance_schema.variables_info
+WHERE VARIABLE_NAME IN ('thread_pool_size', 'thread_pool_stall_limit')
+ORDER BY VARIABLE_NAME;
+VARIABLE_NAME	VARIABLE_SOURCE	SET_USER	SET_HOST	saved_before_restart
+thread_pool_size	PERSISTED	root	localhost	1
+thread_pool_stall_limit	PERSISTED	root	localhost	1
+# Saved settings of the thread pool that is not in use.
+#
+# The built-in thread pool (--thread-handling=pool-of-threads) and the
+# thread_pool plugin have system variables with the same names and
+# different meanings. When the server starts with the built-in thread pool
+# after a start without it, or the other way round, it moves the
+# thread_pool_* settings saved with SET PERSIST or SET PERSIST_ONLY from
+# mysqld-auto.cnf to this file, and moves back the settings saved for the
+# thread pool that is now in use.
+#
+# RESET PERSIST without a name also removes the settings in this file.
+#
+# Written by the server. Do not edit it while the server runs.
+
+[in use]
+built-in thread pool = in use
+
+[plugin: dynamic]
+thread_pool_max_unused_threads = 8    # saved <time> UTC by root@localhost
+
+[plugin: read-only]
+thread_pool_size = 6    # saved <time> UTC by root@localhost
+# 5. Start with no thread pool at all: the built-in settings are set
+#    aside, the plugin settings are back in mysqld-auto.cnf
+# restart: --thread_pool=OFF
+include/assert_grep.inc [The settings of the built-in thread pool are set aside again]
+SELECT COUNT(*) AS thread_pool_variables FROM performance_schema.global_variables
+WHERE VARIABLE_NAME LIKE 'thread\_pool\_%';
+thread_pool_variables
+0
+# Saved settings of the thread pool that is not in use.
+#
+# The built-in thread pool (--thread-handling=pool-of-threads) and the
+# thread_pool plugin have system variables with the same names and
+# different meanings. When the server starts with the built-in thread pool
+# after a start without it, or the other way round, it moves the
+# thread_pool_* settings saved with SET PERSIST or SET PERSIST_ONLY from
+# mysqld-auto.cnf to this file, and moves back the settings saved for the
+# thread pool that is now in use.
+#
+# RESET PERSIST without a name also removes the settings in this file.
+#
+# Written by the server. Do not edit it while the server runs.
+
+[in use]
+built-in thread pool = not in use
+
+[built-in: dynamic]
+thread_pool_size = 5    # saved <time> UTC by root@localhost
+thread_pool_stall_limit = 100    # saved <time> UTC by root@localhost
+# 6. Start with the built-in thread pool again
+# restart: --thread-handling=pool-of-threads
+SELECT @@global.thread_pool_size, @@global.thread_pool_stall_limit;
+@@global.thread_pool_size	@@global.thread_pool_stall_limit
+5	100
+# 7. RESET PERSIST also forgets the settings kept for the plugin
+RESET PERSIST thread_pool_stall_limit;
+RESET PERSIST thread_pool_size;
+# Only with the privileges RESET PERSIST needs: thread_pool_size kept
+# for the plugin needs PERSIST_RO_VARIABLES_ADMIN. The refused statement
+# changes nothing, also not in mysqld-auto.cnf.
+SET PERSIST thread_pool_stall_limit = 100;
+CREATE USER tp_user;
+GRANT SYSTEM_VARIABLES_ADMIN ON *.* TO tp_user;
+RESET PERSIST;
+Got one of the listed errors
+DROP USER tp_user;
+SELECT VARIABLE_NAME, VARIABLE_VALUE FROM performance_schema.persisted_variables
+WHERE VARIABLE_NAME LIKE 'thread\_pool\_%' ORDER BY VARIABLE_NAME;
+VARIABLE_NAME	VARIABLE_VALUE
+thread_pool_stall_limit	100
+# Saved settings of the thread pool that is not in use.
+#
+# The built-in thread pool (--thread-handling=pool-of-threads) and the
+# thread_pool plugin have system variables with the same names and
+# different meanings. When the server starts with the built-in thread pool
+# after a start without it, or the other way round, it moves the
+# thread_pool_* settings saved with SET PERSIST or SET PERSIST_ONLY from
+# mysqld-auto.cnf to this file, and moves back the settings saved for the
+# thread pool that is now in use.
+#
+# RESET PERSIST without a name also removes the settings in this file.
+#
+# Written by the server. Do not edit it while the server runs.
+
+[in use]
+built-in thread pool = in use
+
+[plugin: dynamic]
+thread_pool_max_unused_threads = 8    # saved <time> UTC by root@localhost
+
+[plugin: read-only]
+thread_pool_size = 6    # saved <time> UTC by root@localhost
+RESET PERSIST;
+# Saved settings of the thread pool that is not in use.
+#
+# The built-in thread pool (--thread-handling=pool-of-threads) and the
+# thread_pool plugin have system variables with the same names and
+# different meanings. When the server starts with the built-in thread pool
+# after a start without it, or the other way round, it moves the
+# thread_pool_* settings saved with SET PERSIST or SET PERSIST_ONLY from
+# mysqld-auto.cnf to this file, and moves back the settings saved for the
+# thread pool that is now in use.
+#
+# RESET PERSIST without a name also removes the settings in this file.
+#
+# Written by the server. Do not edit it while the server runs.
+
+[in use]
+built-in thread pool = in use
+# restart:
+include/assert_grep.inc [Nothing comes back for the plugin]
+SELECT @@global.thread_pool_stall_limit;
+@@global.thread_pool_stall_limit
+6
+SELECT COUNT(*) AS saved_thread_pool_settings
+FROM performance_schema.persisted_variables
+WHERE VARIABLE_NAME LIKE 'thread\_pool\_%';
+saved_thread_pool_settings
+0
+# 8. With --persisted-globals-load=OFF the settings are moved too, so a
+#    setting saved in that run stays with the thread pool it was saved for
+# restart: --thread-handling=pool-of-threads
+SET PERSIST thread_pool_stall_limit = 100;
+# restart: --persisted-globals-load=OFF
+# The plugin's own setting: 7 units of 10 ms
+SET PERSIST thread_pool_stall_limit = 7;
+# restart: --thread-handling=pool-of-threads
+SELECT @@global.thread_pool_stall_limit;
+@@global.thread_pool_stall_limit
+100
+# Saved settings of the thread pool that is not in use.
+#
+# The built-in thread pool (--thread-handling=pool-of-threads) and the
+# thread_pool plugin have system variables with the same names and
+# different meanings. When the server starts with the built-in thread pool
+# after a start without it, or the other way round, it moves the
+# thread_pool_* settings saved with SET PERSIST or SET PERSIST_ONLY from
+# mysqld-auto.cnf to this file, and moves back the settings saved for the
+# thread pool that is now in use.
+#
+# RESET PERSIST without a name also removes the settings in this file.
+#
+# Written by the server. Do not edit it while the server runs.
+
+[in use]
+built-in thread pool = in use
+
+[plugin: dynamic]
+thread_pool_stall_limit = 7    # saved <time> UTC by root@localhost
+# restart:
+SELECT @@global.thread_pool_stall_limit;
+@@global.thread_pool_stall_limit
+7
+RESET PERSIST;
+# 9. With --persisted-globals-load=OFF a saved thread_handling is not
+#    applied, so it does not decide which thread pool is in use
+SET PERSIST_ONLY thread_handling = 'pool-of-threads';
+# restart: --persisted-globals-load=OFF
+SELECT @@global.thread_handling;
+@@global.thread_handling
+loaded-dynamically
+# Saved settings of the thread pool that is not in use.
+#
+# The built-in thread pool (--thread-handling=pool-of-threads) and the
+# thread_pool plugin have system variables with the same names and
+# different meanings. When the server starts with the built-in thread pool
+# after a start without it, or the other way round, it moves the
+# thread_pool_* settings saved with SET PERSIST or SET PERSIST_ONLY from
+# mysqld-auto.cnf to this file, and moves back the settings saved for the
+# thread pool that is now in use.
+#
+# RESET PERSIST without a name also removes the settings in this file.
+#
+# Written by the server. Do not edit it while the server runs.
+
+[in use]
+built-in thread pool = not in use
+RESET PERSIST;
+# Clean up
+# restart:

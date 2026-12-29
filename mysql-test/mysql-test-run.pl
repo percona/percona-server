@@ -326,6 +326,7 @@ our @DEFAULT_SUITES = qw(
   component_encryption_udf
   component_js_lang
   component_masking_functions
+  component_percona_telemetry
   procfs
   rocksdb
   rocksdb_rpl

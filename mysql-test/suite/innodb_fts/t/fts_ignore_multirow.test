@@ -1,0 +1,84 @@
+--echo #
+--echo # Follow-up to Bug#38547442 (UPDATE IGNORE FK cascade FTS assertion).
+--echo # Rows processed successfully by earlier rows of a multi-row
+--echo # INSERT IGNORE / UPDATE IGNORE must stay searchable when a later row
+--echo # fails with an error turned into a warning by IGNORE.
+--echo #
+
+SET @saved_optimize_fulltext_only = @@GLOBAL.innodb_optimize_fulltext_only;
+
+--echo # multi-row INSERT IGNORE, duplicate in the middle
+CREATE TABLE t1 (id INT PRIMARY KEY, a VARCHAR(40), FULLTEXT KEY ft (a)) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1,'one');
+INSERT IGNORE INTO t1 VALUES (2,'alpha'),(1,'dup'),(3,'gamma');
+SELECT * FROM t1 ORDER BY id;
+SELECT * FROM t1 WHERE MATCH(a) AGAINST('alpha');
+SELECT * FROM t1 WHERE MATCH(a) AGAINST('gamma');
+SELECT * FROM t1 WHERE MATCH(a) AGAINST('dup');
+BEGIN;
+INSERT IGNORE INTO t1 VALUES (4,'delta'),(1,'dup'),(5,'epsilon');
+COMMIT;
+SELECT * FROM t1 WHERE MATCH(a) AGAINST('delta');
+SELECT * FROM t1 WHERE MATCH(a) AGAINST('epsilon');
+SET GLOBAL innodb_optimize_fulltext_only=1;
+OPTIMIZE TABLE t1;
+SET GLOBAL innodb_optimize_fulltext_only = @saved_optimize_fulltext_only;
+SELECT * FROM t1 WHERE MATCH(a) AGAINST('alpha delta epsilon gamma' IN BOOLEAN MODE);
+DROP TABLE t1;
+
+--echo # multi-row UPDATE IGNORE
+CREATE TABLE t2 (id INT PRIMARY KEY, a VARCHAR(40), u INT, UNIQUE KEY(u), FULLTEXT KEY ft (a)) ENGINE=InnoDB;
+INSERT INTO t2 VALUES (1,'aaa',1),(2,'bbb',2),(3,'ccc',3);
+BEGIN;
+UPDATE IGNORE t2 SET a = CONCAT(a,'x'), u = 10 WHERE id IN (1,2);
+SELECT * FROM t2 ORDER BY id;
+COMMIT;
+SELECT * FROM t2 WHERE MATCH(a) AGAINST('aaax');
+SELECT * FROM t2 WHERE MATCH(a) AGAINST('bbb');
+SELECT * FROM t2 WHERE MATCH(a) AGAINST('bbbx');
+SET GLOBAL innodb_optimize_fulltext_only=1;
+OPTIMIZE TABLE t2;
+SET GLOBAL innodb_optimize_fulltext_only = @saved_optimize_fulltext_only;
+SELECT * FROM t2 WHERE MATCH(a) AGAINST('aaax bbb' IN BOOLEAN MODE);
+DROP TABLE t2;
+
+--echo # multi-row INSERT IGNORE ... ON DUPLICATE KEY UPDATE
+CREATE TABLE t3 (id INT PRIMARY KEY, a VARCHAR(40), u INT, UNIQUE KEY(u), FULLTEXT KEY ft (a)) ENGINE=InnoDB;
+INSERT INTO t3 VALUES (1,'aaa',1),(2,'bbb',2);
+INSERT IGNORE INTO t3 VALUES (10,'newone',10),(1,'upd',2),(11,'newtwo',11)
+  ON DUPLICATE KEY UPDATE a = 'upd', u = 2;
+SELECT * FROM t3 ORDER BY id;
+SELECT * FROM t3 WHERE MATCH(a) AGAINST('newone');
+SELECT * FROM t3 WHERE MATCH(a) AGAINST('newtwo');
+SELECT * FROM t3 WHERE MATCH(a) AGAINST('upd');
+SELECT * FROM t3 WHERE MATCH(a) AGAINST('aaa');
+DROP TABLE t3;
+
+--echo # multi-row REPLACE (no error involved)
+CREATE TABLE t4 (id INT PRIMARY KEY, a VARCHAR(40), u INT, UNIQUE KEY(u), FULLTEXT KEY ft (a)) ENGINE=InnoDB;
+INSERT INTO t4 VALUES (1,'aaa',1),(2,'bbb',2);
+REPLACE INTO t4 VALUES (10,'newone',10),(3,'repl',2),(11,'newtwo',11);
+SELECT * FROM t4 ORDER BY id;
+SELECT * FROM t4 WHERE MATCH(a) AGAINST('newone');
+SELECT * FROM t4 WHERE MATCH(a) AGAINST('repl');
+SELECT * FROM t4 WHERE MATCH(a) AGAINST('newtwo');
+SELECT * FROM t4 WHERE MATCH(a) AGAINST('bbb');
+DROP TABLE t4;
+
+--echo # FK cascade multi-row
+CREATE TABLE p (a VARCHAR(40) NOT NULL, PRIMARY KEY (a)) ENGINE=InnoDB;
+CREATE TABLE c (id INT NOT NULL, a VARCHAR(40) NOT NULL, PRIMARY KEY (id), KEY (a), UNIQUE KEY ia(id,a), FULLTEXT KEY ft (a),
+  CONSTRAINT fk FOREIGN KEY (a) REFERENCES p (a) ON UPDATE CASCADE) ENGINE=InnoDB;
+CREATE TABLE g (id INT NOT NULL PRIMARY KEY, a VARCHAR(40) NOT NULL, KEY(id,a),
+  CONSTRAINT fkg FOREIGN KEY (id,a) REFERENCES c (id,a) ON UPDATE RESTRICT) ENGINE=InnoDB;
+INSERT INTO p VALUES ('xxx'), ('yyy');
+INSERT INTO c VALUES (1, 'xxx'), (2, 'xxx'), (3, 'yyy');
+INSERT INTO g VALUES (2,'xxx');
+BEGIN;
+UPDATE IGNORE p SET a = 'zzz' WHERE a = 'xxx';
+COMMIT;
+SELECT * FROM p ORDER BY a;
+SELECT * FROM c ORDER BY id;
+SELECT * FROM c WHERE MATCH(a) AGAINST('xxx');
+SELECT * FROM c WHERE MATCH(a) AGAINST('zzz');
+DROP TABLE g, c, p;

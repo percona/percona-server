@@ -1,0 +1,205 @@
+--echo #
+--echo # Follow-up to Bug#38547442: more scenarios where a row operation of a
+--echo # statement fails and InnoDB rolls back to the row savepoint. Only the
+--echo # FTS operations of the failed row (and its cascades) may be undone.
+--echo #
+
+SET @saved_optimize_fulltext_only = @@GLOBAL.innodb_optimize_fulltext_only;
+SET @saved_ft_aux_table = @@GLOBAL.innodb_ft_aux_table;
+
+--echo # A. Multi-row DELETE IGNORE, the middle row is referenced (RESTRICT)
+CREATE TABLE t (id INT PRIMARY KEY, a VARCHAR(40), FULLTEXT KEY ft (a)) ENGINE=InnoDB;
+CREATE TABLE r (id INT PRIMARY KEY, FOREIGN KEY (id) REFERENCES t (id)) ENGINE=InnoDB;
+INSERT INTO t VALUES (1,'one'),(2,'two'),(3,'three'),(4,'four');
+INSERT INTO r VALUES (2);
+SET GLOBAL innodb_optimize_fulltext_only=1;
+OPTIMIZE TABLE t;
+SET GLOBAL innodb_ft_aux_table='test/t';
+--sorted_result
+SELECT * FROM INFORMATION_SCHEMA.INNODB_FT_DELETED;
+BEGIN;
+DELETE IGNORE FROM t WHERE id IN (1,2,3);
+COMMIT;
+SELECT * FROM t ORDER BY id;
+--echo # doc ids of rows 1 and 3 must be marked as deleted
+--sorted_result
+SELECT * FROM INFORMATION_SCHEMA.INNODB_FT_DELETED;
+SELECT * FROM t WHERE MATCH(a) AGAINST('one two three four' IN BOOLEAN MODE) ORDER BY id;
+OPTIMIZE TABLE t;
+SET GLOBAL innodb_optimize_fulltext_only = @saved_optimize_fulltext_only;
+SET GLOBAL innodb_ft_aux_table = @saved_ft_aux_table;
+DROP TABLE r, t;
+
+--echo # B. Non-IGNORE multi-row UPDATE: row 1 cascades into the FTS child,
+--echo #    row 2 fails, the statement is rolled back, then the same child
+--echo #    row is updated again in the same transaction.
+CREATE TABLE p (a VARCHAR(40) NOT NULL PRIMARY KEY, k INT, KEY(k)) ENGINE=InnoDB;
+CREATE TABLE c (id INT NOT NULL PRIMARY KEY, a VARCHAR(40) NOT NULL, UNIQUE KEY ia(id,a), FULLTEXT KEY ft (a),
+  FOREIGN KEY (a) REFERENCES p (a) ON UPDATE CASCADE) ENGINE=InnoDB;
+CREATE TABLE g (id INT NOT NULL PRIMARY KEY, a VARCHAR(40) NOT NULL, KEY(id,a),
+  FOREIGN KEY (id,a) REFERENCES c (id,a) ON UPDATE RESTRICT) ENGINE=InnoDB;
+INSERT INTO p VALUES ('aaa',1), ('bbb',1);
+INSERT INTO c VALUES (1,'aaa'), (2,'bbb');
+INSERT INTO g VALUES (2,'bbb');
+BEGIN;
+--error ER_ROW_IS_REFERENCED_2
+UPDATE p SET a = CONCAT(a,'new') WHERE k = 1 ORDER BY a;
+UPDATE p SET a = 'aaaz' WHERE a = 'aaa';
+UPDATE p SET a = 'aaay' WHERE a = 'aaaz';
+COMMIT;
+SELECT * FROM c ORDER BY id;
+SELECT * FROM c WHERE MATCH(a) AGAINST('aaa');
+SELECT * FROM c WHERE MATCH(a) AGAINST('aaanew');
+SELECT * FROM c WHERE MATCH(a) AGAINST('aaay');
+SELECT * FROM c WHERE MATCH(a) AGAINST('bbb');
+DROP TABLE g, c, p;
+
+--echo # C. Two levels of cascades into FTS tables, multiple FTS tables,
+--echo #    failing row in the middle, statement repeated in the same trx.
+CREATE TABLE p (a VARCHAR(40) NOT NULL PRIMARY KEY, k INT, t TEXT, KEY(k), FULLTEXT KEY ftp (t)) ENGINE=InnoDB;
+CREATE TABLE c (id INT NOT NULL PRIMARY KEY, a VARCHAR(40) NOT NULL, UNIQUE KEY ua(a), FULLTEXT KEY ft (a),
+  FOREIGN KEY (a) REFERENCES p (a) ON UPDATE CASCADE) ENGINE=InnoDB;
+CREATE TABLE gc (id INT NOT NULL PRIMARY KEY, a VARCHAR(40) NOT NULL, UNIQUE KEY(a), FULLTEXT KEY ft (a),
+  FOREIGN KEY (a) REFERENCES c (a) ON UPDATE CASCADE) ENGINE=InnoDB;
+CREATE TABLE r (id INT NOT NULL PRIMARY KEY, a VARCHAR(40) NOT NULL, KEY(a),
+  FOREIGN KEY (a) REFERENCES gc (a) ON UPDATE RESTRICT) ENGINE=InnoDB;
+INSERT INTO p VALUES ('aaa',1,'ptext aaa'), ('bbb',1,'ptext bbb'), ('ccc',1,'ptext ccc');
+INSERT INTO c VALUES (1,'aaa'), (2,'bbb'), (3,'ccc');
+INSERT INTO gc VALUES (1,'aaa'), (2,'bbb'), (3,'ccc');
+INSERT INTO r VALUES (2,'bbb');
+BEGIN;
+UPDATE IGNORE p SET a = CONCAT(a,'x'), t = CONCAT('pnew ', a) WHERE k = 1 ORDER BY a;
+UPDATE IGNORE p SET a = CONCAT(a,'y'), t = CONCAT('pnewer ', a) WHERE k = 1 ORDER BY a;
+COMMIT;
+SELECT * FROM p ORDER BY a;
+SELECT * FROM c ORDER BY id;
+SELECT * FROM gc ORDER BY id;
+SELECT a FROM p WHERE MATCH(t) AGAINST('pnewer' IN BOOLEAN MODE) ORDER BY a;
+SELECT a FROM p WHERE MATCH(t) AGAINST('ptext' IN BOOLEAN MODE) ORDER BY a;
+SELECT id FROM c WHERE MATCH(a) AGAINST('aaaxy cccxy' IN BOOLEAN MODE) ORDER BY id;
+SELECT id FROM c WHERE MATCH(a) AGAINST('aaa ccc aaax cccx' IN BOOLEAN MODE) ORDER BY id;
+SELECT id FROM c WHERE MATCH(a) AGAINST('bbb' IN BOOLEAN MODE) ORDER BY id;
+SELECT id FROM gc WHERE MATCH(a) AGAINST('aaaxy cccxy' IN BOOLEAN MODE) ORDER BY id;
+SELECT id FROM gc WHERE MATCH(a) AGAINST('aaa ccc aaax cccx' IN BOOLEAN MODE) ORDER BY id;
+SELECT id FROM gc WHERE MATCH(a) AGAINST('bbb' IN BOOLEAN MODE) ORDER BY id;
+DROP TABLE r, gc, c, p;
+
+--echo # D. SAVEPOINT / ROLLBACK TO SAVEPOINT around IGNORE statements
+CREATE TABLE p (a VARCHAR(40) NOT NULL PRIMARY KEY, k INT, KEY(k)) ENGINE=InnoDB;
+CREATE TABLE c (id INT NOT NULL PRIMARY KEY, a VARCHAR(40) NOT NULL, UNIQUE KEY ia(id,a), FULLTEXT KEY ft (a),
+  FOREIGN KEY (a) REFERENCES p (a) ON UPDATE CASCADE) ENGINE=InnoDB;
+CREATE TABLE g (id INT NOT NULL PRIMARY KEY, a VARCHAR(40) NOT NULL, KEY(id,a),
+  FOREIGN KEY (id,a) REFERENCES c (id,a) ON UPDATE RESTRICT) ENGINE=InnoDB;
+INSERT INTO p VALUES ('aaa',1), ('bbb',1), ('ccc',1);
+INSERT INTO c VALUES (1,'aaa'), (2,'bbb'), (3,'ccc');
+INSERT INTO g VALUES (2,'bbb');
+BEGIN;
+INSERT INTO p VALUES ('ddd',2);
+INSERT INTO c VALUES (4,'ddd');
+SAVEPOINT s1;
+UPDATE IGNORE p SET a = CONCAT(a,'1') WHERE k = 1 ORDER BY a;
+SAVEPOINT s2;
+UPDATE IGNORE p SET a = CONCAT(a,'2') WHERE k = 1 ORDER BY a;
+ROLLBACK TO SAVEPOINT s2;
+UPDATE IGNORE p SET a = CONCAT(a,'3') WHERE k = 1 ORDER BY a;
+ROLLBACK TO SAVEPOINT s1;
+UPDATE IGNORE p SET a = CONCAT(a,'4') WHERE k = 1 ORDER BY a;
+UPDATE IGNORE p SET a = CONCAT(a,'5') WHERE k = 1 ORDER BY a;
+COMMIT;
+SELECT * FROM c ORDER BY id;
+SELECT id FROM c WHERE MATCH(a) AGAINST('aaa45 ccc45 ddd' IN BOOLEAN MODE) ORDER BY id;
+SELECT id FROM c WHERE MATCH(a) AGAINST('aaa ccc aaa1 ccc1 aaa12 aaa13 aaa4 ccc4' IN BOOLEAN MODE) ORDER BY id;
+SELECT id FROM c WHERE MATCH(a) AGAINST('bbb' IN BOOLEAN MODE) ORDER BY id;
+DROP TABLE g, c, p;
+
+--echo # E. The failing row cascades into the same FTS child row as an
+--echo #    earlier row of the statement (same doc id changed twice),
+--echo #    statement repeated in the same trx.
+CREATE TABLE p (a VARCHAR(40) NOT NULL PRIMARY KEY) ENGINE=InnoDB;
+CREATE TABLE c (id INT NOT NULL PRIMARY KEY, a VARCHAR(40) NOT NULL, b VARCHAR(40) NOT NULL,
+  KEY(a), UNIQUE KEY ib(id,b), FULLTEXT KEY ft (a,b),
+  FOREIGN KEY (a) REFERENCES p (a) ON UPDATE CASCADE,
+  FOREIGN KEY (b) REFERENCES p (a) ON UPDATE CASCADE) ENGINE=InnoDB;
+CREATE TABLE g (id INT NOT NULL PRIMARY KEY, b VARCHAR(40) NOT NULL, KEY(id,b),
+  FOREIGN KEY (id,b) REFERENCES c (id,b) ON UPDATE RESTRICT) ENGINE=InnoDB;
+INSERT INTO p VALUES ('aaa'), ('bbb');
+INSERT INTO c VALUES (1,'aaa','bbb');
+INSERT INTO g VALUES (1,'bbb');
+BEGIN;
+UPDATE IGNORE p SET a = CONCAT(a,'x') ORDER BY a;
+UPDATE IGNORE p SET a = CONCAT(a,'y') ORDER BY a;
+COMMIT;
+SELECT * FROM p ORDER BY a;
+SELECT * FROM c ORDER BY id;
+SELECT id FROM c WHERE MATCH(a,b) AGAINST('aaaxy' IN BOOLEAN MODE);
+SELECT id FROM c WHERE MATCH(a,b) AGAINST('bbb' IN BOOLEAN MODE);
+SELECT id FROM c WHERE MATCH(a,b) AGAINST('aaa aaax' IN BOOLEAN MODE);
+DROP TABLE g, c, p;
+
+--echo # F. Non-IGNORE multi-row INSERT with user FTS_DOC_ID fails on a
+--echo #    duplicate, then the same doc ids are inserted in the same trx
+CREATE TABLE t (FTS_DOC_ID BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+  a VARCHAR(40), u INT, UNIQUE KEY(u), FULLTEXT KEY ft (a)) ENGINE=InnoDB;
+INSERT INTO t VALUES (1,'one',1);
+BEGIN;
+--error ER_DUP_ENTRY
+INSERT INTO t VALUES (2,'two',2),(3,'three',3),(4,'dup',1);
+INSERT INTO t VALUES (2,'deux',2),(3,'trois',3);
+INSERT IGNORE INTO t VALUES (4,'quatre',4),(5,'dup',1),(6,'six',6);
+COMMIT;
+SELECT * FROM t ORDER BY FTS_DOC_ID;
+SELECT FTS_DOC_ID FROM t WHERE MATCH(a) AGAINST('one deux trois quatre six' IN BOOLEAN MODE) ORDER BY FTS_DOC_ID;
+SELECT FTS_DOC_ID FROM t WHERE MATCH(a) AGAINST('two three dup' IN BOOLEAN MODE) ORDER BY FTS_DOC_ID;
+DROP TABLE t;
+
+--echo # G. ON DELETE CASCADE into an FTS child (FK column is FTS indexed),
+--echo #    multi-row DELETE IGNORE, middle row blocked by a RESTRICT on the child
+CREATE TABLE p (a VARCHAR(40) PRIMARY KEY) ENGINE=InnoDB;
+CREATE TABLE c (id INT PRIMARY KEY, a VARCHAR(40), KEY(a), FULLTEXT KEY ft (a),
+  FOREIGN KEY (a) REFERENCES p (a) ON DELETE CASCADE) ENGINE=InnoDB;
+CREATE TABLE r (id INT PRIMARY KEY, FOREIGN KEY (id) REFERENCES c (id)) ENGINE=InnoDB;
+INSERT INTO p VALUES ('one'),('two'),('three');
+INSERT INTO c VALUES (1,'one'),(2,'two'),(3,'three');
+INSERT INTO r VALUES (2);
+SET GLOBAL innodb_optimize_fulltext_only=1;
+OPTIMIZE TABLE c;
+SET GLOBAL innodb_ft_aux_table='test/c';
+BEGIN;
+DELETE IGNORE FROM p ORDER BY a;
+COMMIT;
+SELECT * FROM p ORDER BY a;
+SELECT * FROM c ORDER BY id;
+--echo # doc ids of c rows 1 and 3 must be marked as deleted
+--sorted_result
+SELECT * FROM INFORMATION_SCHEMA.INNODB_FT_DELETED;
+SELECT id FROM c WHERE MATCH(a) AGAINST('one two three' IN BOOLEAN MODE) ORDER BY id;
+SET GLOBAL innodb_optimize_fulltext_only = @saved_optimize_fulltext_only;
+SET GLOBAL innodb_ft_aux_table = @saved_ft_aux_table;
+DROP TABLE r, c, p;
+
+--echo # H. Multi-row REPLACE, the middle row replaces an existing row
+CREATE TABLE t (id INT PRIMARY KEY, a VARCHAR(40), FULLTEXT KEY ft (a)) ENGINE=InnoDB;
+INSERT INTO t VALUES (1,'orig');
+BEGIN;
+REPLACE INTO t VALUES (2,'alpha'),(1,'beta'),(3,'gamma');
+COMMIT;
+SELECT * FROM t ORDER BY id;
+SELECT id FROM t WHERE MATCH(a) AGAINST('alpha beta gamma' IN BOOLEAN MODE) ORDER BY id;
+SELECT id FROM t WHERE MATCH(a) AGAINST('orig' IN BOOLEAN MODE) ORDER BY id;
+DROP TABLE t;
+
+--echo # I. A BEFORE INSERT trigger writes into another FTS table, a later
+--echo #    row of a multi-row INSERT IGNORE fails with a duplicate key
+CREATE TABLE t1 (id INT PRIMARY KEY) ENGINE=InnoDB;
+CREATE TABLE t2 (id INT AUTO_INCREMENT PRIMARY KEY, a VARCHAR(40), FULLTEXT KEY ft (a)) ENGINE=InnoDB;
+CREATE TRIGGER tr BEFORE INSERT ON t1 FOR EACH ROW
+  INSERT INTO t2 (a) VALUES (CONCAT('word', NEW.id));
+INSERT INTO t1 VALUES (1);
+BEGIN;
+INSERT IGNORE INTO t1 VALUES (2),(1),(3);
+COMMIT;
+SELECT * FROM t1 ORDER BY id;
+SELECT * FROM t2 ORDER BY id;
+--echo # all rows written by the trigger must be found
+SELECT id FROM t2 WHERE MATCH(a) AGAINST('word1 word2 word3' IN BOOLEAN MODE) ORDER BY id;
+DROP TABLE t1, t2;

@@ -230,3 +230,49 @@ UPDATE t1 SET ip_col=23486 WHERE ip_col = 2680;
 --source include/assert.inc
 
 DROP TABLE t1;
+
+--echo #
+--echo # Bug PS-10072: extending a compressed VARCHAR across the stored
+--echo # length barrier must rebuild the table
+--echo #
+# 253 letters that stay longer than 127 bytes after compression
+--let $ps10072_value = qGjZtLxVfDaKbYOpEUmNRWSiHgBcFpLaQwMrSnTzXyCvJuKdFEaBnCdRgTpMwQfJxHyUvIeOzGkSfNbPkYwVcXzAjLmDtFuQiOWdVjAyKfLpUsXnRzBmQeCiTgHoFvYwZxMkNjGbRaEpCuIdSqTFeYgIuBvNxRzQpSmTkCjHzWdVbYaMlEkFhOjZqUcXiDfPgLaRLpZkYjIxGfEdRcBnAmSqUoWtVhNjKpLmFgCvXzQaByTfEuIzR
+
+# VARCHAR(252) -> VARCHAR(253): stored lengths 254 -> 255, still in-place
+CREATE TABLE t1 (c1 VARCHAR(252) COLUMN_FORMAT COMPRESSED) CHARACTER SET ascii ENGINE=InnoDB;
+--replace_result $ps10072_value <VALUE>
+eval INSERT INTO t1 VALUES (LEFT('$ps10072_value', 252));
+ALTER TABLE t1 MODIFY c1 VARCHAR(253) COLUMN_FORMAT COMPRESSED, ALGORITHM=INPLACE;
+--let $assert_text = value in the compressed VARCHAR(253) column should be unchanged
+--let $assert_cond = [SELECT c1 = LEFT("$ps10072_value", 252) FROM t1] = 1
+--source include/assert.inc
+
+# VARCHAR(253) -> VARCHAR(254): stored lengths 255 -> 256, needs a copy
+--error ER_ALTER_OPERATION_NOT_SUPPORTED_REASON
+ALTER TABLE t1 MODIFY c1 VARCHAR(254) COLUMN_FORMAT COMPRESSED, ALGORITHM=INPLACE;
+--error ER_ALTER_OPERATION_NOT_SUPPORTED_REASON
+ALTER TABLE t1 MODIFY c1 VARCHAR(254) COLUMN_FORMAT COMPRESSED, ALGORITHM=INSTANT;
+--replace_result $ps10072_value <VALUE>
+eval UPDATE t1 SET c1 = '$ps10072_value';
+ALTER TABLE t1 MODIFY c1 VARCHAR(254) COLUMN_FORMAT COMPRESSED;
+--let $assert_text = value in the compressed VARCHAR(254) column should be unchanged
+--let $assert_cond = [SELECT c1 = "$ps10072_value" FROM t1] = 1
+--source include/assert.inc
+CHECK TABLE t1;
+DROP TABLE t1;
+
+# The same for a partitioned table, with a virtual column before the
+# compressed one
+CREATE TABLE t1 (id INT PRIMARY KEY, v INT AS (id + 1) VIRTUAL,
+  c1 VARCHAR(253) COLUMN_FORMAT COMPRESSED) CHARACTER SET ascii ENGINE=InnoDB
+  PARTITION BY HASH(id) PARTITIONS 2;
+--replace_result $ps10072_value <VALUE>
+eval INSERT INTO t1 (id, c1) VALUES (1, '$ps10072_value'), (2, '$ps10072_value');
+--error ER_ALTER_OPERATION_NOT_SUPPORTED_REASON
+ALTER TABLE t1 MODIFY c1 VARCHAR(254) COLUMN_FORMAT COMPRESSED, ALGORITHM=INPLACE;
+ALTER TABLE t1 MODIFY c1 VARCHAR(254) COLUMN_FORMAT COMPRESSED;
+--let $assert_text = values in the partitioned table should be unchanged
+--let $assert_cond = [SELECT COUNT(*) FROM t1 WHERE c1 = "$ps10072_value"] = 2
+--source include/assert.inc
+CHECK TABLE t1;
+DROP TABLE t1;

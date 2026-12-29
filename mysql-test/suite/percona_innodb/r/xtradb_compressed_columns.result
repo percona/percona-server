@@ -324,3 +324,34 @@ UPDATE t1 SET ip_col=2680 WHERE ip_col = 23486;
 UPDATE t1 SET ip_col=23486 WHERE ip_col = 2680;
 include/assert.inc ['value inside lt3 compressed column should be valid']
 DROP TABLE t1;
+#
+# Bug PS-10072: extending a compressed VARCHAR across the stored
+# length barrier must rebuild the table
+#
+CREATE TABLE t1 (c1 VARCHAR(252) COLUMN_FORMAT COMPRESSED) CHARACTER SET ascii ENGINE=InnoDB;
+INSERT INTO t1 VALUES (LEFT('<VALUE>', 252));
+ALTER TABLE t1 MODIFY c1 VARCHAR(253) COLUMN_FORMAT COMPRESSED, ALGORITHM=INPLACE;
+include/assert.inc [value in the compressed VARCHAR(253) column should be unchanged]
+ALTER TABLE t1 MODIFY c1 VARCHAR(254) COLUMN_FORMAT COMPRESSED, ALGORITHM=INPLACE;
+ERROR 0A000: ALGORITHM=INPLACE is not supported. Reason: Cannot change column type INPLACE. Try ALGORITHM=COPY.
+ALTER TABLE t1 MODIFY c1 VARCHAR(254) COLUMN_FORMAT COMPRESSED, ALGORITHM=INSTANT;
+ERROR 0A000: ALGORITHM=INSTANT is not supported. Reason: Need to rebuild the table to change column type. Try ALGORITHM=COPY/INPLACE.
+UPDATE t1 SET c1 = '<VALUE>';
+ALTER TABLE t1 MODIFY c1 VARCHAR(254) COLUMN_FORMAT COMPRESSED;
+include/assert.inc [value in the compressed VARCHAR(254) column should be unchanged]
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+DROP TABLE t1;
+CREATE TABLE t1 (id INT PRIMARY KEY, v INT AS (id + 1) VIRTUAL,
+c1 VARCHAR(253) COLUMN_FORMAT COMPRESSED) CHARACTER SET ascii ENGINE=InnoDB
+PARTITION BY HASH(id) PARTITIONS 2;
+INSERT INTO t1 (id, c1) VALUES (1, '<VALUE>'), (2, '<VALUE>');
+ALTER TABLE t1 MODIFY c1 VARCHAR(254) COLUMN_FORMAT COMPRESSED, ALGORITHM=INPLACE;
+ERROR 0A000: ALGORITHM=INPLACE is not supported. Reason: Cannot change column type INPLACE. Try ALGORITHM=COPY.
+ALTER TABLE t1 MODIFY c1 VARCHAR(254) COLUMN_FORMAT COMPRESSED;
+include/assert.inc [values in the partitioned table should be unchanged]
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+DROP TABLE t1;

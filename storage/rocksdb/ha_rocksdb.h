@@ -703,13 +703,17 @@ class ha_rocksdb : public my_core::handler, public blob_buffer {
                                    const struct key_def_cf_info &cf_info,
                                    uint64 ttl_duration,
                                    const std::string &ttl_column,
+                                   const std::string &expiry_column,
                                    bool is_dd_tbl = false) const;
 
   [[nodiscard]] bool create_inplace_key_defs(
       const TABLE &table_arg, Rdb_tbl_def &tbl_def_arg,
       const TABLE &old_table_arg, const Rdb_tbl_def &old_tbl_def_arg,
       const std::array<key_def_cf_info, MAX_INDEXES + 1> &cfs,
-      uint64 ttl_duration, const std::string &ttl_column) const;
+      uint64 ttl_duration, const std::string &ttl_column,
+      const std::string &expiry_column) const;
+
+  [[nodiscard]] bool expiry_ttl_changed(const TABLE *altered_table) const;
 
   [[nodiscard]] std::unordered_map<std::string, uint> get_old_key_positions(
       const TABLE &table_arg, const Rdb_tbl_def &tbl_def_arg,

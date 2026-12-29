@@ -20,6 +20,7 @@
 #include <vector>
 
 // MySQL header files
+#include "my_inttypes.h"
 #include "sql/handler.h"  // handler
 #include "sql_string.h"
 
@@ -155,6 +156,8 @@ class Rdb_converter {
 
   void get_ttl_column_bytes(const Rdb_key_def &pk_def, const uchar *record,
                             char *ttl_bytes) const;
+  [[nodiscard]] uint64 get_expiry_ts(const Rdb_key_def &pk_def,
+                                     const uchar *record) const;
 
   my_core::ha_rows get_row_checksums_checked() const {
     return m_row_checksums_checked;

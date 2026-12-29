@@ -1,0 +1,542 @@
+#
+# Definition checks
+#
+# Hidden primary key
+CREATE TABLE t1 (a INT, e BIGINT UNSIGNED) ENGINE=ROCKSDB
+COMMENT='expiry_col=e;';
+ERROR HY000: TTL support is currently disabled when table has a hidden PK.
+# Missing column
+CREATE TABLE t1 (a INT PRIMARY KEY, e BIGINT UNSIGNED) ENGINE=ROCKSDB
+COMMENT='expiry_col=x;';
+ERROR HY000: Row expiry column (x) in MyRocks must exist inside the table, be a stored BIGINT UNSIGNED or TIMESTAMP column that is not AUTO_INCREMENT, and differ from the TTL column.
+# Wrong types
+CREATE TABLE t1 (a INT PRIMARY KEY, e BIGINT) ENGINE=ROCKSDB
+COMMENT='expiry_col=e;';
+ERROR HY000: Row expiry column (e) in MyRocks must exist inside the table, be a stored BIGINT UNSIGNED or TIMESTAMP column that is not AUTO_INCREMENT, and differ from the TTL column.
+CREATE TABLE t1 (a INT PRIMARY KEY, e INT UNSIGNED) ENGINE=ROCKSDB
+COMMENT='expiry_col=e;';
+ERROR HY000: Row expiry column (e) in MyRocks must exist inside the table, be a stored BIGINT UNSIGNED or TIMESTAMP column that is not AUTO_INCREMENT, and differ from the TTL column.
+CREATE TABLE t1 (a INT PRIMARY KEY, e DATETIME) ENGINE=ROCKSDB
+COMMENT='expiry_col=e;';
+ERROR HY000: Row expiry column (e) in MyRocks must exist inside the table, be a stored BIGINT UNSIGNED or TIMESTAMP column that is not AUTO_INCREMENT, and differ from the TTL column.
+CREATE TABLE t1 (a INT PRIMARY KEY, e VARCHAR(20)) ENGINE=ROCKSDB
+COMMENT='expiry_col=e;';
+ERROR HY000: Row expiry column (e) in MyRocks must exist inside the table, be a stored BIGINT UNSIGNED or TIMESTAMP column that is not AUTO_INCREMENT, and differ from the TTL column.
+# Virtual generated column
+CREATE TABLE t1 (a INT PRIMARY KEY, b BIGINT UNSIGNED,
+e BIGINT UNSIGNED AS (b + 1) VIRTUAL) ENGINE=ROCKSDB
+COMMENT='expiry_col=e;';
+ERROR HY000: Row expiry column (e) in MyRocks must exist inside the table, be a stored BIGINT UNSIGNED or TIMESTAMP column that is not AUTO_INCREMENT, and differ from the TTL column.
+# AUTO_INCREMENT column
+CREATE TABLE t1 (e BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY) ENGINE=ROCKSDB
+COMMENT='expiry_col=e;';
+ERROR HY000: Row expiry column (e) in MyRocks must exist inside the table, be a stored BIGINT UNSIGNED or TIMESTAMP column that is not AUTO_INCREMENT, and differ from the TTL column.
+# Same column as ttl_col
+CREATE TABLE t1 (a INT PRIMARY KEY, ts BIGINT UNSIGNED NOT NULL) ENGINE=ROCKSDB
+COMMENT='ttl_duration=10;ttl_col=ts;expiry_col=ts;';
+ERROR HY000: Row expiry column (ts) in MyRocks must exist inside the table, be a stored BIGINT UNSIGNED or TIMESTAMP column that is not AUTO_INCREMENT, and differ from the TTL column.
+# Implicit table TTL
+CREATE TABLE t1 (a INT PRIMARY KEY, e BIGINT UNSIGNED) ENGINE=ROCKSDB
+COMMENT='ttl_duration=10;expiry_col=e;';
+ERROR HY000: Row expiry column (e) in MyRocks requires a TTL column (ttl_col) when a TTL duration is specified.
+# ttl_col without ttl_duration
+CREATE TABLE t1 (a INT PRIMARY KEY, ts BIGINT UNSIGNED NOT NULL,
+e BIGINT UNSIGNED) ENGINE=ROCKSDB
+COMMENT='ttl_col=ts;expiry_col=e;';
+ERROR HY000: TTL column (ts) in MyRocks must be an unsigned non-null 64-bit integer or non-null timestamp, exist inside the table, and have an accompanying ttl duration.
+# Accepted column definitions
+CREATE TABLE t1 (a INT PRIMARY KEY, e BIGINT UNSIGNED NOT NULL) ENGINE=ROCKSDB
+COMMENT='expiry_col=e;';
+DROP TABLE t1;
+CREATE TABLE t1 (a INT PRIMARY KEY, e TIMESTAMP(3) NULL) ENGINE=ROCKSDB
+COMMENT='expiry_col=E;';
+DROP TABLE t1;
+CREATE TABLE t1 (a INT PRIMARY KEY, b BIGINT UNSIGNED,
+e BIGINT UNSIGNED AS (b + 1) STORED) ENGINE=ROCKSDB
+COMMENT='expiry_col=e;';
+DROP TABLE t1;
+#
+# A CURRENT_TIMESTAMP default or on update value expires the row when it
+# is inserted or updated
+#
+CREATE TABLE t1 (a INT PRIMARY KEY,
+e TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP) ENGINE=ROCKSDB
+COMMENT='expiry_col=e;';
+CREATE TABLE t2 (a INT PRIMARY KEY, b INT,
+e TIMESTAMP(6) NULL ON UPDATE CURRENT_TIMESTAMP(6)) ENGINE=ROCKSDB
+COMMENT='expiry_col=e;';
+SET @saved_explicit_defaults = @@session.explicit_defaults_for_timestamp;
+SET SESSION explicit_defaults_for_timestamp = OFF;
+Warnings:
+Warning	1287	'explicit_defaults_for_timestamp' is deprecated and will be removed in a future release.
+CREATE TABLE t3 (a INT PRIMARY KEY, e TIMESTAMP) ENGINE=ROCKSDB
+COMMENT='expiry_col=e;';
+SET SESSION explicit_defaults_for_timestamp = @saved_explicit_defaults;
+INSERT INTO t1 (a) VALUES (1);
+INSERT INTO t1 VALUES (2, NULL);
+INSERT INTO t2 VALUES (1, 1, NULL), (2, 2, NULL);
+UPDATE t2 SET b = 3 WHERE a = 1;
+INSERT INTO t3 (a) VALUES (1);
+SET GLOBAL rocksdb_force_flush_memtable_now = 1;
+SET GLOBAL rocksdb_compact_cf = 'default';
+SELECT a FROM t1 ORDER BY a;
+a
+2
+SELECT a FROM t2 ORDER BY a;
+a
+2
+SELECT a FROM t3 ORDER BY a;
+a
+DROP TABLE t1, t2, t3;
+#
+# Index flags and key/value format versions
+#
+CREATE TABLE t1 (a INT PRIMARY KEY, v INT, ts BIGINT UNSIGNED NOT NULL,
+e BIGINT UNSIGNED, KEY kv (v)) ENGINE=ROCKSDB
+COMMENT='ttl_duration=100;ttl_col=ts;expiry_col=e;';
+CREATE TABLE t2 (a INT PRIMARY KEY, v INT, ts BIGINT UNSIGNED NOT NULL,
+KEY kv (v)) ENGINE=ROCKSDB COMMENT='ttl_duration=100;ttl_col=ts;';
+CREATE TABLE t3 (a INT PRIMARY KEY, v INT, KEY kv (v)) ENGINE=ROCKSDB;
+SELECT TABLE_NAME, INDEX_NAME, INDEX_TYPE, KV_FORMAT_VERSION, TTL_DURATION,
+INDEX_FLAGS
+FROM INFORMATION_SCHEMA.ROCKSDB_DDL
+WHERE TABLE_SCHEMA = 'test' ORDER BY TABLE_NAME, INDEX_NAME;
+TABLE_NAME	INDEX_NAME	INDEX_TYPE	KV_FORMAT_VERSION	TTL_DURATION	INDEX_FLAGS
+t1	kv	2	17	100	2
+t1	PRIMARY	1	16	100	2
+t2	kv	2	16	100	1
+t2	PRIMARY	1	15	100	1
+t3	kv	2	16	0	0
+t3	PRIMARY	1	15	0	0
+DROP TABLE t1, t2, t3;
+#
+# Row TTL only. NULL, 0 and 18446744073709551615 never expire.
+#
+CREATE TABLE t1 (id INT PRIMARY KEY, v INT, e BIGINT UNSIGNED NULL,
+KEY kv (v)) ENGINE=ROCKSDB COMMENT='expiry_col=e;';
+INSERT INTO t1 VALUES
+(1, 1, UNIX_TIMESTAMP() - 100), (2, 2, UNIX_TIMESTAMP() + 1000),
+(3, 3, NULL), (4, 4, 0), (5, 5, 18446744073709551615), (6, 6, 1);
+# Read filtering is off: expired rows stay visible until compaction
+SELECT id FROM t1 ORDER BY id;
+id
+1
+2
+3
+4
+5
+6
+SET GLOBAL rocksdb_force_flush_memtable_now = 1;
+SET GLOBAL rocksdb_compact_cf = 'default';
+SELECT id FROM t1 FORCE INDEX (PRIMARY) ORDER BY id;
+id
+2
+3
+4
+5
+SELECT id FROM t1 FORCE INDEX (kv) ORDER BY id;
+id
+2
+3
+4
+5
+SELECT COUNT(*) FROM t1 FORCE INDEX (kv);
+COUNT(*)
+4
+# Compaction an hour ahead purges id 2 only
+SET GLOBAL rocksdb_debug_ttl_snapshot_ts = 3600;
+SET GLOBAL rocksdb_force_flush_memtable_now = 1;
+SET GLOBAL rocksdb_compact_cf = 'default';
+SET GLOBAL rocksdb_debug_ttl_snapshot_ts = DEFAULT;
+SELECT id FROM t1 FORCE INDEX (PRIMARY) ORDER BY id;
+id
+3
+4
+5
+SELECT id FROM t1 FORCE INDEX (kv) ORDER BY id;
+id
+3
+4
+5
+# rocksdb_enable_ttl=OFF purges nothing
+SET GLOBAL rocksdb_enable_ttl = OFF;
+INSERT INTO t1 VALUES (7, 7, UNIX_TIMESTAMP() - 100);
+SET GLOBAL rocksdb_force_flush_memtable_now = 1;
+SET GLOBAL rocksdb_compact_cf = 'default';
+SELECT id FROM t1 ORDER BY id;
+id
+3
+4
+5
+7
+SET GLOBAL rocksdb_enable_ttl = DEFAULT;
+SET GLOBAL rocksdb_force_flush_memtable_now = 1;
+SET GLOBAL rocksdb_compact_cf = 'default';
+SELECT id FROM t1 ORDER BY id;
+id
+3
+4
+5
+DROP TABLE t1;
+#
+# Row TTL with table TTL: a non-NULL, non-zero expiry_col wins,
+# otherwise ttl_col + ttl_duration (saturating) applies
+#
+CREATE TABLE t1 (id INT PRIMARY KEY, ts BIGINT UNSIGNED NOT NULL,
+e BIGINT UNSIGNED NULL, v INT, KEY kv (v)) ENGINE=ROCKSDB
+COMMENT='ttl_duration=100;ttl_col=ts;expiry_col=e;';
+INSERT INTO t1 VALUES
+(1, UNIX_TIMESTAMP() - 1000, NULL, 1),
+(2, UNIX_TIMESTAMP() - 1000, UNIX_TIMESTAMP() + 10000, 2),
+(3, UNIX_TIMESTAMP(), NULL, 3),
+(4, UNIX_TIMESTAMP(), UNIX_TIMESTAMP() - 10, 4),
+(5, 18446744073709551615 - 50, NULL, 5),
+(6, UNIX_TIMESTAMP() - 1000, 18446744073709551615, 6),
+(7, UNIX_TIMESTAMP() - 1000, 0, 7);
+SET GLOBAL rocksdb_force_flush_memtable_now = 1;
+SET GLOBAL rocksdb_compact_cf = 'default';
+SELECT id FROM t1 FORCE INDEX (PRIMARY) ORDER BY id;
+id
+2
+3
+5
+6
+SELECT id FROM t1 FORCE INDEX (kv) ORDER BY id;
+id
+2
+3
+5
+6
+DROP TABLE t1;
+#
+# The TTL duration is never added to an expiry time twice
+#
+CREATE TABLE t1 (id INT PRIMARY KEY, ts BIGINT UNSIGNED NOT NULL,
+e BIGINT UNSIGNED NULL, v INT, KEY kv (v)) ENGINE=ROCKSDB
+COMMENT='ttl_duration=100;ttl_col=ts;expiry_col=e;';
+INSERT INTO t1 VALUES
+(1, UNIX_TIMESTAMP(), UNIX_TIMESTAMP() + 50, 1),
+(2, UNIX_TIMESTAMP(), UNIX_TIMESTAMP() + 150, 2),
+(3, UNIX_TIMESTAMP() - 50, NULL, 3),
+(4, UNIX_TIMESTAMP() + 50, NULL, 4);
+# Read filtering 75 seconds ahead
+SET GLOBAL rocksdb_enable_ttl_read_filtering = ON;
+SET GLOBAL rocksdb_debug_ttl_read_filter_ts = -75;
+SELECT id FROM t1 FORCE INDEX (PRIMARY) ORDER BY id;
+id
+2
+4
+SELECT id FROM t1 FORCE INDEX (kv) ORDER BY id;
+id
+2
+4
+SET GLOBAL rocksdb_debug_ttl_read_filter_ts = DEFAULT;
+SELECT id FROM t1 ORDER BY id;
+id
+1
+2
+3
+4
+SET GLOBAL rocksdb_enable_ttl_read_filtering = OFF;
+# Compaction 75 seconds ahead
+SET GLOBAL rocksdb_debug_ttl_snapshot_ts = 75;
+SET GLOBAL rocksdb_force_flush_memtable_now = 1;
+SET GLOBAL rocksdb_compact_cf = 'default';
+SET GLOBAL rocksdb_debug_ttl_snapshot_ts = DEFAULT;
+SELECT id FROM t1 FORCE INDEX (PRIMARY) ORDER BY id;
+id
+2
+4
+SELECT id FROM t1 FORCE INDEX (kv) ORDER BY id;
+id
+2
+4
+DROP TABLE t1;
+#
+# Updates keep the secondary keys' TTL field equal to the primary key's
+#
+CREATE TABLE t1 (id INT PRIMARY KEY, ts BIGINT UNSIGNED NOT NULL,
+e BIGINT UNSIGNED NULL, v INT, KEY kv (v), KEY ke (e)) ENGINE=ROCKSDB
+COMMENT='ttl_duration=100;ttl_col=ts;expiry_col=e;';
+INSERT INTO t1 VALUES
+(1, UNIX_TIMESTAMP(), UNIX_TIMESTAMP() + 10000, 1),
+(2, UNIX_TIMESTAMP(), UNIX_TIMESTAMP() + 10000, 2),
+(3, UNIX_TIMESTAMP(), NULL, 3),
+(4, UNIX_TIMESTAMP() - 1000, UNIX_TIMESTAMP() + 10000, 4),
+(5, UNIX_TIMESTAMP(), UNIX_TIMESTAMP() + 10000, 5),
+(6, UNIX_TIMESTAMP(), UNIX_TIMESTAMP() + 10000, 6),
+(7, UNIX_TIMESTAMP(), UNIX_TIMESTAMP() - 100, 7);
+# Only the expiry column changes
+UPDATE t1 SET e = UNIX_TIMESTAMP() - 100 WHERE id = 1;
+# Only the TTL column changes, on a row without expiry time
+UPDATE t1 SET ts = UNIX_TIMESTAMP() - 1000 WHERE id = 3;
+# The expiry column is cleared: the table TTL applies again
+UPDATE t1 SET e = NULL WHERE id = 4;
+# REPLACE and INSERT ... ON DUPLICATE KEY UPDATE of a live row
+REPLACE INTO t1 VALUES (5, UNIX_TIMESTAMP(), UNIX_TIMESTAMP() - 100, 5);
+INSERT INTO t1 VALUES (6, UNIX_TIMESTAMP(), NULL, 6)
+ON DUPLICATE KEY UPDATE e = UNIX_TIMESTAMP() - 100;
+# A row is given a later expiry time before it is purged
+UPDATE t1 SET e = UNIX_TIMESTAMP() + 10000 WHERE id = 7;
+# Purge the secondary keys only
+SET GLOBAL rocksdb_debug_ttl_ignore_pk = 1;
+SET GLOBAL rocksdb_force_flush_memtable_now = 1;
+SET GLOBAL rocksdb_compact_cf = 'default';
+SET GLOBAL rocksdb_debug_ttl_ignore_pk = 0;
+SELECT id FROM t1 FORCE INDEX (kv) ORDER BY id;
+id
+2
+7
+SELECT id FROM t1 FORCE INDEX (ke) ORDER BY id;
+id
+2
+7
+SET GLOBAL rocksdb_compact_cf = 'default';
+SELECT id FROM t1 FORCE INDEX (PRIMARY) ORDER BY id;
+id
+2
+7
+DROP TABLE t1;
+#
+# TIMESTAMP and stored generated expiry columns, and an expiry column
+# that is part of the primary key
+#
+CREATE TABLE t1 (id INT PRIMARY KEY, e TIMESTAMP(6) NULL, v INT, KEY kv (v))
+ENGINE=ROCKSDB COMMENT='expiry_col=e;';
+INSERT INTO t1 VALUES
+(1, FROM_UNIXTIME(UNIX_TIMESTAMP() - 100), 1),
+(2, FROM_UNIXTIME(UNIX_TIMESTAMP() + 10000), 2), (3, NULL, 3);
+CREATE TABLE t2 (id INT PRIMARY KEY, ttl BIGINT,
+e BIGINT UNSIGNED AS (GREATEST(ttl, 1)) STORED, v INT, KEY kv (v))
+ENGINE=ROCKSDB COMMENT='expiry_col=e;';
+INSERT INTO t2 (id, ttl, v) VALUES
+(1, UNIX_TIMESTAMP() - 100, 1), (2, UNIX_TIMESTAMP() + 10000, 2),
+(3, -5, 3), (4, NULL, 4);
+CREATE TABLE t3 (id INT, e BIGINT UNSIGNED NOT NULL, v INT,
+PRIMARY KEY (id, e), KEY ke (e)) ENGINE=ROCKSDB COMMENT='expiry_col=e;';
+INSERT INTO t3 VALUES (1, UNIX_TIMESTAMP() - 100, 1),
+(2, UNIX_TIMESTAMP() + 10000, 2), (3, 0, 3);
+SET GLOBAL rocksdb_force_flush_memtable_now = 1;
+SET GLOBAL rocksdb_compact_cf = 'default';
+SELECT id FROM t1 FORCE INDEX (PRIMARY) ORDER BY id;
+id
+2
+3
+SELECT id FROM t1 FORCE INDEX (kv) ORDER BY id;
+id
+2
+3
+SELECT id FROM t2 FORCE INDEX (PRIMARY) ORDER BY id;
+id
+2
+4
+SELECT id FROM t2 FORCE INDEX (kv) ORDER BY id;
+id
+2
+4
+SELECT id FROM t3 FORCE INDEX (PRIMARY) ORDER BY id;
+id
+2
+3
+SELECT id FROM t3 FORCE INDEX (ke) ORDER BY id;
+id
+2
+3
+DROP TABLE t1, t2, t3;
+#
+# Bulk load computes the same expiry times
+#
+CREATE TABLE t1 (id INT PRIMARY KEY, ts BIGINT UNSIGNED NOT NULL,
+e BIGINT UNSIGNED NULL, v INT, KEY kv (v)) ENGINE=ROCKSDB
+COMMENT='ttl_duration=100;ttl_col=ts;expiry_col=e;';
+SET SESSION rocksdb_bulk_load = 1;
+INSERT INTO t1 VALUES
+(1, UNIX_TIMESTAMP() - 1000, NULL, 1),
+(2, UNIX_TIMESTAMP() - 1000, UNIX_TIMESTAMP() + 10000, 2),
+(3, UNIX_TIMESTAMP(), UNIX_TIMESTAMP() - 10, 3),
+(4, UNIX_TIMESTAMP(), NULL, 4);
+SET SESSION rocksdb_bulk_load = 0;
+SELECT id FROM t1 ORDER BY id;
+id
+1
+2
+3
+4
+SET GLOBAL rocksdb_force_flush_memtable_now = 1;
+SET GLOBAL rocksdb_compact_cf = 'default';
+SELECT id FROM t1 FORCE INDEX (PRIMARY) ORDER BY id;
+id
+2
+4
+SELECT id FROM t1 FORCE INDEX (kv) ORDER BY id;
+id
+2
+4
+DROP TABLE t1;
+#
+# Re-insert over an expired row that is not purged yet
+#
+CREATE TABLE t1 (id INT PRIMARY KEY, e BIGINT UNSIGNED NULL, v INT,
+KEY kv (v)) ENGINE=ROCKSDB COMMENT='expiry_col=e;';
+INSERT INTO t1 VALUES (1, UNIX_TIMESTAMP() - 100, 1);
+# Read filtering off: the row is found
+INSERT INTO t1 VALUES (1, UNIX_TIMESTAMP() + 10000, 2);
+ERROR 23000: Duplicate entry '1' for key 't1.PRIMARY'
+INSERT INTO t1 VALUES (1, UNIX_TIMESTAMP() + 10000, 2) AS n
+ON DUPLICATE KEY UPDATE e = n.e, v = n.v;
+SET GLOBAL rocksdb_force_flush_memtable_now = 1;
+SET GLOBAL rocksdb_compact_cf = 'default';
+SELECT id, v FROM t1 FORCE INDEX (PRIMARY);
+id	v
+1	2
+SELECT id, v FROM t1 FORCE INDEX (kv);
+id	v
+1	2
+# Same secondary key value
+INSERT INTO t1 VALUES (3, UNIX_TIMESTAMP() - 100, 7);
+INSERT INTO t1 VALUES (3, UNIX_TIMESTAMP() + 10000, 7) AS n
+ON DUPLICATE KEY UPDATE e = n.e, v = n.v;
+SET GLOBAL rocksdb_force_flush_memtable_now = 1;
+SET GLOBAL rocksdb_compact_cf = 'default';
+SELECT id, v FROM t1 FORCE INDEX (PRIMARY) ORDER BY id;
+id	v
+1	2
+3	7
+SELECT id, v FROM t1 FORCE INDEX (kv) ORDER BY id;
+id	v
+1	2
+3	7
+# Deleted rows do not come back after compaction
+DELETE FROM t1 WHERE id IN (1, 3);
+SET GLOBAL rocksdb_force_flush_memtable_now = 1;
+SET GLOBAL rocksdb_compact_cf = 'default';
+SELECT id, v FROM t1 FORCE INDEX (PRIMARY) ORDER BY id;
+id	v
+SELECT id, v FROM t1 FORCE INDEX (kv) ORDER BY id;
+id	v
+# Read filtering on: the expired row is hidden
+INSERT INTO t1 VALUES (2, UNIX_TIMESTAMP() - 100, 1);
+SET GLOBAL rocksdb_enable_ttl_read_filtering = ON;
+SELECT id FROM t1 ORDER BY id;
+id
+UPDATE t1 SET v = 10 WHERE id = 2;
+SELECT ROW_COUNT();
+ROW_COUNT()
+0
+INSERT INTO t1 VALUES (2, UNIX_TIMESTAMP() + 10000, 3);
+SELECT id, v FROM t1 FORCE INDEX (PRIMARY) ORDER BY id;
+id	v
+2	3
+# The old secondary key entry keeps the old expiry time and is purged
+SET GLOBAL rocksdb_force_flush_memtable_now = 1;
+SET GLOBAL rocksdb_compact_cf = 'default';
+SET GLOBAL rocksdb_enable_ttl_read_filtering = OFF;
+SELECT id, v FROM t1 FORCE INDEX (kv) ORDER BY id;
+id	v
+2	3
+# Two sessions insert over the same expired row: the second waits for
+# the first and then finds the new row
+INSERT INTO t1 VALUES (4, UNIX_TIMESTAMP() - 100, 4);
+SET GLOBAL rocksdb_enable_ttl_read_filtering = ON;
+SET SESSION rocksdb_lock_wait_timeout = 30;
+BEGIN;
+INSERT INTO t1 VALUES (4, UNIX_TIMESTAMP() + 10000, 40);
+INSERT INTO t1 VALUES (4, UNIX_TIMESTAMP() + 10000, 41);
+COMMIT;
+ERROR 23000: Duplicate entry '4' for key 't1.PRIMARY'
+SELECT id, v FROM t1 FORCE INDEX (PRIMARY) ORDER BY id;
+id	v
+2	3
+4	40
+SET GLOBAL rocksdb_enable_ttl_read_filtering = OFF;
+DROP TABLE t1;
+#
+# Read filtering in a transaction, compared with table TTL
+#
+CREATE TABLE t1 (id INT PRIMARY KEY, e BIGINT UNSIGNED NULL) ENGINE=ROCKSDB
+COMMENT='expiry_col=e;';
+CREATE TABLE t2 (id INT PRIMARY KEY, ts BIGINT UNSIGNED NOT NULL)
+ENGINE=ROCKSDB COMMENT='ttl_duration=1;ttl_col=ts;';
+SET GLOBAL rocksdb_enable_ttl_read_filtering = ON;
+SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ;
+INSERT INTO t1 VALUES (1, UNIX_TIMESTAMP() + 5);
+INSERT INTO t2 VALUES (1, UNIX_TIMESTAMP() + 4);
+BEGIN;
+SELECT COUNT(*) FROM t1;
+COUNT(*)
+1
+SELECT COUNT(*) FROM t2;
+COUNT(*)
+1
+SELECT COUNT(*) FROM t1;
+COUNT(*)
+1
+SELECT COUNT(*) FROM t2;
+COUNT(*)
+1
+# The TTL read time is fixed for the whole transaction
+SELECT id FROM t1 WHERE id = 1 FOR UPDATE;
+id
+1
+COMMIT;
+SELECT COUNT(*) FROM t1;
+COUNT(*)
+0
+SELECT COUNT(*) FROM t2;
+COUNT(*)
+0
+SET GLOBAL rocksdb_enable_ttl_read_filtering = OFF;
+DELETE FROM t1;
+DELETE FROM t2;
+SET GLOBAL rocksdb_enable_ttl_read_filtering = ON;
+SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED;
+INSERT INTO t1 VALUES (1, UNIX_TIMESTAMP() + 5);
+INSERT INTO t2 VALUES (1, UNIX_TIMESTAMP() + 4);
+BEGIN;
+SELECT COUNT(*) FROM t1;
+COUNT(*)
+1
+SELECT COUNT(*) FROM t2;
+COUNT(*)
+1
+SELECT COUNT(*) FROM t1;
+COUNT(*)
+1
+SELECT COUNT(*) FROM t2;
+COUNT(*)
+1
+# The TTL read time is fixed for the whole transaction
+SELECT id FROM t1 WHERE id = 1 FOR UPDATE;
+id
+1
+COMMIT;
+SELECT COUNT(*) FROM t1;
+COUNT(*)
+0
+SELECT COUNT(*) FROM t2;
+COUNT(*)
+0
+SET GLOBAL rocksdb_enable_ttl_read_filtering = OFF;
+DELETE FROM t1;
+DELETE FROM t2;
+SET GLOBAL rocksdb_enable_ttl_read_filtering = ON;
+SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ;
+# An open snapshot keeps expired rows from being purged
+INSERT INTO t1 VALUES (1, UNIX_TIMESTAMP() + 5);
+SET GLOBAL rocksdb_force_flush_memtable_now = 1;
+START TRANSACTION WITH CONSISTENT SNAPSHOT;
+SELECT COUNT(*) FROM t1;
+COUNT(*)
+1
+SET GLOBAL rocksdb_compact_cf = 'default';
+SELECT COUNT(*) FROM t1;
+COUNT(*)
+1
+COMMIT;
+SET GLOBAL rocksdb_compact_cf = 'default';
+SET GLOBAL rocksdb_enable_ttl_read_filtering = OFF;
+SELECT COUNT(*) FROM t1;
+COUNT(*)
+0
+SET GLOBAL rocksdb_enable_ttl_read_filtering = OFF;
+DROP TABLE t1, t2;

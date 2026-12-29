@@ -1,0 +1,54 @@
+include/rpl/init_source_replica.inc
+Warnings:
+Note	####	Sending passwords in plain text without SSL/TLS is extremely insecure.
+Note	####	Storing MySQL user name or password information in the connection metadata repository is not secure and is therefore not recommended. Please consider using the USER and PASSWORD connection options for START REPLICA; see the 'START REPLICA Syntax' in the MySQL Manual for more information.
+[connection master]
+CREATE TABLE t1 (id INT PRIMARY KEY, ts BIGINT UNSIGNED NOT NULL,
+e BIGINT UNSIGNED NULL, v INT, KEY kv (v)) ENGINE=ROCKSDB
+COMMENT='ttl_duration=100;ttl_col=ts;expiry_col=e;';
+INSERT INTO t1 VALUES
+(1, UNIX_TIMESTAMP() - 1000, NULL, 1),
+(2, UNIX_TIMESTAMP() - 1000, UNIX_TIMESTAMP() + 10000, 2),
+(3, UNIX_TIMESTAMP() + 5000, UNIX_TIMESTAMP() - 100, 3),
+(4, UNIX_TIMESTAMP() + 5000, NULL, 4),
+(5, UNIX_TIMESTAMP() + 5000, UNIX_TIMESTAMP() + 10000, 5),
+(7, UNIX_TIMESTAMP() + 5000, NULL, 7);
+UPDATE t1 SET e = UNIX_TIMESTAMP() - 100 WHERE id = 5;
+INSERT INTO t1 VALUES (4, UNIX_TIMESTAMP() + 5000, UNIX_TIMESTAMP() - 100, 40)
+AS n ON DUPLICATE KEY UPDATE e = n.e, v = n.v;
+REPLACE INTO t1 VALUES (6, UNIX_TIMESTAMP() - 1000, UNIX_TIMESTAMP() + 10000, 6);
+DELETE FROM t1 WHERE id = 7;
+include/rpl/sync_to_replica.inc
+SELECT INDEX_NAME, KV_FORMAT_VERSION, TTL_DURATION, INDEX_FLAGS
+FROM INFORMATION_SCHEMA.ROCKSDB_DDL WHERE TABLE_NAME = 't1'
+  ORDER BY INDEX_NAME;
+INDEX_NAME	KV_FORMAT_VERSION	TTL_DURATION	INDEX_FLAGS
+kv	17	100	2
+PRIMARY	16	100	2
+SET GLOBAL rocksdb_force_flush_memtable_now = 1;
+SET GLOBAL rocksdb_compact_cf = 'default';
+SET GLOBAL rocksdb_enable_ttl_read_filtering = OFF;
+SELECT id, v FROM t1 FORCE INDEX (PRIMARY) ORDER BY id;
+id	v
+2	2
+6	6
+SELECT id, v FROM t1 FORCE INDEX (kv) ORDER BY id;
+id	v
+2	2
+6	6
+SET GLOBAL rocksdb_enable_ttl_read_filtering = DEFAULT;
+[connection master]
+SET GLOBAL rocksdb_force_flush_memtable_now = 1;
+SET GLOBAL rocksdb_compact_cf = 'default';
+SET GLOBAL rocksdb_enable_ttl_read_filtering = OFF;
+SELECT id, v FROM t1 FORCE INDEX (PRIMARY) ORDER BY id;
+id	v
+2	2
+6	6
+SELECT id, v FROM t1 FORCE INDEX (kv) ORDER BY id;
+id	v
+2	2
+6	6
+SET GLOBAL rocksdb_enable_ttl_read_filtering = DEFAULT;
+DROP TABLE t1;
+include/rpl/deinit.inc

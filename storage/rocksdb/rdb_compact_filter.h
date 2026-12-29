@@ -22,11 +22,15 @@
 
 /* C++ system header files */
 #include <algorithm>
+#include <climits>
 #include <ctime>
 #include <string>
 
 /* RocksDB includes */
 #include "rocksdb/compaction_filter.h"
+
+/* MySQL header files */
+#include "my_inttypes.h"
 
 /* MyRocks includes */
 #include "./ha_rocksdb_proto.h"
@@ -66,15 +70,15 @@ class Rdb_compact_filter : public rocksdb::CompactionFilter {
                             ->is_drop_index_ongoing(gl_index_id);
 
       if (!m_should_delete) {
-        get_ttl_duration_and_offset(gl_index_id, &m_ttl_duration,
-                                    &m_ttl_offset);
+        get_ttl_info(gl_index_id, &m_has_ttl, &m_ttl_duration, &m_ttl_offset,
+                     &m_absolute_expiry);
         m_partial_index = false;
-        if (m_ttl_duration != 0) {
+        if (m_has_ttl) {
           const auto kd = rdb_get_ddl_manager()->safe_find(gl_index_id);
           m_partial_index = kd != nullptr && kd->is_partial_index();
         }
 
-        if (m_ttl_duration != 0 && m_snapshot_timestamp == 0) {
+        if (m_has_ttl && m_snapshot_timestamp == 0) {
           // Capture the cutoff before inspecting snapshots so snapshots
           // acquired after these checks cannot observe rows expired by this
           // compaction.
@@ -115,8 +119,7 @@ class Rdb_compact_filter : public rocksdb::CompactionFilter {
 
     if (m_should_delete) {
       return true;
-    } else if (m_ttl_duration > 0 &&
-               should_filter_ttl_rec(key, existing_value)) {
+    } else if (m_has_ttl && should_filter_ttl_rec(key, existing_value)) {
       m_num_expired++;
       return true;
     }
@@ -128,16 +131,28 @@ class Rdb_compact_filter : public rocksdb::CompactionFilter {
 
   virtual const char *Name() const override { return "Rdb_compact_filter"; }
 
-  void get_ttl_duration_and_offset(const GL_INDEX_ID &gl_index_id,
-                                   uint64 *ttl_duration,
-                                   uint32 *ttl_offset) const {
+  /*
+    Find whether an index has a TTL field, where it is in the records, and
+    how to read it: a TTL base time plus ttl_duration (TTL_FLAG), or an
+    absolute expiry time (EXPIRY_TS_FLAG).
+  */
+  void get_ttl_info(const GL_INDEX_ID &gl_index_id, bool *has_ttl,
+                    uint64 *ttl_duration, uint32 *ttl_offset,
+                    bool *absolute_expiry) const {
+    assert(has_ttl != nullptr);
     assert(ttl_duration != nullptr);
+    assert(ttl_offset != nullptr);
+    assert(absolute_expiry != nullptr);
+    *has_ttl = false;
+    *ttl_duration = 0;
+    *ttl_offset = 0;
+    *absolute_expiry = false;
+
     /*
-      If TTL is disabled set ttl_duration to 0.  This prevents the compaction
+      If TTL is disabled, report no TTL.  This prevents the compaction
       filter from dropping expired records.
     */
     if (!rdb_is_ttl_enabled()) {
-      *ttl_duration = 0;
       return;
     }
 
@@ -149,7 +164,6 @@ class Rdb_compact_filter : public rocksdb::CompactionFilter {
             ->get_dict_manager_selector_const(gl_index_id.cf_id)
             ->get_system_cf();
     if (s_cf == nullptr || gl_index_id.cf_id == s_cf->GetID()) {
-      *ttl_duration = 0;
       return;
     }
 
@@ -163,16 +177,18 @@ class Rdb_compact_filter : public rocksdb::CompactionFilter {
 #if !defined(NDEBUG)
     if (rdb_dbug_set_ttl_ignore_pk() &&
         index_info.m_index_type == Rdb_key_def::INDEX_TYPE_PRIMARY) {
-      *ttl_duration = 0;
       return;
     }
 #endif  // !defined(NDEBUG)
 
+    *absolute_expiry = Rdb_key_def::has_index_flag(index_info.m_index_flags,
+                                                   Rdb_key_def::EXPIRY_TS_FLAG);
     *ttl_duration = index_info.m_ttl_duration;
-    if (Rdb_key_def::has_index_flag(index_info.m_index_flags,
-                                    Rdb_key_def::TTL_FLAG)) {
-      *ttl_offset = Rdb_key_def::calculate_index_flag_offset(
-          index_info.m_index_flags, Rdb_key_def::TTL_FLAG);
+    *has_ttl = *absolute_expiry || *ttl_duration > 0;
+    if (*has_ttl) {
+      const uint32 offset =
+          Rdb_key_def::calculate_ttl_rec_offset(index_info.m_index_flags);
+      if (offset != UINT_MAX) *ttl_offset = offset;
     }
   }
 
@@ -194,19 +210,12 @@ class Rdb_compact_filter : public rocksdb::CompactionFilter {
     }
 
     /*
-      If the timestamp is max value, it means that this record will never expire
-      and should not be deleted. We will early return here to avoid overflow.
-    */
-    if (ttl_timestamp == std::numeric_limits<uint64_t>::max()) {
-      return false;
-    }
-
-    /*
       Filter out the record only if it is older than the oldest snapshot
       timestamp.  This prevents any rows from expiring in the middle of
       long-running transactions.
     */
-    return ttl_timestamp + m_ttl_duration <= m_snapshot_timestamp;
+    return Rdb_key_def::is_ttl_expired(ttl_timestamp, m_absolute_expiry,
+                                       m_ttl_duration, m_snapshot_timestamp);
   }
 
  private:
@@ -218,8 +227,12 @@ class Rdb_compact_filter : public rocksdb::CompactionFilter {
   mutable uint64 m_num_expired = 0;
   // Current index id should be deleted or not (should be deleted if true)
   mutable bool m_should_delete = false;
+  // Current index has a TTL field and TTL is enabled
+  mutable bool m_has_ttl = false;
   // TTL duration for the current index if TTL is enabled
   mutable uint64 m_ttl_duration = 0;
+  // TTL field of the current index holds an absolute expiry time
+  mutable bool m_absolute_expiry = false;
   // TTL offset for all records in the current index
   mutable uint32 m_ttl_offset = 0;
   // Current index is a partial index

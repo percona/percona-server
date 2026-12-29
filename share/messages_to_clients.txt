@@ -10640,6 +10640,12 @@ ER_CANT_DROP_CF
 ER_GAP_LOCK_USED
   eng "This query may rely on gap locks, which MyRocks does not support. Use equality predicates on all columns of a unique key, or use a single-table, single-statement transaction."
 
+ER_RDB_EXPIRY_COL_FORMAT
+  eng "Row expiry column (%s) in MyRocks must exist inside the table, be a stored BIGINT UNSIGNED or TIMESTAMP column that is not AUTO_INCREMENT, and differ from the TTL column."
+
+ER_RDB_EXPIRY_COL_IMPLICIT_TABLE_TTL
+  eng "Row expiry column (%s) in MyRocks requires a TTL column (ttl_col) when a TTL duration is specified."
+
 #
 # End of MyRocks specific client messages
 #

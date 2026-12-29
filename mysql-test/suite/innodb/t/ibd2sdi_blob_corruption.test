@@ -1,0 +1,141 @@
+--source include/have_innodb_16k.inc
+
+--echo #
+--echo # Bug#38810796 buffer overrun in ibd2sdi
+--echo #
+--echo # ibd2sdi must not trust the BLOB chain of an SDI record: the part
+--echo # length and the next page number stored in the header of each SDI BLOB
+--echo # page, and the first page number stored in the record.
+--echo #
+
+--let $MYSQLD_DATADIR= `SELECT @@datadir`
+
+--echo # Generate tables whose SDI spans several off-page BLOB pages
+--echo # (incompressible column comments): t1 with uncompressed and t2 with
+--echo # compressed BLOB pages.
+perl;
+  srand(42);
+  my $file = "$ENV{MYSQLTEST_VARDIR}/tmp/ibd2sdi_blob_corruption.sql";
+  open(my $fh, ">", $file) or die "Cannot open $file: $!";
+  my @cols;
+  for my $i (1 .. 120) {
+    my @chars = ("a".."z", "A".."Z", 0..9);
+    my $c = join("", map { $chars[int(rand(@chars))] } 1 .. 1000);
+    push @cols, "c$i INT COMMENT '$c'";
+  }
+  my $cols = join(",\n", @cols);
+  print $fh "CREATE TABLE t1 (\n$cols\n) ENGINE=InnoDB;\n";
+  print $fh "CREATE TABLE t2 (\n$cols\n) ENGINE=InnoDB",
+            " ROW_FORMAT=COMPRESSED KEY_BLOCK_SIZE=8;\n";
+  close($fh);
+EOF
+--disable_query_log
+--source $MYSQLTEST_VARDIR/tmp/ibd2sdi_blob_corruption.sql
+--enable_query_log
+--remove_file $MYSQLTEST_VARDIR/tmp/ibd2sdi_blob_corruption.sql
+
+--source include/shutdown_mysqld.inc
+
+--echo # Sanity check: ibd2sdi succeeds on the untouched tablespaces
+--exec $IBD2SDI $MYSQLD_DATADIR/test/t1.ibd > /dev/null 2>&1
+--exec $IBD2SDI $MYSQLD_DATADIR/test/t2.ibd > /dev/null 2>&1
+
+--let $corrupt_src= $MYSQLD_DATADIR/test/t1.ibd
+
+--echo # Part length larger than the page payload and the remaining length
+--let $corrupt_mode= too_big
+--let $corrupt_pattern= Invalid BLOB part length 2147483647 on page
+--source suite/innodb/include/ibd2sdi_blob_corruption_case.inc
+
+--echo # Part length one byte larger than the page payload, but smaller than
+--echo # the remaining length
+--let $corrupt_mode= payload
+--let $corrupt_pattern= Invalid BLOB part length 16331 on page [0-9]+\. Remaining length is [0-9]+, available payload is 16330
+--source suite/innodb/include/ibd2sdi_blob_corruption_case.inc
+
+--echo # Part length larger than the page buffer, but smaller than the
+--echo # remaining length
+--let $corrupt_mode= payload_huge
+--let $corrupt_pattern= Invalid BLOB part length 70000 on page [0-9]+\. Remaining length is [0-9]+, available payload is 16330
+--source suite/innodb/include/ibd2sdi_blob_corruption_case.inc
+
+--echo # Part length larger than the remaining BLOB length
+--let $corrupt_mode= too_long
+--let $corrupt_pattern= Invalid BLOB part length 16330 on page
+--source suite/innodb/include/ibd2sdi_blob_corruption_case.inc
+
+--echo # Zero part length on the first BLOB page
+--let $corrupt_mode= zero
+--let $corrupt_pattern= Invalid BLOB part length 0 on page
+--source suite/innodb/include/ibd2sdi_blob_corruption_case.inc
+
+--echo # Zero part length on the last BLOB page
+--let $corrupt_mode= zero_last
+--let $corrupt_pattern= Invalid BLOB part length 0 on page
+--source suite/innodb/include/ibd2sdi_blob_corruption_case.inc
+
+--echo # Next BLOB page number below the first page allowed for BLOB data
+--let $corrupt_mode= next_low
+--let $corrupt_pattern= Invalid next BLOB page number 2
+--source suite/innodb/include/ibd2sdi_blob_corruption_case.inc
+
+--echo # Next BLOB page number beyond the end of the tablespace
+--let $corrupt_mode= next_oob
+--let $corrupt_pattern= Reading blob page 2147483632 failed
+--source suite/innodb/include/ibd2sdi_blob_corruption_case.inc
+
+--echo # BLOB chain ends before the whole BLOB is read
+--let $corrupt_mode= short_chain
+--let $corrupt_pattern= Invalid total BLOB length [0-9]+\. Expected length is [0-9]+
+--source suite/innodb/include/ibd2sdi_blob_corruption_case.inc
+
+--echo # BLOB chain continues after the whole BLOB is read
+--let $corrupt_mode= extra_page
+--let $corrupt_pattern= Unexpected extra BLOB page
+--source suite/innodb/include/ibd2sdi_blob_corruption_case.inc
+
+--echo # First BLOB page number below the first page allowed for BLOB data
+--let $corrupt_mode= first_low
+--let $corrupt_pattern= Invalid first BLOB page number 2
+--source suite/innodb/include/ibd2sdi_blob_corruption_case.inc
+
+--echo #
+--echo # PS-12018 ibd2sdi trusts the SDI record length and overruns the heap
+--echo # on a corrupted tablespace
+--echo #
+--echo # ibd2sdi must not trust the length of an externally stored SDI record:
+--echo # the in-page prefix length and the external length (BTR_EXTERN_LEN).
+--echo #
+
+--echo # External length 2^64 - 1, so the record length + 1 wraps to 0
+--let $corrupt_mode= ext_len_max
+--let $corrupt_pattern= Invalid external SDI length 18446744073709551615\. In-page length is 0, compressed SDI length is [0-9]+
+--source suite/innodb/include/ibd2sdi_blob_corruption_case.inc
+
+--echo # External length too large to allocate a buffer for
+--let $corrupt_mode= ext_len_huge
+--let $corrupt_pattern= Invalid external SDI length 9223372036854775807\. In-page length is 0, compressed SDI length is [0-9]+
+--source suite/innodb/include/ibd2sdi_blob_corruption_case.inc
+
+--echo # In-page prefix length other than 0 or 768
+--let $corrupt_mode= prefix_bad
+--let $corrupt_pattern= Invalid in-page SDI length 256
+--source suite/innodb/include/ibd2sdi_blob_corruption_case.inc
+
+--echo # In-page prefix length 768 and external length 2^64 - 768, so the
+--echo # record length wraps to 0
+--let $corrupt_mode= prefix_wrap
+--let $corrupt_pattern= Invalid external SDI length 18446744073709550848\. In-page length is 768, compressed SDI length is [0-9]+
+--source suite/innodb/include/ibd2sdi_blob_corruption_case.inc
+
+--echo # Compressed BLOB chain leads to a page which is not a compressed BLOB
+--echo # page, so fewer bytes are inflated than expected
+--let $corrupt_src= $MYSQLD_DATADIR/test/t2.ibd
+--let $corrupt_psz= 8192
+--let $corrupt_mode= zblob_next_low
+--let $corrupt_pattern= Invalid total compressed BLOB length [0-9]+\. Expected length is [0-9]+
+--source suite/innodb/include/ibd2sdi_blob_corruption_case.inc
+
+--source include/start_mysqld.inc
+
+DROP TABLE t1, t2;

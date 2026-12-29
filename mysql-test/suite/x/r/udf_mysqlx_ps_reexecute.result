@@ -1,0 +1,86 @@
+SET @n = NULL, @err = 5018, @id = 1;
+# MYSQLX_ERROR
+PREPARE s FROM 'SELECT MYSQLX_ERROR(?) AS r';
+EXECUTE s USING @err;
+ERROR HY000: Mysqlx internal error
+EXECUTE s USING @n;
+ERROR HY000: Can't initialize function 'mysqlx_error'; Function expect(s) only one numeric argument
+EXECUTE s USING @err;
+ERROR HY000: Mysqlx internal error
+EXECUTE s USING @err;
+ERROR HY000: Mysqlx internal error
+DEALLOCATE PREPARE s;
+# MYSQLX_GET_PREPARED_STATEMENT_ID
+PREPARE s FROM 'SELECT MYSQLX_GET_PREPARED_STATEMENT_ID(?) AS r';
+EXECUTE s USING @n;
+ERROR HY000: Can't initialize function 'mysqlx_get_prepared_statement_id'; Function expect(s) only one numeric argument
+EXECUTE s USING @id;
+r
+NULL
+EXECUTE s USING @id;
+r
+NULL
+DEALLOCATE PREPARE s;
+# X protocol prepared statement (Mysqlx.Prepare)
+send Mysqlx.Prepare.Prepare {
+  stmt_id: 1
+  stmt {
+    type: STMT
+    stmt_execute {
+      stmt: "SELECT MYSQLX_ERROR(?) AS r"
+    }
+  }
+}
+
+RUN recvok
+send Mysqlx.Prepare.Execute {
+  stmt_id: 1
+  args {
+    type: SCALAR
+    scalar {
+      type: V_SINT
+      v_signed_int: 5018
+    }
+  }
+}
+
+Got expected error: Mysqlx internal error (code 5018)
+send Mysqlx.Prepare.Execute {
+  stmt_id: 1
+  args {
+    type: SCALAR
+    scalar {
+      type: V_NULL
+    }
+  }
+}
+
+Got expected error: Can't initialize function 'mysqlx_error'; Function expect(s) only one numeric argument (code 1123)
+send Mysqlx.Prepare.Execute {
+  stmt_id: 1
+  args {
+    type: SCALAR
+    scalar {
+      type: V_SINT
+      v_signed_int: 5018
+    }
+  }
+}
+
+Got expected error: Mysqlx internal error (code 5018)
+send Mysqlx.Prepare.Execute {
+  stmt_id: 1
+  args {
+    type: SCALAR
+    scalar {
+      type: V_SINT
+      v_signed_int: 5018
+    }
+  }
+}
+
+Got expected error: Mysqlx internal error (code 5018)
+Mysqlx.Ok {
+  msg: "bye!"
+}
+ok

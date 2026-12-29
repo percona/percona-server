@@ -1,0 +1,97 @@
+## A prepared statement with an X plugin UDF is reprepared on every
+## execution. When that reprepare fails because the UDF init function
+## rejects a NULL argument, the NULL must not leak into the next execution:
+## the row function used to receive args->args[0] == nullptr for a valid
+## integer and the server crashed (or, with the NULL check of Bug#39839185,
+## the valid execution failed with ER_CANT_INITIALIZE_UDF).
+
+--source include/xplugin_preamble.inc
+--source include/xplugin_create_user.inc
+
+SET @n = NULL, @err = 5018, @id = 1;
+
+# Bug#39839185 changes the wording of the init error message.
+--let $fix_msg= /Function expects? only/Function expect(s) only/
+
+--echo # MYSQLX_ERROR
+PREPARE s FROM 'SELECT MYSQLX_ERROR(?) AS r';
+--error 5018
+EXECUTE s USING @err;
+--replace_regex $fix_msg
+--error ER_CANT_INITIALIZE_UDF
+EXECUTE s USING @n;
+--error 5018
+EXECUTE s USING @err;
+--error 5018
+EXECUTE s USING @err;
+DEALLOCATE PREPARE s;
+
+--echo # MYSQLX_GET_PREPARED_STATEMENT_ID
+PREPARE s FROM 'SELECT MYSQLX_GET_PREPARED_STATEMENT_ID(?) AS r';
+--replace_regex $fix_msg
+--error ER_CANT_INITIALIZE_UDF
+EXECUTE s USING @n;
+EXECUTE s USING @id;
+EXECUTE s USING @id;
+DEALLOCATE PREPARE s;
+
+--echo # X protocol prepared statement (Mysqlx.Prepare)
+--write_file $MYSQL_TMP_DIR/udf_mysqlx_ps_reexecute.xpl
+Mysqlx.Prepare.Prepare {
+  stmt_id: 1
+  stmt: { type: STMT stmt_execute: { stmt: "SELECT MYSQLX_ERROR(?) AS r" } }
+}
+-->recvok
+Mysqlx.Prepare.Execute {
+  stmt_id: 1
+  args {
+    type: SCALAR
+    scalar {
+      type: V_SINT
+      v_signed_int: 5018
+    }
+  }
+}
+-->expecterror 5018
+-->recvresult
+Mysqlx.Prepare.Execute {
+  stmt_id: 1
+  args {
+    type: SCALAR
+    scalar {
+      type: V_NULL
+    }
+  }
+}
+-->expecterror 1123
+-->recvresult
+Mysqlx.Prepare.Execute {
+  stmt_id: 1
+  args {
+    type: SCALAR
+    scalar {
+      type: V_SINT
+      v_signed_int: 5018
+    }
+  }
+}
+-->expecterror 5018
+-->recvresult
+Mysqlx.Prepare.Execute {
+  stmt_id: 1
+  args {
+    type: SCALAR
+    scalar {
+      type: V_SINT
+      v_signed_int: 5018
+    }
+  }
+}
+-->expecterror 5018
+-->recvresult
+EOF
+--replace_regex $fix_msg
+--exec $MYSQLXTEST -ux_root --password='' --file=$MYSQL_TMP_DIR/udf_mysqlx_ps_reexecute.xpl 2>&1
+--remove_file $MYSQL_TMP_DIR/udf_mysqlx_ps_reexecute.xpl
+
+--source ../include/xplugin_cleanup.inc

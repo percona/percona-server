@@ -1,0 +1,78 @@
+#
+# A prepared statement with a UDF is reprepared on every execution.
+# If that reprepare fails (here: the UDF init function rejects its
+# argument), parameter values of the failed execution must not leak
+# into the next execution. A parameter that was NULL in the failed
+# execution used to be seen as NULL in the next execution, even when
+# a non-NULL value was supplied.
+#
+CREATE FUNCTION metaphon RETURNS STRING SONAME "udf_example.so";
+CREATE TABLE t1 (id INT PRIMARY KEY, v INT);
+INSERT INTO t1 VALUES (1, 1), (2, 2);
+SET @s = 'hello', @i = 1, @n = NULL, @seven = 7, @one = 1, @v = 42;
+# Parameter used in the select list
+PREPARE s FROM 'SELECT METAPHON(?) AS m, ? + 1 AS v';
+EXECUTE s USING @s, @seven;
+m	v
+HL	8
+EXECUTE s USING @i, @n;
+ERROR HY000: Can't initialize function 'metaphon'; Wrong arguments to metaphon;  Use the source
+EXECUTE s USING @s, @seven;
+m	v
+HL	8
+EXECUTE s USING @s, @seven;
+m	v
+HL	8
+DEALLOCATE PREPARE s;
+# Parameter used in the WHERE clause
+PREPARE s FROM 'SELECT METAPHON(?) AS m, COUNT(*) AS c FROM t1 WHERE id = ?';
+EXECUTE s USING @i, @n;
+ERROR HY000: Can't initialize function 'metaphon'; Wrong arguments to metaphon;  Use the source
+EXECUTE s USING @s, @one;
+m	c
+HL	1
+DEALLOCATE PREPARE s;
+# Parameter written by an UPDATE
+PREPARE s FROM 'UPDATE t1 SET v = ? + 0 WHERE id = 1 AND METAPHON(?) IS NOT NULL';
+EXECUTE s USING @n, @i;
+ERROR HY000: Can't initialize function 'metaphon'; Wrong arguments to metaphon;  Use the source
+EXECUTE s USING @v, @s;
+SELECT * FROM t1 ORDER BY id;
+id	v
+1	42
+2	2
+DEALLOCATE PREPARE s;
+# Parameter written by an INSERT ... SELECT
+PREPARE s FROM 'INSERT INTO t1 SELECT ? + 0, ? + 0 FROM DUAL WHERE METAPHON(?) IS NOT NULL';
+EXECUTE s USING @n, @n, @i;
+ERROR HY000: Can't initialize function 'metaphon'; Wrong arguments to metaphon;  Use the source
+SET @three = 3;
+EXECUTE s USING @three, @v, @s;
+SELECT * FROM t1 ORDER BY id;
+id	v
+1	42
+2	2
+3	42
+DEALLOCATE PREPARE s;
+DROP TABLE t1;
+# Stale NULL parameter passed to a UDF without its own NULL check.
+# SEQUENCE() dereferences its argument without checking for NULL, so
+# it relies on the server passing the value that was supplied. The
+# stale NULL used to reach it as args->args[0] == nullptr and crashed
+# the server, although the execution supplied a valid integer.
+CREATE FUNCTION sequence RETURNS INTEGER SONAME "udf_example.so";
+PREPARE s FROM 'SELECT METAPHON(?) AS m, SEQUENCE(?) AS q';
+EXECUTE s USING @s, @seven;
+m	q
+HL	8
+EXECUTE s USING @i, @n;
+ERROR HY000: Can't initialize function 'metaphon'; Wrong arguments to metaphon;  Use the source
+EXECUTE s USING @s, @seven;
+m	q
+HL	8
+EXECUTE s USING @s, @seven;
+m	q
+HL	8
+DEALLOCATE PREPARE s;
+DROP FUNCTION sequence;
+DROP FUNCTION metaphon;

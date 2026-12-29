@@ -1,0 +1,215 @@
+# PS-11842: INPLACE ADD INDEX reserves the id of each new index until its SST
+# files are ingested. Until then, CREATE TABLE of a table with a higher index
+# id in the same column family, and another ADD INDEX with a higher index id,
+# wait. This test checks the waits, that a waiting CREATE TABLE can be killed,
+# and that no reservation is left after an ALTER that succeeds (several
+# indexes, empty table, partitioned table) or fails (duplicate key, failed
+# ingest, error after the index build, KILL while it waits to ingest).
+
+--source include/have_rocksdb.inc
+--source include/have_debug.inc
+--source include/have_debug_sync.inc
+--source include/count_sessions.inc
+
+--disable_query_log
+CALL mtr.add_suppression("Plugin rocksdb reported: 'Failed to bulk load. status code = 4, status = Invalid argument: Global seqno is required, but disabled");
+CALL mtr.add_suppression("Plugin rocksdb reported: 'Error finishing bulk load.'");
+--enable_query_log
+
+CREATE TABLE t1 (id INT PRIMARY KEY, x INT, y INT) ENGINE=ROCKSDB;
+INSERT INTO t1 WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM s WHERE n < 100)
+  SELECT n, n % 7, n FROM s;
+CREATE TABLE t3 (id INT PRIMARY KEY, x INT) ENGINE=ROCKSDB;
+INSERT INTO t3 VALUES (1, 1), (2, 2), (3, 3);
+
+--connect (con_alter, localhost, root,,)
+--connect (con_other, localhost, root,,)
+
+--echo #
+--echo # CREATE TABLE waits for an ADD INDEX with a lower index id.
+--echo #
+--connection con_alter
+SET DEBUG_SYNC = 'rocksdb_create_key_def_after_index_id_allocated SIGNAL allocated WAIT_FOR go';
+--send ALTER TABLE t1 ADD INDEX kx (x), ALGORITHM=INPLACE
+
+--connection default
+SET DEBUG_SYNC = 'now WAIT_FOR allocated';
+
+--connection con_other
+--send CREATE TABLE t2 (id INT PRIMARY KEY) ENGINE=ROCKSDB
+
+--connection default
+--sleep 2
+--echo # t2 is not written while the ALTER holds its reservation.
+SELECT COUNT(*) FROM information_schema.rocksdb_ddl WHERE table_schema = 'test' AND table_name = 't2';
+SET DEBUG_SYNC = 'now SIGNAL go';
+
+--connection con_alter
+--reap
+--connection con_other
+--reap
+SELECT COUNT(*) FROM information_schema.rocksdb_ddl WHERE table_schema = 'test' AND table_name = 't2';
+DROP TABLE t2;
+
+--echo #
+--echo # A waiting CREATE TABLE can be killed.
+--echo #
+--connection con_alter
+SET DEBUG_SYNC = 'rocksdb_create_key_def_after_index_id_allocated SIGNAL allocated WAIT_FOR go';
+--send ALTER TABLE t1 ADD INDEX ky (y), ALGORITHM=INPLACE
+
+--connection default
+SET DEBUG_SYNC = 'now WAIT_FOR allocated';
+
+--connection con_other
+--let $other_id = `SELECT CONNECTION_ID()`
+--send CREATE TABLE t2 (id INT PRIMARY KEY) ENGINE=ROCKSDB
+
+--connection default
+--sleep 1
+--replace_result $other_id OTHER_ID
+--eval KILL QUERY $other_id
+
+--connection con_other
+--error ER_QUERY_INTERRUPTED
+--reap
+SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'test' AND table_name = 't2';
+
+--connection default
+SET DEBUG_SYNC = 'now SIGNAL go';
+--connection con_alter
+--reap
+
+--echo #
+--echo # An ADD INDEX with a higher index id ingests after the lower one.
+--echo #
+--connection con_alter
+SET DEBUG_SYNC = 'rocksdb_create_key_def_after_index_id_allocated SIGNAL allocated WAIT_FOR go';
+--send ALTER TABLE t1 ADD INDEX kxy (x, y), ALGORITHM=INPLACE
+
+--connection default
+SET DEBUG_SYNC = 'now WAIT_FOR allocated';
+
+--connection con_other
+--send ALTER TABLE t3 ADD INDEX kx (x), ALGORITHM=INPLACE
+
+--connection default
+--sleep 2
+--echo # The ADD INDEX on t3 has not finished while the ALTER on t1 is held.
+SELECT COUNT(*) FROM information_schema.rocksdb_ddl WHERE table_schema = 'test' AND table_name = 't3' AND index_name = 'kx';
+SET DEBUG_SYNC = 'now SIGNAL go';
+
+--connection con_alter
+--reap
+--connection con_other
+--reap
+SELECT COUNT(*) FROM information_schema.rocksdb_ddl WHERE table_schema = 'test' AND table_name = 't3' AND index_name = 'kx';
+
+# A session never waits for its own reservations, so each check below creates
+# a table from another connection than the one that ran the ALTER.
+--connect (con_create, localhost, root,,)
+--let $chk = suite/rocksdb/include/check_no_index_id_reservation.inc
+
+--connection con_other
+--echo #
+--echo # No reservation is left after an ALTER that builds several indexes.
+--echo #
+ALTER TABLE t1 ADD INDEX k1 (y, x), ADD INDEX k2 (id, x), ALGORITHM=INPLACE;
+--source $chk
+
+--echo #
+--echo # ... on an empty table.
+--echo #
+CREATE TABLE t4 (id INT PRIMARY KEY, x INT) ENGINE=ROCKSDB;
+ALTER TABLE t4 ADD INDEX kx (x), ALGORITHM=INPLACE;
+--source $chk
+
+--echo #
+--echo # ... on a partitioned table.
+--echo #
+CREATE TABLE t5 (id INT PRIMARY KEY, x INT) ENGINE=ROCKSDB PARTITION BY HASH (id) PARTITIONS 3;
+INSERT INTO t5 VALUES (1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (6, 6);
+ALTER TABLE t5 ADD INDEX kx (x), ALGORITHM=INPLACE;
+--source $chk
+
+--echo #
+--echo # ... after a duplicate key, with another index in the same ALTER.
+--echo #
+--replace_regex /#sql-[0-9a-f_]+/#sql-TMP/
+--error ER_DUP_ENTRY
+ALTER TABLE t1 ADD UNIQUE INDEX ux (x), ADD INDEX k3 (y, id), ALGORITHM=INPLACE;
+--source $chk
+
+--echo #
+--echo # ... after a failed ingest of the first of several indexes.
+--echo #
+SET SESSION debug = '+d,rocksdb_bulk_load_ingest_fail';
+--error ER_OVERLAPPING_KEYS
+ALTER TABLE t1 ADD INDEX k3 (y, id), ADD INDEX k4 (x, id), ADD INDEX k5 (id, y), ALGORITHM=INPLACE;
+SET SESSION debug = '-d,rocksdb_bulk_load_ingest_fail';
+--source $chk
+
+--echo #
+--echo # ... after a failed ingest of the first partition.
+--echo #
+SET SESSION debug = '+d,rocksdb_bulk_load_ingest_fail';
+--error ER_OVERLAPPING_KEYS
+ALTER TABLE t5 ADD INDEX kx2 (x, id), ALGORITHM=INPLACE;
+SET SESSION debug = '-d,rocksdb_bulk_load_ingest_fail';
+--source $chk
+
+--echo #
+--echo # ... after an error when all indexes are built.
+--echo #
+SET SESSION debug = '+d,myrocks_simulate_index_create_rollback';
+--error ER_UNKNOWN_ERROR
+ALTER TABLE t1 ADD INDEX k3 (y, id), ADD INDEX k4 (x, id), ALGORITHM=INPLACE;
+SET SESSION debug = '-d,myrocks_simulate_index_create_rollback';
+--source $chk
+
+--echo #
+--echo # ... after KILL QUERY while the ALTER waits for a lower reserved id.
+--echo #
+--connection con_alter
+SET DEBUG_SYNC = 'rocksdb_create_key_def_after_index_id_allocated SIGNAL allocated WAIT_FOR go';
+--send ALTER TABLE t1 ADD INDEX k3 (y, id), ALGORITHM=INPLACE
+
+--connection default
+SET DEBUG_SYNC = 'now WAIT_FOR allocated';
+
+--connection con_other
+SET DEBUG_SYNC = 'rocksdb_before_wait_for_reserved_index_ids SIGNAL waiting';
+--send ALTER TABLE t3 ADD INDEX kx2 (x, id), ADD INDEX kx3 (id, x), ALGORITHM=INPLACE
+
+--connection default
+SET DEBUG_SYNC = 'now WAIT_FOR waiting';
+--replace_result $other_id OTHER_ID
+--eval KILL QUERY $other_id
+
+--connection con_other
+--error ER_SK_POPULATE_DURING_ALTER
+--reap
+
+--connection default
+SET DEBUG_SYNC = 'now SIGNAL go';
+--connection con_alter
+--reap
+--connection con_other
+--source $chk
+
+--connection default
+SELECT COUNT(*) FROM t1 FORCE INDEX (kx);
+SELECT COUNT(*) FROM t1 FORCE INDEX (ky);
+SELECT COUNT(*) FROM t1 FORCE INDEX (kxy);
+SELECT COUNT(*) FROM t1 FORCE INDEX (k1);
+SELECT COUNT(*) FROM t1 FORCE INDEX (k2);
+SELECT COUNT(*) FROM t3 FORCE INDEX (kx);
+SELECT COUNT(*) FROM t5 FORCE INDEX (kx);
+CHECK TABLE t1, t3, t4, t5;
+
+--disconnect con_alter
+--disconnect con_other
+--disconnect con_create
+SET DEBUG_SYNC = 'RESET';
+DROP TABLE t1, t3, t4, t5;
+--source include/wait_until_count_sessions.inc

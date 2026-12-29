@@ -64,11 +64,15 @@ this program; if not, write to the Free Software Foundation, Inc.,
 #include "trx0undo.h"
 #include "trx0xa.h"
 #include "usr0sess.h"
+#include "ut0cpu_cache.h"
+#include "ut0flat_combiner.h"
+#include "ut0mutex.h"
 #include "ut0new.h"
 #include "ut0pool.h"
 #include "ut0vec.h"
 
 #include "my_dbug.h"
+#include "my_sys.h"
 #include "mysql/plugin.h"
 #include "sql/clone_handler.h"
 
@@ -1349,6 +1353,42 @@ void trx_assign_rseg_temp(trx_t *trx) {
   }
 }
 
+/** Some processors prefetch pairs of adjacent 64-byte cache lines.
+Keep the two pending heads in separate 128-byte regions so fetching one
+cannot trigger a paired prefetch of the other.
+@tparam Apply  Operation performed under trx_sys->mutex */
+template <auto Apply>
+using Trx_list_combiner =
+    ut::Cacheline_aligned<ut::Flat_combiner<trx_t *, Apply>, 128>;
+
+/** Limit combining to foreground DML. Session ownership and the DDL check
+are scope restrictions. The list operations themselves need only trx_sys->mutex.
+@param[in] trx  Transaction being registered or removed
+@return true if this session may submit the operation to another thread */
+static bool trx_can_delegate(const trx_t *trx) {
+#ifdef ENABLED_DEBUG_SYNC
+  /* A peer would execute after_trx_erase_lists or nested redo sync points
+  on the wrong THD. */
+  if (debug_sync_C_callback_ptr != nullptr) return false;
+#endif
+#ifndef NDEBUG
+  /* ID allocation can reach DBUG_EXECUTE_IF in trx_sys_write_max_trx_id().
+  A session with local DBUG settings must neither delegate nor act as a
+  combiner for a session using the global settings. */
+  if (_db_is_pushed_() != 0) return false;
+#endif
+  return
+      /* Background and detached work has no submitting session. Two null
+      THDs would otherwise pass the ownership test below. */
+      trx->mysql_thd != nullptr &&
+      /* Do not make a high-priority thread rolling back another session's
+      victim wait for a group of ordinary writers. */
+      trx->mysql_thd == current_thd &&
+      /* Keep dictionary updates out of the DML queue so a group of writers
+      cannot delay their subsequent log flush. */
+      !trx->ddl_operation;
+}
+
 /** Starts a transaction. */
 static void trx_start_low(
     trx_t *trx,      /*!< in: transaction */
@@ -1451,25 +1491,30 @@ static void trx_start_low(
       (trx->mysql_thd == nullptr || read_write || trx->ddl_operation)) {
     trx_assign_rseg_durable(trx);
 
-    /* Temporary rseg is assigned only if the transaction
-    updates a temporary table */
     DEBUG_SYNC_C("trx_sys_before_assign_id");
 
-    trx_sys_mutex_enter();
+    /* Read views must see ID allocation and insertion into the active
+    lists as one operation, even when a peer registers this writer. */
+    static constexpr auto publish = [](trx_t *writer) {
+      /* A snapshot clone can preallocate the ID. Read it under TRX_SYS. */
+      trx_assign_id_for_rw(writer);
+      ut_ad(writer->rsegs.m_redo.rseg != nullptr || srv_read_only_mode ||
+            srv_force_recovery >= SRV_FORCE_NO_TRX_UNDO);
+      trx_add_to_rw_trx_list(writer);
+      writer->state.store(TRX_STATE_ACTIVE, std::memory_order_relaxed);
+      ut_ad(trx_sys_validate_trx_list());
+    };
 
-    trx_assign_id_for_rw(trx);
+    if (trx_can_delegate(trx)) {
+      static Trx_list_combiner<publish> starts;
+      starts.run(trx_sys->mutex, trx, UT_LOCATION_HERE);
+    } else {
+      IB_mutex_guard guard(&trx_sys->mutex, UT_LOCATION_HERE);
+      publish(trx);
+    }
 
-    ut_ad(trx->rsegs.m_redo.rseg != nullptr || srv_read_only_mode ||
-          srv_force_recovery >= SRV_FORCE_NO_TRX_UNDO);
-
-    trx_add_to_rw_trx_list(trx);
-
-    trx->state.store(TRX_STATE_ACTIVE, std::memory_order_relaxed);
-
-    ut_ad(trx_sys_validate_trx_list());
-
-    trx_sys_mutex_exit();
-
+    /* The shard has its own latch. Publish there after the global mutex
+    has been released so the combiner never waits for a shard under it. */
     trx_sys_rw_trx_add(trx);
 
   } else {
@@ -1869,12 +1914,10 @@ static void trx_update_mod_tables_timestamp(trx_t *trx) /*!< in: transaction */
   trx->mod_tables.clear();
 }
 
-/**
-Erase the transaction from running transaction lists and serialization
-list. Active RW transaction list of a MVCC snapshot(ReadView::prepare)
-won't include this transaction after this call. All implicit locks are
-also released by this call as trx is removed from rw_trx_list.
-@param[in]      trx             Transaction to erase, must have an ID > 0 */
+/** Remove an assigned ID and, for durable writers, the list entry and view.
+The owner releases implicit locks and removes any serialization entry later.
+@pre The caller holds trx_sys->mutex.
+@param[in,out] trx Transaction with a nonzero ID. */
 static void trx_erase_lists(trx_t *trx) {
   ut_ad(trx->id > 0);
   ut_ad(trx_sys_mutex_own());
@@ -1898,6 +1941,12 @@ static void trx_erase_lists(trx_t *trx) {
   DEBUG_SYNC_C("after_trx_erase_lists");
 }
 
+/** The combiner removes an assigned ID regardless of its origin. The
+existing callback handles ID-only temporary writes and recycles a durable
+writer's view under the same mutex. The owner waits for completion before
+changing state and releasing locks. */
+static Trx_list_combiner<trx_erase_lists> trx_removals;
+
 static void trx_release_impl_and_expl_locks(trx_t *trx, bool serialised) {
   check_trx_state(trx);
   ut_ad(trx_state_eq(trx, TRX_STATE_ACTIVE) ||
@@ -1918,23 +1967,22 @@ static void trx_release_impl_and_expl_locks(trx_t *trx, bool serialised) {
   }
 
   if (trx_sys_latch_is_needed) {
-    trx_sys_mutex_enter();
-  }
-
-  if (trx->id > 0) {
-    /* For consistent snapshot, we need to remove current
-    transaction from running transaction id list for mvcc
-    before doing commit and releasing locks. */
-    trx_erase_lists(trx);
-  }
-
-  if (trx_state_eq(trx, TRX_STATE_PREPARED)) {
-    ut_a(trx_sys->n_prepared_trx > 0);
-    --trx_sys->n_prepared_trx;
-  }
-
-  if (trx_sys_latch_is_needed) {
-    trx_sys_mutex_exit();
+    /* Keep serialized writers from reaching the next mutex in a group.
+    ACTIVE here implies a nonzero ID. PREPARED also needs the counter
+    update under the same mutex, which the combiner does not perform. */
+    if (!serialised && trx_state_eq(trx, TRX_STATE_ACTIVE) &&
+        trx_can_delegate(trx)) {
+      trx_removals.run(trx_sys->mutex, trx, UT_LOCATION_HERE);
+    } else {
+      IB_mutex_guard guard(&trx_sys->mutex, UT_LOCATION_HERE);
+      if (trx->id > 0) {
+        trx_erase_lists(trx);
+      }
+      if (trx_state_eq(trx, TRX_STATE_PREPARED)) {
+        ut_a(trx_sys->n_prepared_trx > 0);
+        --trx_sys->n_prepared_trx;
+      }
+    }
   }
 
   auto state_transition = [&]() {

@@ -31,7 +31,8 @@ Utilities related to CPU cache. */
 #ifndef ut0cpu_cache_h
 #define ut0cpu_cache_h
 
-#include "ut0ut.h"
+#include <stddef.h>
+
 namespace ut {
 
 /** CPU cache line size */
@@ -58,13 +59,14 @@ struct Cacheline_padded : public T {
   using T::T;
 };
 
-/**
-A utility wrapper class, which aligns T to cacheline boundary.
-This is to avoid false-sharing.
-*/
-template <typename T>
-struct alignas(INNODB_CACHE_LINE_SIZE) Cacheline_aligned : public T {
-  // "Inherit" constructors
+/** Keep adjacent objects on separate cache lines to avoid false sharing.
+Aligning the type also rounds its size up to a multiple of the alignment.
+@tparam T          Type to wrap
+@tparam Alignment  Alignment in bytes, at least one cache line */
+template <typename T, size_t Alignment = INNODB_CACHE_LINE_SIZE>
+struct alignas(Alignment) Cacheline_aligned : public T {
+  static_assert(Alignment >= INNODB_CACHE_LINE_SIZE);
+
   using T::T;
 };
 

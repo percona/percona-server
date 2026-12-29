@@ -68,4 +68,40 @@ TEST_F(KeyringCommonConfigReader_test, Config_reader_test) {
   std::remove(config_file_name.c_str());
 }
 
+TEST_F(KeyringCommonConfigReader_test, WrongTypeTest) {
+  const std::string config_file_name("config_file_wrong_type");
+  const std::string config_data =
+      "{"
+      "\"bool_as_string\": \"true\","
+      "\"bool_as_number\": 1,"
+      "\"int_as_string\": \"42\","
+      "\"string_as_bool\": true"
+      "}";
+  std::ofstream out_file(config_file_name.c_str());
+  ASSERT_TRUE(out_file.is_open());
+  out_file.write(config_data.c_str(), config_data.length());
+  out_file.close();
+
+  Config_reader config_reader(config_file_name);
+
+  /* A value of another type is reported like a missing element and the
+     output value is not changed. */
+  bool bool_config = false;
+  ASSERT_TRUE(config_reader.get_element<bool>("bool_as_string", bool_config));
+  ASSERT_FALSE(bool_config);
+  ASSERT_TRUE(config_reader.get_element<bool>("bool_as_number", bool_config));
+  ASSERT_FALSE(bool_config);
+
+  int int_config = 7;
+  ASSERT_TRUE(config_reader.get_element<int>("int_as_string", int_config));
+  ASSERT_EQ(int_config, 7);
+
+  std::string string_config("unchanged");
+  ASSERT_TRUE(
+      config_reader.get_element<std::string>("string_as_bool", string_config));
+  ASSERT_EQ(string_config, "unchanged");
+
+  (void)std::remove(config_file_name.c_str());
+}
+
 }  // namespace config_reader_unitest

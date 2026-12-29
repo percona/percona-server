@@ -2891,6 +2891,14 @@ bool Prepared_statement::execute_loop(THD *thd, String *expanded_query,
   // statement for a secondary engine.
   bool general_log_temporarily_disabled = false;
 
+  /*
+    Clear the parameter values when leaving, also when a reprepare below
+    fails. Item_param::set_int() and similar do not reset null_value, so a
+    NULL value of this execution would otherwise be seen by the next one.
+  */
+  auto reset_params_guard =
+      create_scope_guard([this]() { reset_stmt_parameters(this); });
+
   // Reprepare statement unconditionally if it contains UDF references
   if (m_lex->has_udf() && reprepare(thd)) {
     return true;
@@ -3020,7 +3028,6 @@ reexecute:
     if (!error) /* Success */
       goto reexecute;
   }
-  reset_stmt_parameters(this);
   m_first_execution = false;
 
   // Re-enable the general log if it was temporarily disabled while repreparing

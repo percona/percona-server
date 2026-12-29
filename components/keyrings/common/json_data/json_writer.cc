@@ -23,6 +23,7 @@
 
 #include "mysql/components/library_mysys/my_hex_tools.h"
 
+#include "json_parse.h"
 #include "json_writer.h"
 
 namespace keyring_common {
@@ -59,12 +60,12 @@ Json_writer::Json_writer(const std::string data /* = {} */,
     document_.AddMember(rapidjson::StringRef(array_key_.c_str()), elements,
                         allocator);
   } else {
-    valid_ &= !document_.Parse(data).HasParseError();
+    valid_ &= !parse_json(document_, data.c_str());
   }
 }
 
 bool Json_writer::set_data(const std::string data) {
-  valid_ = !document_.Parse(data).HasParseError();
+  valid_ = !parse_json(document_, data.c_str());
   return valid_;
 }
 
@@ -80,6 +81,8 @@ const std::string Json_writer::to_string() const {
 
 bool Json_writer::add_element(const meta::Metadata &metadata,
                               const data::Data &data, Json_data_extension &) {
+  if (!valid_) return true;
+
   rapidjson::Document::AllocatorType &allocator = document_.GetAllocator();
   rapidjson::Value array_element(rapidjson::kObjectType);
   rapidjson::Value element_member(rapidjson::kObjectType);
@@ -120,7 +123,7 @@ bool Json_writer::add_element(const meta::Metadata &metadata,
   /* Now add the newly constructed object to the array */
   document_[array_key_].PushBack(array_element, allocator);
 
-  return document_.HasParseError();
+  return false;
 }
 
 bool Json_writer::remove_element(const meta::Metadata &metadata,

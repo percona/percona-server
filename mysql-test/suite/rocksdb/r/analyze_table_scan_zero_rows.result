@@ -1,0 +1,54 @@
+#
+# PS-11694: ANALYZE TABLE takes the number of rows in the memtable from
+# an estimate that can be 0 while its scan finds keys there. The index
+# then had distinct keys but no rows, and nothing could be scaled down
+# to its number of rows. An index has at least the rows that the scan
+# read, so that is its number of rows then.
+# Expected: ANALYZE TABLE succeeds and reports the rows and the distinct
+# keys that it read: all 5, or the 2 of the row cap.
+#
+SET SESSION information_schema_stats_expiry = 0;
+SET @save_use_scan = @@global.rocksdb_table_stats_use_table_scan;
+SET @save_max_rows = @@global.rocksdb_table_stats_max_num_rows_scanned;
+SET @save_sampling_pct = @@global.rocksdb_table_stats_sampling_pct;
+SET @save_memtable_stats = @@global.rocksdb_force_compute_memtable_stats;
+SET GLOBAL rocksdb_table_stats_sampling_pct = 100;
+SET GLOBAL rocksdb_force_compute_memtable_stats = OFF;
+CREATE TABLE t1 (pk INT PRIMARY KEY, a INT, KEY ka (a)) ENGINE=ROCKSDB;
+INSERT INTO t1 VALUES (1, 1), (2, 2), (3, 3), (4, 4), (5, 5);
+SET SESSION debug = "+d,myrocks_simulate_zero_memtable_count";
+# The default: a scan of the memtable only.
+ANALYZE TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	analyze	status	OK
+SELECT t.TABLE_ROWS, s.INDEX_NAME, s.CARDINALITY FROM INFORMATION_SCHEMA.TABLES t JOIN INFORMATION_SCHEMA.STATISTICS s USING (TABLE_SCHEMA, TABLE_NAME) WHERE t.TABLE_SCHEMA = 'test' AND t.TABLE_NAME = 't1' ORDER BY s.INDEX_NAME;
+TABLE_ROWS	INDEX_NAME	CARDINALITY
+5	ka	5
+5	PRIMARY	5
+# A scan of the table.
+SET GLOBAL rocksdb_table_stats_use_table_scan = ON;
+ANALYZE TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	analyze	status	OK
+SELECT t.TABLE_ROWS, s.INDEX_NAME, s.CARDINALITY FROM INFORMATION_SCHEMA.TABLES t JOIN INFORMATION_SCHEMA.STATISTICS s USING (TABLE_SCHEMA, TABLE_NAME) WHERE t.TABLE_SCHEMA = 'test' AND t.TABLE_NAME = 't1' ORDER BY s.INDEX_NAME;
+TABLE_ROWS	INDEX_NAME	CARDINALITY
+5	ka	5
+5	PRIMARY	5
+# A scan of the table with a row cap.
+SET GLOBAL rocksdb_table_stats_max_num_rows_scanned = 2;
+ANALYZE TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	analyze	status	OK
+SELECT t.TABLE_ROWS, s.INDEX_NAME, s.CARDINALITY FROM INFORMATION_SCHEMA.TABLES t JOIN INFORMATION_SCHEMA.STATISTICS s USING (TABLE_SCHEMA, TABLE_NAME) WHERE t.TABLE_SCHEMA = 'test' AND t.TABLE_NAME = 't1' ORDER BY s.INDEX_NAME;
+TABLE_ROWS	INDEX_NAME	CARDINALITY
+2	ka	2
+2	PRIMARY	2
+SET SESSION debug = "-d,myrocks_simulate_zero_memtable_count";
+SELECT COUNT(*) FROM t1;
+COUNT(*)
+5
+SET GLOBAL rocksdb_table_stats_use_table_scan = @save_use_scan;
+SET GLOBAL rocksdb_table_stats_max_num_rows_scanned = @save_max_rows;
+SET GLOBAL rocksdb_table_stats_sampling_pct = @save_sampling_pct;
+SET GLOBAL rocksdb_force_compute_memtable_stats = @save_memtable_stats;
+DROP TABLE t1;

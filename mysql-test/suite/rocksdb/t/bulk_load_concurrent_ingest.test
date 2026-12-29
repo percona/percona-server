@@ -1,0 +1,69 @@
+--source include/have_rocksdb.inc
+--source include/have_debug_sync.inc
+
+--echo #
+--echo # PS-10353: the IngestExternalFiles() calls of two bulk loads that finish
+--echo # at the same time are serialised, so they cannot refuse each other. The
+--echo # second one waits in the stage "Waiting for bulk load ingest" until the
+--echo # first one has ingested, and both loads keep all their rows. The wait is
+--echo # not killable; it is bounded by the ingest of the first load.
+--echo #
+
+# The ADD INDEX gives t1 a secondary key whose index id is higher than the ids
+# of t2, so the key ranges of the two loads interleave, as in the real failure.
+CREATE TABLE t1 (a INT PRIMARY KEY, b INT) ENGINE=ROCKSDB;
+CREATE TABLE t2 (a INT PRIMARY KEY, b INT, KEY kb (b)) ENGINE=ROCKSDB;
+ALTER TABLE t1 ADD INDEX kb (b), ALGORITHM=INPLACE;
+
+--connect (con1,localhost,root,,)
+SET SESSION rocksdb_bulk_load_allow_sk = 1;
+SET SESSION rocksdb_bulk_load = 1;
+INSERT INTO t1 WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 1000)
+  SELECT i, i FROM s;
+
+--connect (con2,localhost,root,,)
+SET SESSION rocksdb_bulk_load_allow_sk = 1;
+SET SESSION rocksdb_bulk_load = 1;
+INSERT INTO t2 WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 1000)
+  SELECT i, i FROM s;
+
+--echo # con1 finishes its load and stops inside the ingest mutex.
+--connection con1
+SET DEBUG_SYNC = 'rocksdb.bulk_load_ingest_locked SIGNAL ingest_locked WAIT_FOR ingest_go';
+--send SET SESSION rocksdb_bulk_load = 0
+
+--connection default
+SET DEBUG_SYNC = 'now WAIT_FOR ingest_locked';
+
+--echo # con2 finishes its load and waits for con1's ingest.
+--connection con2
+--let $con2_id = `SELECT CONNECTION_ID()`
+--send SET SESSION rocksdb_bulk_load = 0
+
+--connection default
+let $wait_condition =
+  SELECT COUNT(*) = 1 FROM information_schema.processlist
+  WHERE id = $con2_id AND state = 'Waiting for bulk load ingest';
+--source include/wait_condition.inc
+
+SET DEBUG_SYNC = 'now SIGNAL ingest_go';
+
+--connection con1
+--reap
+--connection con2
+--reap
+
+--connection default
+--disconnect con1
+--disconnect con2
+SET DEBUG_SYNC = 'RESET';
+
+--echo # Both loads are complete in the primary and the secondary keys.
+SELECT COUNT(*) FROM t1 FORCE INDEX (PRIMARY);
+SELECT COUNT(*) FROM t1 FORCE INDEX (kb);
+SELECT COUNT(*) FROM t2 FORCE INDEX (PRIMARY);
+SELECT COUNT(*) FROM t2 FORCE INDEX (kb);
+SELECT COUNT(*) FROM t1 FORCE INDEX (kb) WHERE b BETWEEN 1 AND 1000;
+SELECT COUNT(*) FROM t2 FORCE INDEX (kb) WHERE b BETWEEN 1 AND 1000;
+
+DROP TABLE t1, t2;

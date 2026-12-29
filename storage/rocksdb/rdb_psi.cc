@@ -30,9 +30,12 @@ namespace myrocks {
 */
 my_core::PSI_stage_info stage_waiting_on_row_lock = {0, "Waiting for row lock",
                                                      0, nullptr};
+my_core::PSI_stage_info stage_waiting_for_bulk_load_ingest = {
+    0, "Waiting for bulk load ingest", 0, nullptr};
 
 #ifdef HAVE_PSI_INTERFACE
-my_core::PSI_stage_info *all_rocksdb_stages[] = {&stage_waiting_on_row_lock};
+my_core::PSI_stage_info *all_rocksdb_stages[] = {
+    &stage_waiting_on_row_lock, &stage_waiting_for_bulk_load_ingest};
 
 my_core::PSI_thread_key rdb_background_psi_thread_key,
     rdb_drop_idx_psi_thread_key, rdb_is_psi_thread_key, rdb_mc_psi_thread_key;
@@ -54,7 +57,7 @@ my_core::PSI_mutex_key rdb_psi_open_tbls_mutex_key, rdb_signal_bg_psi_mutex_key,
     rdb_mem_cmp_space_mutex_key, key_mutex_tx_list, rdb_cfm_mutex_key,
     rdb_sst_commit_key, rdb_block_cache_resize_mutex_key,
     rdb_bottom_pri_background_compactions_resize_mutex_key,
-    i_s_transaction_access_mutex_key;
+    i_s_transaction_access_mutex_key, rdb_bulk_load_ingest_mutex_key;
 
 my_core::PSI_mutex_info all_rocksdb_mutexes[] = {
     {&rdb_psi_open_tbls_mutex_key, "open tables", PSI_FLAG_SINGLETON, 0,
@@ -81,6 +84,8 @@ my_core::PSI_mutex_info all_rocksdb_mutexes[] = {
      "resizing bottom pri compaction threads", PSI_FLAG_SINGLETON, 0,
      PSI_DOCUMENT_ME},
     {&i_s_transaction_access_mutex_key, "transaction access from I_S", 0, 0,
+     PSI_DOCUMENT_ME},
+    {&rdb_bulk_load_ingest_mutex_key, "bulk load ingest", PSI_FLAG_SINGLETON, 0,
      PSI_DOCUMENT_ME},
 };
 

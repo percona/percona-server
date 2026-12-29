@@ -5041,6 +5041,22 @@ bool udf_handler::fix_fields(THD *thd, Item_result_field *func, uint arg_count,
   return false;
 }
 
+/**
+  Check whether an expression contains a function which compares its
+  arguments with Arg_comparator::compare(), see
+  Item_bool_func2::uses_comparator().
+
+  @param item  the expression
+
+  @returns true if item or one of its arguments is such a function
+*/
+static bool has_comparison(Item *item) {
+  return WalkItem(item, enum_walk::PREFIX, [](Item *inner) {
+    const auto *func = dynamic_cast<Item_bool_func2 *>(inner);
+    return func != nullptr && func->uses_comparator();
+  });
+}
+
 bool udf_handler::call_init_func() {
   char init_msg_buff[MYSQL_ERRMSG_SIZE];
   *init_msg_buff = '\0';
@@ -5061,8 +5077,17 @@ bool udf_handler::call_init_func() {
     f_args.attribute_lengths[i] = args[i]->item_name.length();
     m_args_extension.charset_info[i] = args[i]->collation.collation;
 
+    /*
+      SHOW CREATE resolves a view only to print its definition. Comparison
+      functions do not set up their comparators for this statement (see
+      Item_bool_func2::resolve_type()), so a constant argument that contains
+      a function which uses the comparator (a comparison or NULLIF()) cannot
+      be evaluated. It is passed to the init function as non-constant.
+    */
     if (args[i]->const_for_execution() && !args[i]->has_subquery() &&
-        !args[i]->has_stored_program()) {
+        !args[i]->has_stored_program() &&
+        !(thd->lex->sql_command == SQLCOM_SHOW_CREATE &&
+          has_comparison(args[i]))) {
       switch (args[i]->result_type()) {
         case STRING_RESULT:
         case DECIMAL_RESULT: {

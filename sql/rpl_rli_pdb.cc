@@ -2557,7 +2557,7 @@ int slave_worker_exec_job_group(Slave_worker *worker, Relay_log_info *rli) {
         path would so that do_report() does not format an uninitialised value.
       */
       worker->set_master_log_pos(
-                static_cast<ulong>(ev->common_header->log_pos));
+          static_cast<ulong>(ev->common_header->log_pos));
       worker->report(ERROR_LEVEL, ER_REPLICA_FATAL_ERROR,
                      "Injected pending Format_description notification at MTA "
                      "stop");

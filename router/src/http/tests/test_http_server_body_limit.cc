@@ -87,8 +87,7 @@ class TestHttpServer {
         },
         this);
 
-    auto bound =
-        http_.accept_socket_with_handle(listen_sock_.native_handle());
+    auto bound = http_.accept_socket_with_handle(listen_sock_.native_handle());
     if (!bound.is_valid()) {
       throw std::runtime_error("accept_socket_with_handle() failed");
     }

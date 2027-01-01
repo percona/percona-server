@@ -2914,11 +2914,11 @@ bool Fil_shard::open_file(fil_node_t *file) {
 
         DBUG_EXECUTE_IF(
             "syncpoint_after_fil_open_file_releases_shard_for_open_limit", {
-          if (fsp_is_session_temporary(file->space->id)) {
-            DEBUG_SYNC(current_thd,
-                       "after_fil_open_file_releases_shard_for_open_limit");
-          }
-        });
+              if (fsp_is_session_temporary(file->space->id)) {
+                DEBUG_SYNC(current_thd,
+                           "after_fil_open_file_releases_shard_for_open_limit");
+              }
+            });
 
         if (should_print_message(
                 fil_system->m_TRYING_TO_OPEN_FILE_FOR_LONG_TIME_throttler)) {

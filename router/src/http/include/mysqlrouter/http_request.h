@@ -531,7 +531,7 @@ class HTTP_COMMON_EXPORT HttpRequest {
  * unlimited).
  */
 constexpr uint64_t kHttpMaxRequestBodySize{32ull * 1024 * 1024};  // 32 MiB
-constexpr uint64_t kHttpMaxRequestHeaderSize{8ull * 1024};         // 8 KiB
+constexpr uint64_t kHttpMaxRequestHeaderSize{8ull * 1024};        // 8 KiB
 
 /**
  * Http server build on top of `EventBase`.

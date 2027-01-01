@@ -588,9 +588,8 @@ TEST_F(ClusterMemberInfoManagerTest,
   vector<uchar> encoded;
   cluster_member_mgr->encode(&encoded);
 
-  const size_t minimum_size =
-      Plugin_gcs_message::WIRE_FIXED_HEADER_SIZE +
-      Plugin_gcs_message::WIRE_PAYLOAD_ITEM_HEADER_SIZE;
+  const size_t minimum_size = Plugin_gcs_message::WIRE_FIXED_HEADER_SIZE +
+                              Plugin_gcs_message::WIRE_PAYLOAD_ITEM_HEADER_SIZE;
   ASSERT_GT(encoded.size(), minimum_size);
 
   const unsigned char *payload_data = nullptr;
@@ -609,9 +608,9 @@ TEST_F(ClusterMemberInfoManagerTest,
   const size_t payload_item_len_offset =
       Plugin_gcs_message::WIRE_FIXED_HEADER_SIZE +
       Plugin_gcs_message::WIRE_PAYLOAD_ITEM_TYPE_SIZE;
-  ASSERT_LT(payload_item_len_offset +
-                Plugin_gcs_message::WIRE_PAYLOAD_ITEM_LEN_SIZE,
-            encoded.size() + 1);
+  ASSERT_LT(
+      payload_item_len_offset + Plugin_gcs_message::WIRE_PAYLOAD_ITEM_LEN_SIZE,
+      encoded.size() + 1);
 
   const size_t bytes_after_item_header =
       encoded.size() - (payload_item_len_offset +

@@ -1924,8 +1924,8 @@ TEST_F(RouterRoutingTest, XProtocolRepeatedTlsUpgrade) {
                            /*wait_for_notify_ready*/ std::chrono::seconds(30),
                            /*enable_ssl*/ true);
 
-  const std::string routing_x_section = get_static_routing_section(
-      "x", router_x_rw_port, server_x_port, "x");
+  const std::string routing_x_section =
+      get_static_routing_section("x", router_x_rw_port, server_x_port, "x");
 
   TempDirectory conf_dir("conf");
   const std::string ssl_conf =

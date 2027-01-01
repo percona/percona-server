@@ -421,6 +421,33 @@ EOF
     return
 }
 
+install_patchelf() {
+    # Ubuntu Focal ships patchelf 0.10, which can't grow a file by more than
+    # 32MB and fails on mysqld with "maximum file size exceeded".
+    # Install an upstream static build there; other platforms keep the distro one.
+    local codename=$(. /etc/os-release 2>/dev/null && echo "${VERSION_CODENAME}")
+    if [ "x${codename}" != "xfocal" ]; then
+        echo "Using distro patchelf $(patchelf --version 2>/dev/null | awk '{print $2}')"
+        return
+    fi
+    local pv=0.18.0
+    if [ "$(patchelf --version 2>/dev/null | awk '{print $2}')" = "${pv}" ]; then
+        echo "patchelf ${pv} is already installed"
+        return
+    fi
+    local parch=$(uname -m)
+    local tmpdir=$(mktemp -d)
+    wget -q -O ${tmpdir}/patchelf.tar.gz https://github.com/NixOS/patchelf/releases/download/${pv}/patchelf-${pv}-${parch}.tar.gz
+    tar -xzf ${tmpdir}/patchelf.tar.gz -C /usr/local ./bin/patchelf
+    rm -rf ${tmpdir}
+    hash -r
+    if [ "$(patchelf --version 2>/dev/null | awk '{print $2}')" != "${pv}" ]; then
+        echo "ERROR: failed to install patchelf ${pv} (found: $(command -v patchelf) $(patchelf --version 2>&1))" >&2
+        exit 1
+    fi
+    echo "Installed $(patchelf --version) to $(command -v patchelf)"
+}
+
 install_deps() {
     if [ $INSTALL = 0 ]
     then
@@ -556,6 +583,15 @@ install_deps() {
 	    fi
         fi
     else
+        export DIST="$(. /etc/os-release && echo "$VERSION_CODENAME")"
+        if [ x"${DIST}" == "xbullseye" ]; then
+           sed -i -E '/bullseye(-security|-updates)?[[:space:]]/d' /etc/apt/sources.list
+cat <<'EOF' | tee -a /etc/apt/sources.list
+deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/20260830T000000Z/ bullseye main
+deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/20260830T000000Z/ bullseye-updates main
+deb [check-valid-until=no] http://snapshot.debian.org/archive/debian-security/20260830T000000Z/ bullseye-security main
+EOF
+        fi
         until apt-get update; do
             echo "apt-get update failed. Retrying in 5 seconds..."
             sleep 5
@@ -564,11 +600,6 @@ install_deps() {
         apt-get -y install dirmngr || true
         apt-get -y install lsb-release || true
         apt-get -y install wget git curl
-        export DIST="$(lsb_release -sc)"
-        #if [ x"${DIST}" != xnoble -o x"${DIST}" != xresolute ];then
-        #    wget https://repo.percona.com/apt/percona-release_latest."${DIST}"_all.deb && dpkg -i percona-release_latest."${DIST}"_all.deb
-        #    percona-release enable tools testing
-        #fi
         until apt-get update; do
             echo "apt-get update failed. Retrying in 5 seconds..."
             sleep 5
@@ -624,6 +655,7 @@ install_deps() {
         ln -s /usr/local/percona-subunit2junitxml/subunit2junitxml /usr/bin/subunit2junitxml
         cd ${CURPLACE}
     fi
+    install_patchelf
     return;
 }
 
@@ -840,7 +872,7 @@ build_rpm(){
         source /opt/rh/devtoolset-11/enable
     fi
     if [ "x${RHEL}" = "x8" ]; then
-        source /opt/rh/gcc-toolset-10/enable
+        source /opt/rh/gcc-toolset-12/enable
     fi
     build_mecab_lib
     build_mecab_dict
@@ -1072,7 +1104,7 @@ build_tarball(){
           source /opt/rh/devtoolset-11/enable
       fi
       if [ "x${RHEL}" = "x8" ]; then
-          source /opt/rh/gcc-toolset-10/enable
+          source /opt/rh/gcc-toolset-12/enable
       fi
       if [ "x${RHEL}" = "x9" ]; then
           . /opt/rh/gcc-toolset-12/enable
@@ -1130,6 +1162,10 @@ build_tarball(){
             CMAKE_OPTS="-DMINIMAL_RELWITHDEBINFO=OFF -DWITH_ROCKSDB=1" bash -xe ./build-ps/build-binary.sh --with-mecab="${MECAB_INSTALL_DIR}/usr" --with-jemalloc=../jemalloc/ ../TARGET
             DIRNAME="tarball"
         fi
+    fi
+    if ! ls ../TARGET/*.tar.gz >/dev/null 2>&1; then
+        echo "ERROR: no tarballs were built in $(cd ../TARGET && pwd)" >&2
+        exit 1
     fi
     mkdir -p ${WORKDIR}/${DIRNAME}
     mkdir -p ${CURDIR}/${DIRNAME}
